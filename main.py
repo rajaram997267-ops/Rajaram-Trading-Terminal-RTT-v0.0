@@ -12658,10 +12658,13 @@ def api_gate_backtest_grid():
     trades = _gbt_load(request.args.get("direction", "All"), request.args.get("from", ""), request.args.get("to", ""))
     base = _gbt_stats([t["paper_pct"] for t in trades])
     rows = []
+    # Every option the Settings page offers, so one click covers all possibilities.
+    moves = (0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5)            # 0 = "any move in direction"
+    waits = (1, 2, 3, 5, 10, 15, 20, 30)
     if mode == "1":
-        combos = [(m, w, 0.5) for m in (0.05, 0.1, 0.15, 0.2, 0.3, 0.5) for w in (1, 2, 3, 5, 10)]
+        combos = [(m, w, 0.5) for m in moves for w in waits]
     else:
-        combos = [(m, w, pb) for m in (0.1, 0.2, 0.3) for pb in (0.3, 0.5, 0.75, 1.0) for w in (5, 10, 15, 20)]
+        combos = [(m, w, pb) for m in moves for pb in (0.3, 0.5, 0.75, 1.0, 1.5) for w in waits]
     for m, w, pb in combos:
         p = {"mode": mode, "move": m, "wait": w, "pullback": pb, "chase": chase}
         rows.append({"move": m, "wait": w, "pullback": pb if mode == "2" else None, "result": _gbt_evaluate(trades, p)})
