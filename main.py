@@ -666,6 +666,14 @@ def init_db():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS gate_bt_trades (
+                trade_id INTEGER PRIMARY KEY,
+                trade_date TEXT, status TEXT, note TEXT, path TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS rsi_shadow (
                 trade_id INTEGER PRIMARY KEY,
                 trade_date TEXT, symbol TEXT, direction TEXT,
@@ -12393,6 +12401,276 @@ def api_alert_stats_range():
         note_parts.append("No Upstox token saved, so " + ", ".join(missing) + " can't be ranked and are left out")
     return jsonify({"state": state, "top": top, "days": days, "dates": dates, "ranked_dates": sorted(ranks),
                     "missing_dates": missing, "baseline_pct": baseline, "note": ". ".join(note_parts), "types": out})
+
+
+# =============================================================================
+# Gate Backtest: replays the Live Confirmation Gate on PAST closed paper trades.
+# Read-only analysis - never places or changes anything.
+#   1. "Prepare data" fetches, per past trade, the stock's and the option's 1-minute prices for the 40
+#      minutes after entry (same Upstox history Exit Compare uses) and stores them in gate_bt_trades.
+#   2. Any gate setting is then evaluated instantly from that stored data (no more Upstox calls).
+# Approximations (shown on the page): minute candles, not ticks; if one minute contains both the
+# "against" and the "confirm" level the trade is counted as REJECTED (conservative); live would exit
+# with paper (the paper exit price is used); no slippage or charges.
+# =============================================================================
+_GBT_PATH_MIN = 40
+_GBT_MAX_TRADES = 600
+_gbt_lock = threading.Lock()
+_gbt_job: dict = {"state": "idle"}
+
+
+def _gbt_build_path(entry_ist: datetime, spot_1m: list, opt_1m: list) -> dict:
+    """Per-minute prices after entry. off = whole minutes after the entry minute (off 0 = the entry minute)."""
+    base = entry_ist.replace(second=0, microsecond=0)
+    s, o, ref0 = [], [], None
+    for r in spot_1m:
+        off = int((_to_naive_ist(r[0]) - base).total_seconds() // 60)
+        if off == 0:
+            ref0 = r[4]
+        elif 1 <= off <= _GBT_PATH_MIN:
+            s.append([off, r[2], r[3], r[4]])
+    for r in opt_1m:
+        off = int((_to_naive_ist(r[0]) - base).total_seconds() // 60)
+        if 0 <= off <= _GBT_PATH_MIN:
+            o.append([off, r[4]])
+    return {"ref0": ref0, "s": s, "o": o}
+
+
+def _gbt_worker(token: str, trades: list) -> None:
+    job = _gbt_job
+    cache: dict = {}
+    try:
+        for t in trades:
+            try:
+                entry_ist = datetime.fromisoformat(t["entry_time"]) + IST_OFFSET
+                day = entry_ist.strftime("%Y-%m-%d")
+                now_ist = datetime.utcnow() + IST_OFFSET
+                if day == now_ist.strftime("%Y-%m-%d") and now_ist.strftime("%H:%M") < "15:30":
+                    job["waiting"] += 1
+                    continue
+                spot_key = get_instrument_key(t["symbol"])
+                opt_key = t.get("paper_instrument_key")
+                if not spot_key or not opt_key:
+                    _gbt_save(t["id"], day, "no_data", "no instrument key", None)
+                    job["no_data"] += 1
+                    continue
+                if (spot_key, day) not in cache:
+                    cache[(spot_key, day)] = _fetch_1min_raw(spot_key, token, day=day)
+                    time.sleep(0.15)
+                spot_1m = cache[(spot_key, day)]
+                try:
+                    opt_1m = _fetch_1min_raw(opt_key, token, day=day)
+                except Exception:
+                    opt_1m = []
+                time.sleep(0.15)
+                if not spot_1m or not opt_1m:
+                    _gbt_save(t["id"], day, "no_data",
+                              "no option candles (contract may have expired)" if spot_1m else "no underlying candles", None)
+                    job["no_data"] += 1
+                    continue
+                _gbt_save(t["id"], day, "ok", "v1", _gbt_build_path(entry_ist, spot_1m, opt_1m))
+                job["done_ok"] += 1
+            except Exception:
+                job["no_data"] += 1
+            finally:
+                job["checked"] += 1
+        job["state"] = "done"
+    except Exception as e:
+        job["state"] = "error"
+        job["error"] = f"{type(e).__name__}: {e}"[:200]
+
+
+def _gbt_save(trade_id: int, trade_date: str, status: str, note: str, path) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO gate_bt_trades (trade_id, trade_date, status, note, path) VALUES (?,?,?,?,?) "
+            "ON CONFLICT (trade_id) DO UPDATE SET trade_date = EXCLUDED.trade_date, status = EXCLUDED.status, "
+            "note = EXCLUDED.note, path = EXCLUDED.path",
+            (trade_id, trade_date, status, note, json.dumps(path, separators=(",", ":")) if path is not None else None))
+        conn.commit()
+
+
+@app.route("/api/gate-backtest/prepare", methods=["POST"])
+def api_gate_backtest_prepare():
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "error", "message": "No Upstox token saved - log in to Upstox first"}), 400
+    retry = bool((request.get_json(silent=True) or {}).get("retry"))
+    with _gbt_lock:
+        if _gbt_job.get("state") == "running":
+            return jsonify(dict(_gbt_job))
+        try:
+            with get_db() as conn:
+                skip = "status = 'ok'" if retry else "status IN ('ok', 'no_data')"
+                trades = [dict(r) for r in conn.execute(
+                    "SELECT id, symbol, direction, entry_time, paper_instrument_key FROM paper_trades "
+                    "WHERE status = 'CLOSED' AND direction IN ('Buy', 'Sell') AND entry_time IS NOT NULL "
+                    "AND entry_price IS NOT NULL AND exit_price IS NOT NULL AND paper_instrument_key IS NOT NULL "
+                    "AND COALESCE(paper_option_label, '') NOT LIKE ? "
+                    f"AND id NOT IN (SELECT trade_id FROM gate_bt_trades WHERE {skip}) "
+                    "ORDER BY id DESC LIMIT ?", ("EQUITY%", _GBT_MAX_TRADES)).fetchall()]
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"could not list trades: {type(e).__name__}"}), 500
+        _gbt_job.clear()
+        _gbt_job.update(state="running", total=len(trades), checked=0, done_ok=0, no_data=0, waiting=0, error=None)
+        if not trades:
+            _gbt_job["state"] = "done"
+            return jsonify(dict(_gbt_job))
+        threading.Thread(target=_gbt_worker, args=(token, trades), daemon=True).start()
+        return jsonify(dict(_gbt_job))
+
+
+@app.route("/api/gate-backtest/status")
+def api_gate_backtest_status():
+    with get_db() as conn:
+        n_ok = conn.execute("SELECT COUNT(*) AS n FROM gate_bt_trades WHERE status = 'ok'").fetchone()["n"]
+        n_no = conn.execute("SELECT COUNT(*) AS n FROM gate_bt_trades WHERE status = 'no_data'").fetchone()["n"]
+    return jsonify({"job": dict(_gbt_job), "ready": n_ok, "no_data": n_no})
+
+
+def _gbt_simulate(direction: str, ref: float, ref_prem, path: dict, exit_off, p: dict) -> dict:
+    """One trade, one gate setting. p: mode ('1'|'2'), move, wait, pullback, chase (all in % / minutes)."""
+    sign = 1 if direction == "Buy" else -1
+    move = p["move"]
+    confirm_at = move if move > 0 else 0.02
+    reject_at = p["pullback"] if p["mode"] == "2" else (move if move > 0 else 0.05)
+    opt = path.get("o") or []
+    for off, hi, lo, _c in path.get("s") or []:
+        if off > p["wait"]:
+            break
+        if exit_off is not None and off > exit_off:
+            return {"decision": "EXPIRED", "why": "paper closed first"}
+        fav = ((hi - ref) / ref * 100.0) if sign == 1 else ((ref - lo) / ref * 100.0)
+        adv = ((ref - lo) / ref * 100.0) if sign == 1 else ((hi - ref) / ref * 100.0)
+        rej, conf = adv >= reject_at, fav >= confirm_at
+        if rej:                       # also covers the ambiguous minute that has both levels (conservative)
+            return {"decision": "REJECTED", "why": "against the trade"}
+        if conf:
+            prem = None
+            for o_off, o_close in opt:
+                if o_off <= off:
+                    prem = o_close
+                else:
+                    break
+            if p["chase"] > 0 and prem and ref_prem and (prem - ref_prem) / ref_prem * 100.0 > p["chase"]:
+                return {"decision": "REJECTED", "why": "premium already ran (chase cap)"}
+            return {"decision": "APPROVED", "off": off, "prem": prem}
+    return {"decision": "EXPIRED", "why": "sideways"}
+
+
+def _gbt_load(direction: str, d_from: str, d_to: str) -> list:
+    sql = ("SELECT t.id, t.direction, t.entry_price, t.exit_price, t.exit_time, t.entry_time, t.spot_entry_price, g.trade_date, g.path "
+           "FROM gate_bt_trades g JOIN paper_trades t ON t.id = g.trade_id "
+           "WHERE g.status = 'ok' AND t.status = 'CLOSED'")
+    args: list = []
+    if direction in ("Buy", "Sell"):
+        sql += " AND t.direction = ?"; args.append(direction)
+    if d_from:
+        sql += " AND g.trade_date >= ?"; args.append(d_from)
+    if d_to:
+        sql += " AND g.trade_date <= ?"; args.append(d_to)
+    sql += " ORDER BY g.trade_date, t.id"
+    with get_db() as conn:
+        rows = [dict(r) for r in conn.execute(sql, tuple(args)).fetchall()]
+    out = []
+    for r in rows:
+        try:
+            path = json.loads(r["path"])
+            entry_ist = datetime.fromisoformat(r["entry_time"]) + IST_OFFSET
+            exit_off = None
+            if r.get("exit_time"):
+                exit_off = int(((datetime.fromisoformat(r["exit_time"]) + IST_OFFSET)
+                                - entry_ist.replace(second=0, microsecond=0)).total_seconds() // 60)
+            ref = r.get("spot_entry_price") or path.get("ref0")
+            if not ref or not r["entry_price"] or not r["exit_price"]:
+                continue
+            out.append({"id": r["id"], "date": r["trade_date"], "dir": r["direction"], "ref": ref, "ref_prem": r["entry_price"],
+                        "exit": r["exit_price"], "exit_off": exit_off, "path": path,
+                        "paper_pct": (r["exit_price"] / r["entry_price"] - 1) * 100.0})
+        except Exception:
+            continue
+    return out
+
+
+def _gbt_stats(vals: list) -> dict:
+    n = len(vals)
+    if not n:
+        return {"n": 0, "avg": None, "win": None, "total": None, "pf": None}
+    wins = [v for v in vals if v > 0]
+    loss = -sum(v for v in vals if v < 0)
+    return {"n": n, "avg": round(sum(vals) / n, 2), "win": round(len(wins) / n * 100, 1), "total": round(sum(vals), 1),
+            "pf": round(sum(wins) / loss, 2) if loss > 0 else None}
+
+
+def _gbt_evaluate(trades: list, p: dict) -> dict:
+    res = [(t, _gbt_simulate(t["dir"], t["ref"], t["ref_prem"], t["path"], t["exit_off"], p)) for t in trades]
+    appr = [(t, s) for t, s in res if s["decision"] == "APPROVED"]
+    live_pcts, paper_appr = [], []
+    for t, s in appr:
+        paper_appr.append(t["paper_pct"])
+        if s.get("prem"):
+            live_pcts.append((t["exit"] / s["prem"] - 1) * 100.0)      # entering later, at the premium live would pay
+        else:
+            live_pcts.append(t["paper_pct"])
+    rest = [t["paper_pct"] for t, s in res if s["decision"] != "APPROVED"]
+    half = len(trades) // 2
+    first_dates = {t["id"] for t in trades[:half]}
+    h1 = [lp for (t, _s), lp in zip(appr, live_pcts) if t["id"] in first_dates]
+    h2 = [lp for (t, _s), lp in zip(appr, live_pcts) if t["id"] not in first_dates]
+    return {"trades": len(trades),
+            "approved": _gbt_stats(live_pcts), "approved_paper": _gbt_stats(paper_appr),
+            "filtered_out": _gbt_stats(rest), "rejected": sum(1 for _t, s in res if s["decision"] == "REJECTED"),
+            "expired": sum(1 for _t, s in res if s["decision"] == "EXPIRED"),
+            "half1_avg": _gbt_stats(h1)["avg"] if len(h1) >= 3 else None,
+            "half2_avg": _gbt_stats(h2)["avg"] if len(h2) >= 3 else None,
+            "half1_n": len(h1), "half2_n": len(h2)}
+
+
+def _gbt_params_from_request() -> dict | None:
+    a = request.args
+    try:
+        p = {"mode": "2" if a.get("mode") == "2" else "1", "move": float(a.get("move", 0.2)),
+             "wait": float(a.get("wait", 3)), "pullback": float(a.get("pullback", 0.5)), "chase": float(a.get("chase", 10))}
+    except ValueError:
+        return None
+    if not (0 <= p["move"] <= 5 and 0.5 <= p["wait"] <= _GBT_PATH_MIN and 0.1 <= p["pullback"] <= 5 and 0 <= p["chase"] <= 100):
+        return None
+    return p
+
+
+@app.route("/api/gate-backtest/run")
+def api_gate_backtest_run():
+    p = _gbt_params_from_request()
+    if p is None:
+        return jsonify({"error": "invalid parameters"}), 400
+    trades = _gbt_load(request.args.get("direction", "All"), request.args.get("from", ""), request.args.get("to", ""))
+    base = _gbt_stats([t["paper_pct"] for t in trades])
+    return jsonify({"params": p, "baseline": base, "result": _gbt_evaluate(trades, p)})
+
+
+@app.route("/api/gate-backtest/grid")
+def api_gate_backtest_grid():
+    mode = "2" if request.args.get("mode") == "2" else "1"
+    try:
+        chase = float(request.args.get("chase", 10))
+    except ValueError:
+        chase = 10.0
+    trades = _gbt_load(request.args.get("direction", "All"), request.args.get("from", ""), request.args.get("to", ""))
+    base = _gbt_stats([t["paper_pct"] for t in trades])
+    rows = []
+    if mode == "1":
+        combos = [(m, w, 0.5) for m in (0.05, 0.1, 0.15, 0.2, 0.3, 0.5) for w in (1, 2, 3, 5, 10)]
+    else:
+        combos = [(m, w, pb) for m in (0.1, 0.2, 0.3) for pb in (0.3, 0.5, 0.75, 1.0) for w in (5, 10, 15, 20)]
+    for m, w, pb in combos:
+        p = {"mode": mode, "move": m, "wait": w, "pullback": pb, "chase": chase}
+        rows.append({"move": m, "wait": w, "pullback": pb if mode == "2" else None, "result": _gbt_evaluate(trades, p)})
+    return jsonify({"mode": mode, "baseline": base, "rows": rows, "trades": len(trades)})
+
+
+@app.route("/gate-backtest")
+def gate_backtest_page():
+    return render_template("gate_backtest.html", active_tab="gate_backtest")
 
 
 @app.route("/alert-stats")
