@@ -67,6 +67,7 @@
   <div class="controls">
     <label>9:15 band <select id="fBand"></select></label>
     <label>Direction <select id="fDir"><option value="">All</option><option value="Buy">Buy</option><option value="Sell">Sell</option></select></label>
+    <label>Trades you <select id="fType"><option value="">All</option><option value="manual">closed by hand (manual exit)</option><option value="rule">left to the exit rule</option></select></label>
     <label>From <input type="date" id="fFrom"></label>
     <label>To <input type="date" id="fTo"></label>
     <label><input type="checkbox" id="fPaired" checked> only trades where all four rules have a price</label>
@@ -105,10 +106,12 @@
   function filtered() {
     const band = document.getElementById("fBand").value, dir = document.getElementById("fDir").value;
     const from = document.getElementById("fFrom").value, to = document.getElementById("fTo").value;
-    const paired = document.getElementById("fPaired").checked;
+    const paired = document.getElementById("fPaired").checked, typ = document.getElementById("fType").value;
     return DATA.trades.filter(t => {
       if (band === "__none") { if (t.band) return false; } else if (band && t.band !== band) return false;
       if (dir && t.direction !== dir) return false;
+      if (typ === "manual" && !t.actual_manual) return false;
+      if (typ === "rule" && t.actual_manual) return false;
       if (from && t.date < from) return false;
       if (to && t.date > to) return false;
       if (paired && !DATA.strategies.every(s => t.results[s.id] && t.results[s.id].pct !== null && t.results[s.id].pct !== undefined)) return false;
@@ -147,8 +150,8 @@
     const act = ts.filter(t => t.actual_pct !== null && t.actual_pct !== undefined);
     html += rowHtml("What actually ran (all)", stats(act.map(t => t.actual_pct), act.map(t => t.actual_pnl || 0)), null, true);
     const actR = act.filter(t => !t.actual_manual), actM = act.filter(t => t.actual_manual);
-    html += rowHtml("&nbsp;&nbsp;of which: rule exits", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
-    html += rowHtml("&nbsp;&nbsp;of which: MANUAL exits", stats(actM.map(t => t.actual_pct), actM.map(t => t.actual_pnl || 0)), null, true);
+    html += rowHtml("\u21b3 rule exits only", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
+    html += rowHtml("\u21b3 MANUAL exits only", stats(actM.map(t => t.actual_pct), actM.map(t => t.actual_pnl || 0)), null, true);
     document.getElementById("sumBody").innerHTML = html;
 
     document.getElementById("tHead").innerHTML = ["Date", "Symbol", "Dir", "9:15 ratio", "Entry", "What ran"].concat(DATA.strategies.map(s => s.name)).map(h => "<th>" + esc(h) + "</th>").join("");
@@ -205,7 +208,7 @@
   }
 
   document.getElementById("runBtn").onclick = () => { clearTimeout(timer); poll(true); };
-  ["fBand", "fDir", "fFrom", "fTo", "fPaired"].forEach(id => document.getElementById(id).onchange = render);
+  ["fBand", "fDir", "fType", "fFrom", "fTo", "fPaired"].forEach(id => document.getElementById(id).onchange = render);
   load();
 </script>
 </body>
