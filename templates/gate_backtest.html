@@ -131,7 +131,11 @@
   <div class="box">
     <b>3. Compare many settings at once</b>
     <div class="sub" style="margin:4px 0 8px;">Click a column heading to sort. Green rows: at least 20 approved trades, both halves of your history positive, and better average than taking every trade.</div>
-    <button id="grid1Btn">Run Case 1 grid</button> <button id="grid2Btn">Run Case 2 grid</button>
+    <div class="sub" style="margin-bottom:6px;">One click tests <b>every</b> combination of the options in Settings: Case 1 = 7 moves x 8 waits; Case 2 = 7 moves x 8 waits x 5 pullbacks. Nothing to select.</div>
+    <button id="grid1Btn">Run Case 1 grid (all combinations)</button> <button id="grid2Btn">Run Case 2 grid (all combinations)</button>
+    <label style="margin-left:10px;">Hide rows with fewer than <select id="minN"><option value="0">0</option><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select> approved trades</label>
+    <label style="margin-left:10px;"><input type="checkbox" id="dedupChk" checked> hide settings that give identical results to a simpler one</label>
+    <div id="gridNote" class="sub" style="margin-top:6px;"></div>
     <div id="gridOut" style="margin-top:8px; overflow-x:auto;"></div>
   </div>
 
@@ -195,7 +199,16 @@
     const two = gridMode === "2", base = gridBase;
     const val = r => ({ move: r.move, wait: r.wait, pullback: r.pullback, n: r.result.approved.n, win: r.result.approved.win, avg: r.result.approved.avg,
                         total: r.result.approved.total, pf: r.result.approved.pf, rest: r.result.filtered_out.avg, h1: r.result.half1_avg, h2: r.result.half2_avg }[sortKey]);
-    const rows = gridRows.slice().sort((a, b) => { const x = val(a), y = val(b); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x - y) * sortDir; });
+    const minN = Number($("minN").value), seen = new Set();
+    const sig = r => { const x = r.result; return [x.approved.n, x.approved.avg, x.approved.total, x.rejected, x.expired, x.half1_avg, x.half2_avg].join("|"); };
+    const ordered = gridRows.slice().sort((a, b) => (a.pullback || 0) - (b.pullback || 0) || a.move - b.move || a.wait - b.wait);   // simpler settings first
+    const kept = ordered.filter(r => {
+      if (r.result.approved.n < minN) return false;
+      if ($("dedupChk").checked) { const k = sig(r); if (seen.has(k)) return false; seen.add(k); }
+      return true;
+    });
+    $("gridNote").textContent = "Showing " + kept.length + " of " + gridRows.length + " settings" + (kept.length < gridRows.length ? " (the rest have too few approved trades or repeat another row's result)." : ".");
+    const rows = kept.sort((a, b) => { const x = val(a), y = val(b); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x - y) * sortDir; });
     const th = (k, t) => "<th class='num' data-k='" + k + "'>" + t + (k === sortKey ? (sortDir < 0 ? " &darr;" : " &uarr;") : "") + "</th>";
     let h = "<table><thead><tr>" + th("move", "Move %") + th("wait", "Wait min") + (two ? th("pullback", "Max pullback %") : "") + th("n", "Approved") + th("win", "Win %") + th("avg", "Avg live %") +
             th("total", "Total live %") + th("pf", "Profit factor") + th("rest", "Filtered-out avg %") + th("h1", "Older half") + th("h2", "Newer half") + "</tr></thead><tbody>";
@@ -212,12 +225,13 @@
     document.querySelectorAll("#gridOut th[data-k]").forEach(t => t.onclick = () => { const k = t.dataset.k; if (k === sortKey) sortDir = -sortDir; else { sortKey = k; sortDir = -1; } renderGrid(); });
   }
   async function runGrid(mode) {
-    $("gridOut").textContent = "Running (this takes a few seconds)...";
+    $("gridOut").textContent = "Running every combination (a few seconds)...";
     const res = await fetch("/api/gate-backtest/grid?" + qs({ mode }));
     const d = await res.json();
     if (!res.ok || !d.trades) { $("gridOut").textContent = d.trades === 0 ? "No trades with data yet - press Prepare data first." : (d.error || "Failed"); return; }
     gridRows = d.rows; gridBase = d.baseline; gridMode = mode; sortKey = "total"; sortDir = -1; renderGrid();
   }
+  $("minN").onchange = renderGrid; $("dedupChk").onchange = renderGrid;
   $("grid1Btn").onclick = () => runGrid("1");
   $("grid2Btn").onclick = () => runGrid("2");
   prepStatus();
