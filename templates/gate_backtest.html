@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <script>(function(){try{var t=localStorage.getItem('rtt-theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RTT v0.0 - Gate Backtest</title>
+  <style>
+    :root { --bg:#0b0e14; --panel:#131722; --border:#1e222d; --text:#e6e9f0; --muted:#6b7280; --green:#00c896; --gold:#ffb800; --red:#ff5370; }
+    :root[data-theme="light-gray"] { --red:#dc2626; --bg:#e9ebee; --panel:#ffffff; --border:#d0d4da; --text:#1a1d23; --muted:#6b7280; --green:#0e9f6e; --gold:#b45309; }
+    :root[data-theme="sky-blue"] { --red:#dc2626; --bg:#eaf4fb; --panel:#ffffff; --border:#bfe0f2; --text:#10222c; --muted:#4a6572; --green:#0e9f6e; --gold:#b45309; }
+    :root[data-theme="off-white"] { --red:#dc2626; --bg:#f7f5f0; --panel:#ffffff; --border:#e2ddd2; --text:#1f1c16; --muted:#6b6455; --green:#0e9f6e; --gold:#b45309; }
+    * { box-sizing: border-box; }
+    body { font-family:'Segoe UI',Arial,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:24px 32px 48px; }
+    a { color: var(--green); }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .tabbar { display:flex; gap:4px; border-bottom:1px solid var(--border); margin:18px 0 20px; overflow-x:auto; }
+    .tabbar a { padding:10px 14px; color:var(--muted); text-decoration:none; font-size:14px; border-bottom:2px solid transparent; white-space:nowrap; }
+    .tabbar a.active { color:var(--text); border-bottom-color:var(--green); }
+    .tabbar a:hover { color:var(--text); }
+    .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:0 0 14px; font-size:13px; color:var(--muted); }
+    .controls input { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }
+    .controls input[type=number] { width:70px; }
+    .controls button { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; }
+    .controls button:hover { border-color:var(--green); }
+    #status { font-size:13px; color:var(--muted); margin:0 0 12px; min-height:18px; }
+    .wrap { overflow-x:auto; background:var(--panel); border:1px solid var(--border); border-radius:8px; }
+    table { border-collapse:collapse; width:100%; font-size:12px; }
+    th, td { border-bottom:1px solid var(--border); padding:8px 10px; text-align:left; white-space:nowrap; }
+    th { color:var(--muted); font-size:11px; text-transform:uppercase; cursor:pointer; user-select:none; }
+    th:hover { color:var(--text); }
+    tr:last-child td { border-bottom:none; }
+    tr.hot td { background:rgba(0,200,150,0.10); }
+    .pos { color:var(--green); } .neg { color:var(--red); } .mut { color:var(--muted); }
+    .tag { font-size:10px; padding:1px 6px; border-radius:8px; border:1px solid var(--border); }
+    .tag.Buy { color:var(--green); border-color:var(--green); } .tag.Sell { color:var(--red); border-color:var(--red); }
+    h3 { margin:28px 0 4px; font-size:16px; }
+    .bench-controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:10px 0 12px; font-size:13px; color:var(--muted); }
+    .bench-controls input, .bench-controls select { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }
+    .bench-controls input[type=number] { width:70px; }
+    .bench-controls button { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; }
+    .bench-controls button:hover { border-color:var(--green); }
+    #benchStatus { font-size:13px; color:var(--muted); margin:0 0 10px; min-height:18px; }
+    tr.allrow td { font-weight:600; border-top:2px solid var(--border); }
+    .foot { margin-top:14px; font-size:11px; color:var(--muted); line-height:1.5; }
+    .movers { margin: 10px 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+  .movers-head { margin-bottom: 6px; font-size: 13px; }
+  .movers-row { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .mv-label { font-weight: 700; font-size: 12px; min-width: 62px; }
+  .mv-chip { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); font-size: 12px; white-space: nowrap; }
+  .mv-chip.pos { color: var(--green); }
+  .mv-chip.neg { color: var(--red); }
+  .mv-chip.alerted { border-color: currentColor; font-weight: 700; }
+</style>
+  <style>
+    .movers { margin: 10px 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+    .movers-head { margin-bottom: 6px; font-size: 13px; }
+    .movers-row { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+    .mv-label { font-weight: 700; font-size: 12px; min-width: 62px; }
+    .mv-chip { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); font-size: 12px; white-space: nowrap; }
+    .mv-chip.pos { color: var(--green); }
+    .mv-chip.neg { color: var(--red); }
+    .mv-chip.alerted { border-color: currentColor; font-weight: 700; }
+    .mv { display:inline-block; font-size:11px; padding:1px 8px; border-radius:10px; border:1px solid var(--border); }
+    .mv.gain { color:var(--green); border-color:var(--green); } .mv.lose { color:var(--red); border-color:var(--red); }
+    .mv.top10 { font-weight:700; background:rgba(255,184,0,0.12); }
+    .mv.far { opacity:.6; }
+    .ok { color:var(--green); } .bad { color:var(--red); }
+    .cards { display:flex; gap:12px; flex-wrap:wrap; margin:0 0 14px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:8px 14px; font-size:13px; }
+    .card b { font-size:18px; display:block; }
+    td.num { text-align:right; } th.num { text-align:right; }
+  </style>
+  <style>
+    .pos { color: var(--green); } .neg { color: var(--red); }
+    td.num, th.num { text-align: right; }
+    .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 10px 0 14px; font-size: 13px; }
+    th[data-k] { cursor: pointer; }
+    tr.robust td { background: rgba(0, 200, 120, 0.08); }
+    tr.base td { font-weight: 700; border-bottom: 2px solid var(--border); }
+  </style>
+</head>
+<body>
+  <h2 style="margin:0;">Rajaram Trading Terminal - Gate Backtest</h2>
+  <div class="sub">Replays the Live Confirmation Gate on your past closed paper trades, so settings can be compared without waiting weeks. Read-only.</div>
+  <div class="tabbar">
+    <a href="/">Dashboard</a>
+    <a href="/paper-trading">Paper Trading</a>
+    <a href="/live-trading">Live Trading</a>
+    <a href="/stats">Stats</a>
+    <a href="/websocket-stats">WS Speed</a>
+    <a href="/settings">Settings</a>
+    <a href="/shadow">Manual vs RSI</a>
+    <a href="/exit-lab">Exit Lab</a>
+    <a href="/first-candle">First Candle</a>
+    <a href="/alert-stats">Alert Stats</a>
+    <a href="/gate-backtest" class="active">Gate Backtest</a>
+    <a href="/exit-compare">Exit Compare</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/preopen-context" class="{% if active_tab == 'preopen_context' %}active{% endif %}">Pre-Open Context</a>
+    <a href="/oi-range" class="{% if active_tab == 'oi_range' %}active{% endif %}">OI Range</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
+  </div>
+
+  <div class="box">
+    <b>1. Prepare data</b> - fetches each past trade's stock and option 1-minute prices for the 40 minutes after entry (from Upstox, like Exit Compare) and keeps them. Do it once; new trades are added when you press it again.<br>
+    <button id="prepBtn" style="margin-top:6px;">Prepare / update data</button>
+    <label style="margin-left:8px;"><input type="checkbox" id="retryChk"> also retry trades that had no data</label>
+    <div id="prepStatus" class="sub" style="margin-top:6px;"></div>
+  </div>
+
+  <div class="controls">
+    <label>Direction <select id="dirSel"><option value="All">All</option><option value="Buy">Buy (CE)</option><option value="Sell">Sell (PE)</option></select></label>
+    <label>From <input type="date" id="fromDate"></label>
+    <label>To <input type="date" id="toDate"></label>
+    <label>Premium cap <select id="chaseSel"><option value="0">Off</option><option value="3">3%</option><option value="5">5%</option><option value="8">8%</option><option value="10" selected>10%</option></select></label>
+  </div>
+
+  <div class="box">
+    <b>2. Try one setting</b><br>
+    <div class="controls" style="margin-top:6px;">
+      <label>Mode <select id="modeSel"><option value="1">Case 1 - direct</option><option value="2">Case 2 - allow pullback</option></select></label>
+      <label>Move <select id="moveSel"><option value="0">Any move</option><option value="0.05">0.05%</option><option value="0.1">0.1%</option><option value="0.15">0.15%</option><option value="0.2" selected>0.2%</option><option value="0.3">0.3%</option><option value="0.5">0.5%</option></select></label>
+      <label>Wait <select id="waitSel"><option value="1">1 min</option><option value="2">2 min</option><option value="3" selected>3 min</option><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option><option value="20">20 min</option><option value="30">30 min</option></select></label>
+      <label>Max pullback (Case 2) <select id="pbSel"><option value="0.3">0.3%</option><option value="0.5" selected>0.5%</option><option value="0.75">0.75%</option><option value="1">1%</option><option value="1.5">1.5%</option></select></label>
+      <button id="runBtn">Run</button>
+    </div>
+    <div id="runOut"></div>
+  </div>
+
+  <div class="box">
+    <b>3. Compare many settings at once</b>
+    <div class="sub" style="margin:4px 0 8px;">Click a column heading to sort. Green rows: at least 20 approved trades, both halves of your history positive, and better average than taking every trade.</div>
+    <button id="grid1Btn">Run Case 1 grid</button> <button id="grid2Btn">Run Case 2 grid</button>
+    <div id="gridOut" style="margin-top:8px; overflow-x:auto;"></div>
+  </div>
+
+  <div class="box sub">
+    <b>How to read this / limits.</b>
+    "Live %" = the paper exit price against the option premium live would have paid at the moment the gate approved, so a later entry at a higher premium costs you.
+    Approximations: minute candles, not ticks (a quick dip and recovery inside one minute can't be seen); if one minute contains both the "against" and the "confirm" level the trade is counted as REJECTED; live is assumed to exit when paper exits; no slippage or charges; trades whose option had no price data (expired contracts) are left out.
+    Trying many settings and keeping the best one looks better than it will perform going forward, so prefer settings that are positive in both halves and not a lone spike. This is analysis, not advice.
+  </div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const fmt = v => v == null ? "-" : (v > 0 ? "+" : "") + v + "%";
+  const cls = v => v == null ? "" : (v >= 0 ? "pos" : "neg");
+  const cell = v => '<span class="' + cls(v) + '">' + fmt(v) + "</span>";
+  const qs = extra => new URLSearchParams(Object.assign({ direction: $("dirSel").value, from: $("fromDate").value, to: $("toDate").value, chase: $("chaseSel").value }, extra)).toString();
+  let gridRows = [], gridBase = null, gridMode = "1", sortKey = "total", sortDir = -1, prepTimer = null;
+
+  async function prepStatus() {
+    clearTimeout(prepTimer);
+    try {
+      const d = await (await fetch("/api/gate-backtest/status")).json();
+      const j = d.job || {};
+      let t = "Ready: " + d.ready + " trades with data (" + d.no_data + " had no usable data).";
+      if (j.state === "running") { t += " Fetching... " + j.checked + " of " + j.total + " checked."; prepTimer = setTimeout(prepStatus, 3000); }
+      else if (j.state === "done") t += " Last run finished" + (j.waiting ? " (" + j.waiting + " of today's trades wait until after 15:30)" : "") + ".";
+      else if (j.state === "error") t += " Last run failed: " + j.error;
+      $("prepStatus").textContent = t;
+    } catch (e) { $("prepStatus").textContent = "Could not read status"; }
+  }
+  $("prepBtn").onclick = async () => {
+    $("prepStatus").textContent = "Starting...";
+    const res = await fetch("/api/gate-backtest/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ retry: $("retryChk").checked }) });
+    const d = await res.json();
+    if (!res.ok) { $("prepStatus").textContent = d.message || "Failed"; return; }
+    prepStatus();
+  };
+
+  function statLine(label, s) {
+    return "<tr><td>" + label + "</td><td class='num'>" + s.n + "</td><td class='num'>" + (s.win == null ? "-" : s.win + "%") + "</td><td class='num'>" + cell(s.avg) +
+           "</td><td class='num'>" + cell(s.total) + "</td><td class='num'>" + (s.pf == null ? "-" : s.pf) + "</td></tr>";
+  }
+  $("runBtn").onclick = async () => {
+    $("runOut").textContent = "Running...";
+    const res = await fetch("/api/gate-backtest/run?" + qs({ mode: $("modeSel").value, move: $("moveSel").value, wait: $("waitSel").value, pullback: $("pbSel").value }));
+    const d = await res.json();
+    if (!res.ok) { $("runOut").textContent = d.error || "Failed"; return; }
+    const r = d.result;
+    if (!r.trades) { $("runOut").innerHTML = "<div class='sub' style='margin-top:8px;'>No trades with data yet - press Prepare data first.</div>"; return; }
+    $("runOut").innerHTML = "<div class='sub' style='margin:8px 0;'>" + r.trades + " trades: approved " + r.approved.n + ", rejected " + r.rejected + ", expired " + r.expired + ".</div>" +
+      "<table><thead><tr><th>Group</th><th class='num'>Trades</th><th class='num'>Win %</th><th class='num'>Avg %</th><th class='num'>Total %</th><th class='num'>Profit factor</th></tr></thead><tbody>" +
+      statLine("No gate: every trade at paper entry", d.baseline) +
+      statLine("Gate APPROVED - what live would have made", r.approved) +
+      statLine("Same approved trades at paper entry", r.approved_paper) +
+      statLine("Gate FILTERED OUT (rejected + expired), paper result", r.filtered_out) + "</tbody></table>" +
+      "<div class='sub' style='margin-top:6px;'>Approved avg in the older half of your trades: " + cell(r.half1_avg) + " (" + r.half1_n + " trades), newer half: " + cell(r.half2_avg) + " (" + r.half2_n + " trades).</div>";
+  };
+
+  function renderGrid() {
+    if (!gridRows.length) return;
+    const two = gridMode === "2", base = gridBase;
+    const val = r => ({ move: r.move, wait: r.wait, pullback: r.pullback, n: r.result.approved.n, win: r.result.approved.win, avg: r.result.approved.avg,
+                        total: r.result.approved.total, pf: r.result.approved.pf, rest: r.result.filtered_out.avg, h1: r.result.half1_avg, h2: r.result.half2_avg }[sortKey]);
+    const rows = gridRows.slice().sort((a, b) => { const x = val(a), y = val(b); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x - y) * sortDir; });
+    const th = (k, t) => "<th class='num' data-k='" + k + "'>" + t + (k === sortKey ? (sortDir < 0 ? " &darr;" : " &uarr;") : "") + "</th>";
+    let h = "<table><thead><tr>" + th("move", "Move %") + th("wait", "Wait min") + (two ? th("pullback", "Max pullback %") : "") + th("n", "Approved") + th("win", "Win %") + th("avg", "Avg live %") +
+            th("total", "Total live %") + th("pf", "Profit factor") + th("rest", "Filtered-out avg %") + th("h1", "Older half") + th("h2", "Newer half") + "</tr></thead><tbody>";
+    h += "<tr class='base'><td colspan='" + (two ? 4 : 3) + "'>No gate (all " + base.n + " trades)</td><td class='num'>" + (base.win == null ? "-" : base.win + "%") + "</td><td class='num'>" + cell(base.avg) + "</td><td class='num'>" + cell(base.total) +
+         "</td><td class='num'>" + (base.pf == null ? "-" : base.pf) + "</td><td></td><td></td><td></td></tr>";
+    rows.forEach(r => {
+      const x = r.result, a = x.approved;
+      const robust = a.n >= 20 && x.half1_avg != null && x.half2_avg != null && x.half1_avg > 0 && x.half2_avg > 0 && base.avg != null && a.avg > base.avg;
+      h += "<tr class='" + (robust ? "robust" : "") + "'><td class='num'>" + (r.move === 0 ? "any" : r.move) + "</td><td class='num'>" + r.wait + "</td>" + (two ? "<td class='num'>" + r.pullback + "</td>" : "") +
+           "<td class='num'>" + a.n + "</td><td class='num'>" + (a.win == null ? "-" : a.win + "%") + "</td><td class='num'>" + cell(a.avg) + "</td><td class='num'>" + cell(a.total) +
+           "</td><td class='num'>" + (a.pf == null ? "-" : a.pf) + "</td><td class='num'>" + cell(x.filtered_out.avg) + "</td><td class='num'>" + cell(x.half1_avg) + "</td><td class='num'>" + cell(x.half2_avg) + "</td></tr>";
+    });
+    $("gridOut").innerHTML = h + "</tbody></table>";
+    document.querySelectorAll("#gridOut th[data-k]").forEach(t => t.onclick = () => { const k = t.dataset.k; if (k === sortKey) sortDir = -sortDir; else { sortKey = k; sortDir = -1; } renderGrid(); });
+  }
+  async function runGrid(mode) {
+    $("gridOut").textContent = "Running (this takes a few seconds)...";
+    const res = await fetch("/api/gate-backtest/grid?" + qs({ mode }));
+    const d = await res.json();
+    if (!res.ok || !d.trades) { $("gridOut").textContent = d.trades === 0 ? "No trades with data yet - press Prepare data first." : (d.error || "Failed"); return; }
+    gridRows = d.rows; gridBase = d.baseline; gridMode = mode; sortKey = "total"; sortDir = -1; renderGrid();
+  }
+  $("grid1Btn").onclick = () => runGrid("1");
+  $("grid2Btn").onclick = () => runGrid("2");
+  prepStatus();
+</script>
+</body>
+</html>
