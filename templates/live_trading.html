@@ -266,8 +266,9 @@
   <div id="gateDecisionsBox" style="display:none;">
     <h3 class="section-title">Live Confirmation Gate - decisions</h3>
     <div class="sub" style="margin-bottom:8px;">DRY = live trading was OFF, so nothing was ordered; this is what the gate would have decided. Latest 60 trades the gate looked at.</div>
+    <div id="gateSummary" class="sub" style="margin-bottom:8px;"></div>
     <div style="overflow-x:auto;"><table style="width:100%;">
-      <thead><tr><th>Entry time</th><th>Symbol</th><th>Side</th><th>Case</th><th>Decision</th><th>Paper entry spot</th><th>Decision spot</th><th>Deepest dip</th><th>Reason</th></tr></thead>
+      <thead><tr><th>Entry time (IST)</th><th>Symbol</th><th>Side</th><th>Case</th><th>Decision</th><th>Paper entry spot</th><th>Decision spot</th><th>Deepest dip</th><th>Paper result</th><th>Reason</th></tr></thead>
       <tbody id="gateDecisionsBody"></tbody>
     </table></div>
   </div>
@@ -609,10 +610,19 @@
           const esc = v => String(v == null ? "" : v).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
           const col = r => r === "APPROVED" ? "var(--green)" : r === "WATCHING" ? "var(--muted)" : "var(--red)";
           document.getElementById("gateDecisionsBody").innerHTML = g.map(x =>
-            "<tr><td>" + esc(String(x.entry_time || "").replace("T", " ").slice(0, 19)) + "</td><td><b>" + esc(x.symbol) + "</b></td><td>" + esc(x.direction) +
+            "<tr><td>" + esc(x.entry_time_ist || "-") + "</td><td><b>" + esc(x.symbol) + "</b></td><td>" + esc(x.direction) +
             "</td><td>" + esc(x.gate_mode || "1") + "</td><td style='color:" + col(x.gate_result) + ";font-weight:700;'>" + esc(x.gate_result) +
             (x.gate_dry ? " <span style='opacity:.7;font-weight:400;'>(DRY)</span>" : "") + "</td><td>" + esc(x.gate_ref_spot) + "</td><td>" + esc(x.gate_decision_spot == null ? "-" : x.gate_decision_spot) +
-            "</td><td>" + (x.gate_worst_pct ? Number(x.gate_worst_pct).toFixed(2) + "%" : "-") + "</td><td>" + esc(x.gate_note) + "</td></tr>").join("");
+            "</td><td>" + (x.gate_worst_pct ? Number(x.gate_worst_pct).toFixed(2) + "%" : "-") + "</td><td>" +
+            (x.status === "OPEN" ? "<span style='opacity:.7'>open</span>" : (x.pnl_pct == null ? "-" :
+              "<span style='color:" + (x.pnl_pct >= 0 ? "var(--green)" : "var(--red)") + "'>" + (x.pnl_pct > 0 ? "+" : "") + Number(x.pnl_pct).toFixed(2) + "%</span>")) +
+            "</td><td>" + esc(x.gate_note) + "</td></tr>").join("");
+          // Summary: average paper result of closed trades by gate decision (is the gate keeping out the losers?)
+          const agg = {};
+          g.filter(x => x.status !== "OPEN" && x.pnl_pct != null).forEach(x => { const k = x.gate_result; (agg[k] = agg[k] || []).push(x.pnl_pct); });
+          const parts = Object.keys(agg).map(k => k + ": " + agg[k].length + " closed, avg " + (agg[k].reduce((a, b) => a + b, 0) / agg[k].length).toFixed(2) + "%, " +
+            Math.round(agg[k].filter(v => v > 0).length / agg[k].length * 100) + "% won");
+          document.getElementById("gateSummary").textContent = parts.length ? "Paper result of closed trades by decision - " + parts.join("  |  ") : "";
         })();
         (function () {
           const box = document.getElementById("gatePendingBox");
