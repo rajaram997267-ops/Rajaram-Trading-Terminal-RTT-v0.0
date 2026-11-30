@@ -165,8 +165,10 @@
 
   <div class="chart-box">
     <h3>Performance by Exit Strategy</h3>
-    <div class="sub">Closed paper trades only, ranked by total P&amp;L - best performer highlighted</div>
+    <div class="sub">Closed paper trades only, ranked by total P&amp;L. Every strategy is split by how its trades ended: <b>rule exit</b> = the strategy's own exit fired; <b>MANUAL exit</b> = you closed it by hand (a trade keeps the strategy selected at entry, so manual exits are counted separately and not credited to the strategy).</div>
     <div class="table-scroll"><table class="breakdown" id="strategyTable"></table></div>
+    <h3 style="margin-top:18px">Rule exits vs manual exits (all strategies)</h3>
+    <div class="table-scroll"><table class="breakdown" id="exitTypeTable"></table></div>
   </div>
 
   <div class="chart-box">
@@ -424,6 +426,7 @@
         document.getElementById("alertNote").textContent = data.alert_tracking_note || "";
 
         renderBreakdownTable("strategyTable", data.by_strategy, "Max Loss (Rs)");
+        renderBreakdownTable("exitTypeTable", data.by_exit_type, "Max Loss (Rs)", true);
         renderBreakdownTable("volumeTable", data.by_volume, "Max Loss (Rs)", true);
         renderBandTable("bandTable", data.by_fc_band);
         renderBandTable("bandStrategyTable", data.by_fc_band_strategy);

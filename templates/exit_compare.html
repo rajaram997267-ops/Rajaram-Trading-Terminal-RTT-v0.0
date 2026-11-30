@@ -145,7 +145,10 @@
       html += rowHtml(s.name, st, best[s.id]);
     });
     const act = ts.filter(t => t.actual_pct !== null && t.actual_pct !== undefined);
-    html += rowHtml("What actually ran", stats(act.map(t => t.actual_pct), act.map(t => t.actual_pnl || 0)), null, true);
+    html += rowHtml("What actually ran (all)", stats(act.map(t => t.actual_pct), act.map(t => t.actual_pnl || 0)), null, true);
+    const actR = act.filter(t => !t.actual_manual), actM = act.filter(t => t.actual_manual);
+    html += rowHtml("&nbsp;&nbsp;of which: rule exits", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
+    html += rowHtml("&nbsp;&nbsp;of which: MANUAL exits", stats(actM.map(t => t.actual_pct), actM.map(t => t.actual_pnl || 0)), null, true);
     document.getElementById("sumBody").innerHTML = html;
 
     document.getElementById("tHead").innerHTML = ["Date", "Symbol", "Dir", "9:15 ratio", "Entry", "What ran"].concat(DATA.strategies.map(s => s.name)).map(h => "<th>" + esc(h) + "</th>").join("");
@@ -158,7 +161,7 @@
       return '<tr><td>' + esc(t.date) + '</td><td>' + esc(t.symbol) + '</td><td><span class="tag ' + esc(t.direction) + '">' + esc(t.direction) + '</span></td>' +
         '<td>' + (t.fc_ratio === null || t.fc_ratio === undefined ? '<span class="mut">-</span>' : t.fc_ratio + "&times;") + '</td>' +
         '<td>' + esc(t.entry_hhmm) + ' <span class="mut">@ ' + t.entry_price + '</span></td>' +
-        '<td>' + pctTxt(t.actual_pct) + ' <span class="mut">' + esc(t.actual_strategy) + '</span></td>' + cells + '</tr>';
+        '<td>' + pctTxt(t.actual_pct) + ' <span class="mut">' + esc(t.actual_strategy) + (t.actual_manual ? ' &middot; manual' : '') + '</span></td>' + cells + '</tr>';
     }).join("");
   }
 
