@@ -14274,8 +14274,10 @@ def live_trading_data():
             "WHERE live_status IN ('PENDING', 'ENTERING') OR gate_result = 'WATCHING' ORDER BY id DESC").fetchall()]
         gate_decisions = [dict(t) for t in conn.execute(
             "SELECT id, symbol, direction, entry_time, gate_mode, gate_dry, gate_result, gate_ref_spot, "
-            "gate_decision_spot, gate_worst_pct, gate_note FROM paper_trades "
+            "gate_decision_spot, gate_worst_pct, gate_note, status, pnl_pct, pnl, exit_reason FROM paper_trades "
             "WHERE gate_result IS NOT NULL ORDER BY id DESC LIMIT 60").fetchall()]
+        for _g in gate_decisions:
+            _g["entry_time_ist"] = ist_stamp(_g.get("entry_time"))
     open_trades = [dict(t) for t in open_trades]
     _attach_rule_notes(open_trades)
     closed_trades = [dict(t) for t in closed_trades]
