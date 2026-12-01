@@ -1957,6 +1957,14 @@ def get_live_gate_mode() -> str:
     return "2" if get_setting("live_gate_mode", "1") == "2" else "1"
 
 
+def get_live_gate_move2_pct() -> float:
+    """Case 2's own 'continue in favour' move (%). Until it is saved once, it follows the Case 1 move."""
+    raw = get_setting("live_gate_move2_pct", None)
+    if raw in (None, ""):
+        return get_live_gate_move_pct()
+    return _gate_float("live_gate_move2_pct", 0.2, 0.0, 5.0)
+
+
 def get_live_gate_pullback_pct() -> float:
     """Case 2: deepest adverse spot move (%) tolerated before the trade is
     treated as failed and live is skipped."""
@@ -2034,12 +2042,14 @@ def process_live_gate_pending() -> None:
     if not pending:
         return
     access_token = get_setting("upstox_access_token")
-    move = get_live_gate_move_pct()
+    move1 = get_live_gate_move_pct()
+    move2 = get_live_gate_move2_pct()
     pullback = get_live_gate_pullback_pct()
     for t in pending:
         tid, symbol, category = t["id"], t["symbol"], t["direction"]
         mode = t.get("gate_mode") or "1"
         dry = bool(t.get("gate_dry"))
+        move = move2 if mode == "2" else move1      # each case uses its own move setting
         try:
             if t.get("status") != "OPEN":
                 _gate_finish(tid, "EXPIRED", "paper trade closed before confirmation", None, dry)
@@ -14434,6 +14444,7 @@ def settings_page():
         live_funds_use_pct=get_live_funds_use_pct(),
         live_gate_enabled=get_live_gate_enabled(),
         live_gate_move_pct=get_live_gate_move_pct(),
+        live_gate_move2_pct=get_live_gate_move2_pct(),
         live_gate_window_min=get_live_gate_window_min(),
         live_gate_max_chase_pct=get_live_gate_max_chase_pct(),
         live_gate_contract_case=get_live_gate_contract_case(),
@@ -14993,20 +15004,22 @@ def live_gate_settings():
         case = "2" if str(d.get("contract_case")) == "2" else "1"
         mode = "2" if str(d.get("mode")) == "2" else "1"
         pullback = float(d.get("pullback_pct", 0.5)); window2 = float(d.get("window2_min", 10))
+        move2 = float(d.get("move2_pct", d.get("move_pct")))
         move = float(d.get("move_pct")); window = float(d.get("window_min")); chase = float(d.get("max_chase_pct"))
     except (TypeError, ValueError):
         return jsonify({"status": "error", "message": "Invalid values"}), 400
-    if not (0 <= move <= 5 and 0.5 <= window <= 30 and 0 <= chase <= 100 and 0.1 <= pullback <= 5 and 1 <= window2 <= 60):
+    if not (0 <= move2 <= 5 and 0 <= move <= 5 and 0.5 <= window <= 30 and 0 <= chase <= 100 and 0.1 <= pullback <= 5 and 1 <= window2 <= 60):
         return jsonify({"status": "error", "message": "Value out of range"}), 400
     set_setting("live_gate_enabled", enabled)
     set_setting("live_gate_move_pct", f"{move:g}")
+    set_setting("live_gate_move2_pct", f"{move2:g}")
     set_setting("live_gate_window_min", f"{window:g}")
     set_setting("live_gate_max_chase_pct", f"{chase:g}")
     set_setting("live_gate_contract_case", case)
     set_setting("live_gate_mode", mode)
     set_setting("live_gate_pullback_pct", f"{pullback:g}")
     set_setting("live_gate_window2_min", f"{window2:g}")
-    return jsonify({"status": "ok", "enabled": enabled == "1", "move_pct": move, "window_min": window, "max_chase_pct": chase, "contract_case": case, "mode": mode, "pullback_pct": pullback, "window2_min": window2})
+    return jsonify({"status": "ok", "enabled": enabled == "1", "move_pct": move, "window_min": window, "max_chase_pct": chase, "contract_case": case, "move2_pct": move2, "mode": mode, "pullback_pct": pullback, "window2_min": window2})
 
 
 @app.route("/api/paper-trading/live-funds-use", methods=["POST"])
