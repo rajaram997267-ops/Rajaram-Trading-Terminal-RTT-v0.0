@@ -37,7 +37,7 @@
 </head>
 <body>
   <h2 style="margin:0">Exit Compare <span style="color:var(--muted);font-weight:400;font-size:14px">RTT v0.0</span></h2>
-  <div class="sub">Every past trade replayed through four exit rules on the same entry, so the strategies are compared on identical trades. Read-only.</div>
+  <div class="sub">Every past trade replayed through the exit rules below on the same entry, so the strategies are compared on identical trades. Read-only.</div>
 
   <div class="tabbar">
     <a href="/">Dashboard</a>
@@ -185,7 +185,7 @@
     sel.value = keep;
     const c = d.coverage || {};
     document.getElementById("cov").textContent = (c.ok || 0) + " trades replayed" + (c.no_data ? ", " + c.no_data + " had no usable data (often an expired option contract)" : "") + "." +
-      (d.outdated ? " " + d.outdated + " older results lack the newer '+ -2% stop' rules - press Replay new trades to upgrade them (they are left out of the paired view until then)." : "");
+      (d.outdated ? " " + d.outdated + " older results lack the newer SuperTrend and profit-target rules - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
     render();
   }
 
