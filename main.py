@@ -11816,8 +11816,14 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               # The same three rules with the 5-EMA trail's hard -2% stop added underneath,
               # to show how much of the 5-EMA result is just the stop-loss.
               ("RSI_SIMPLE_STOP", "RSI Simple + -2% stop"), ("RSI_MOMENTUM_STOP", "RSI Momentum + -2% stop"),
-              ("FIRST5MIN_FIB_STOP", "1st 5 Min FIB + -2% stop"))
-_EC_VERSION = "v2"   # bump when the replay gains new results, so older rows are recomputed
+              ("FIRST5MIN_FIB_STOP", "1st 5 Min FIB + -2% stop"),
+              # Added in v3: the live SuperTrend exit (#14), and a plain profit-target rule that turns the manual habit
+              # of taking a quick profit into a testable rule: exit at +X% on the option or after N minutes, whichever first.
+              ("SUPERTREND", "SuperTrend exit"),
+              ("PROFIT_TARGET", "Profit target +3% / 25 min"), ("PROFIT_TARGET_STOP", "Profit target + -2% stop"))
+_EC_TARGET_PCT = 3.0          # profit target on the option premium
+_EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
+_EC_VERSION = "v3"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_params() -> dict:
@@ -11831,6 +11837,7 @@ def _ec_params() -> dict:
         "midday_confirm": get_rsi_midday_confirm_candles(),
         "deep_pct": get_rsi_deep_itm_moneyness_pct(),
         "deep_call": get_rsi_deep_itm_call_threshold(), "deep_put": get_rsi_deep_itm_put_warning_threshold(),
+        "st_length": get_supertrend_length(), "st_factor": get_supertrend_factor(),
     }
 
 
@@ -11919,6 +11926,33 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
         out["EMA_SPOT_TRAIL"] = _ec_book(entry_price, qty, price_at(ema_T), ema_T, "5-EMA (spot) reversal")
     else:
         out["EMA_SPOT_TRAIL"] = hold_to_eod("no stop or reversal - held to end of day")
+
+    # ---- SuperTrend exit (#14): on the underlying's closed 5-min candles, exit once SuperTrend is against the trade.
+    st_len, st_fac = params.get("st_length", 10), params.get("st_factor", 1.3)
+    st_T = first_fire(lambda T, ser, n: check_supertrend_exit(
+        direction, _engine_series(warm, ohlc[:n], 75), length=st_len, factor=st_fac)[0])
+    out["SUPERTREND"] = (_ec_book(entry_price, qty, price_at(st_T), st_T, f"SuperTrend {st_len}/{st_fac:g} turned against the trade")
+                         if st_T else hold_to_eod("SuperTrend never turned - held to end of day"))
+
+    # ---- Profit target: +X% on the option, or after N minutes, whichever comes first (optionally with the -2% stop).
+    # The target is assumed to fill at its price (a limit order), or at the open if the option gapped past it. If the
+    # stop and the target are both touched within the same minute the stop is assumed to have come first.
+    def profit_target(with_stop_flag: bool) -> dict:
+        tgt = entry_price * (1 + _EC_TARGET_PCT / 100.0)
+        deadline = min(entry_ist + timedelta(minutes=_EC_TARGET_MINUTES), eod)
+        for r in opt_1m:
+            st = _to_naive_ist(r[0])
+            en = st + timedelta(minutes=1)
+            if st < entry_min + timedelta(minutes=1) or en > deadline:
+                continue
+            if with_stop_flag and r[3] <= stop_level:
+                return _ec_book(entry_price, qty, min(r[1], stop_level), en, "-2% stop-loss")
+            if r[2] >= tgt:
+                return _ec_book(entry_price, qty, max(r[1], tgt), en, f"+{_EC_TARGET_PCT:g}% target reached")
+        why = "end of day" if deadline >= eod else f"{_EC_TARGET_MINUTES} min elapsed"
+        return _ec_book(entry_price, qty, price_at(deadline), deadline, f"target not reached - exited ({why})")
+    out["PROFIT_TARGET"] = profit_target(False)
+    out["PROFIT_TARGET_STOP"] = profit_target(True)
 
     # ---- 1st 5 Min FIB
     first = next((b for b in buckets if b[0].strftime("%H:%M") == "09:15"), None)
@@ -12095,7 +12129,7 @@ def api_exit_compare_data():
             "actual_pct": r["pnl_pct"], "actual_pnl": r["pnl"], "results": json.loads(r["results"]),
             "actual_manual": (r["exit_reason"] or "").startswith("Manual"),
         })
-    outdated = sum(1 for t in trades if "RSI_SIMPLE_STOP" not in t["results"])
+    outdated = sum(1 for t in trades if "PROFIT_TARGET_STOP" not in t["results"])
     return jsonify({"trades": trades, "outdated": outdated, "coverage": {c["status"]: c["n"] for c in cov},
                     "strategies": [{"id": a, "name": b} for a, b in _EC_STRATS], "bands": band_names})
 
