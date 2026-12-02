@@ -132,6 +132,13 @@
     <tbody id="body"></tbody>
   </table></div>
 
+  <h3>Low Volume signals</h3>
+  <div class="sub" style="margin-bottom:8px;">Low Volume breakouts the scanner acted on or skipped, with the reason (logged only while its auto-entry is ON). These stocks come from the Top 10 movers list, so they are kept out of the alert-type table above.</div>
+  <div class="wrap"><table id="lvTbl">
+    <thead><tr><th>#</th><th>Symbol</th><th>Side</th><th>Breakout candle</th><th class="num">Price</th><th class="num">Breakout vol</th><th class="num">Past level</th><th>Result</th><th>Reason</th></tr></thead>
+    <tbody id="lvBody"></tbody>
+  </table></div>
+
   </div>
 
   <div id="rangeSec" style="display:none;">
@@ -280,12 +287,27 @@
       DATA = d;
       $("status").textContent = d.movers_note || "";
       renderAll();
+      loadLV();
       if (d.movers_state === "ranking") timer = setTimeout(load, 8000);
       else if (d.is_today) timer = setTimeout(load, 30000);
     } catch (e) {
       $("status").textContent = "Failed to load - see console";
       console.error(e);
     }
+  }
+  async function loadLV() {
+    try {
+      const res = await fetch("/api/alert-stats-lowvol?date=" + encodeURIComponent($("dateInput").value));
+      const d = await res.json();
+      const rows = (d.signals || []).map((x, i) =>
+        "<tr><td>" + (i + 1) + "</td><td><b>" + esc(x.symbol) + "</b></td>" +
+        "<td><span class='tag " + esc(x.side) + "'>" + esc(x.side) + "</span></td>" +
+        "<td>" + esc(x.bo_time) + "</td><td class='num'>" + esc(x.price) + "</td>" +
+        "<td class='num'>" + esc(x.bo_vol_x) + "&times;</td><td class='num'>" + esc(x.move_pct) + "%</td>" +
+        "<td class='" + (x.decision === "TAKEN" ? "pos" : "mut") + "'><b>" + esc(x.decision) + "</b></td>" +
+        "<td class='mut'>" + esc(x.reason) + "</td></tr>").join("");
+      $("lvBody").innerHTML = rows || "<tr><td colspan='9' class='mut'>No Low Volume signals logged for this day.</td></tr>";
+    } catch (e) { console.error(e); }
   }
   $("loadBtn").onclick = load;
   $("dateInput").onchange = () => { moversAsOf = null; load(); loadMovers(); };
