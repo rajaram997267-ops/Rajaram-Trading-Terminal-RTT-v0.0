@@ -269,8 +269,9 @@
     <h3 class="section-title">Live Confirmation Gate - decisions</h3>
     <div class="sub" style="margin-bottom:8px;">DRY = live trading was OFF, so nothing was ordered; this is what the gate would have decided. Latest 60 trades the gate looked at.</div>
     <div id="gateSummary" class="sub" style="margin-bottom:8px;"></div>
+    <div id="gateSummary2" class="sub" style="margin-bottom:8px;"></div>
     <div style="overflow-x:auto;"><table style="width:100%;">
-      <thead><tr><th>Entry time (IST)</th><th>Symbol</th><th>Side</th><th>Case</th><th>Decision</th><th>Paper entry spot</th><th>Decision spot</th><th>Deepest dip</th><th>Paper result</th><th>Reason</th></tr></thead>
+      <thead><tr><th>Entry time (IST)</th><th>Symbol</th><th>Side</th><th>Case</th><th>Decision</th><th>Case 2 (replay)</th><th>Paper entry spot</th><th>Decision spot</th><th>Deepest dip</th><th>Paper result</th><th>Reason</th></tr></thead>
       <tbody id="gateDecisionsBody"></tbody>
     </table></div>
   </div>
@@ -611,10 +612,18 @@
           document.getElementById("gateDecisionsBox").style.display = g.length ? "" : "none";
           const esc = v => String(v == null ? "" : v).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
           const col = r => r === "APPROVED" ? "var(--green)" : r === "WATCHING" ? "var(--muted)" : "var(--red)";
+          const c2Of = x => {
+            if (x.gate_mode === "2" && x.gate_result && x.gate_result !== "WATCHING") return { d: x.gate_result, src: "actual" };
+            if (x.case2) return { d: x.case2.decision, src: "replay", why: x.case2.why };
+            return null;
+          };
+          const c2Cell = x => { const c = c2Of(x); if (!c) return "<span style='opacity:.6'>-</span>";
+            return "<span title='" + (c.src === "actual" ? "Case 2 was the active mode for this trade" : "Replayed with the current Case 2 settings on 1-minute candles" + (c.why ? " (" + esc(c.why) + ")" : "")) +
+              "' style='color:" + col(c.d) + ";font-weight:700;'>" + esc(c.d) + "</span>" + (c.src === "replay" ? " <span style='opacity:.6;font-size:11px;'>replay</span>" : ""); };
           document.getElementById("gateDecisionsBody").innerHTML = g.map(x =>
             "<tr><td>" + esc(x.entry_time_ist || "-") + "</td><td><b>" + esc(x.symbol) + "</b></td><td>" + esc(x.direction) +
             "</td><td>" + esc(x.gate_mode || "1") + "</td><td style='color:" + col(x.gate_result) + ";font-weight:700;'>" + esc(x.gate_result) +
-            (x.gate_dry ? " <span style='opacity:.7;font-weight:400;'>(DRY)</span>" : "") + "</td><td>" + esc(x.gate_ref_spot) + "</td><td>" + esc(x.gate_decision_spot == null ? "-" : x.gate_decision_spot) +
+            (x.gate_dry ? " <span style='opacity:.7;font-weight:400;'>(DRY)</span>" : "") + "</td><td>" + c2Cell(x) + "</td><td>" + esc(x.gate_ref_spot) + "</td><td>" + esc(x.gate_decision_spot == null ? "-" : x.gate_decision_spot) +
             "</td><td>" + (x.gate_worst_pct ? Number(x.gate_worst_pct).toFixed(2) + "%" : "-") + "</td><td>" +
             (x.status === "OPEN" ? "<span style='opacity:.7'>open</span>" : (x.pnl_pct == null ? "-" :
               "<span style='color:" + (x.pnl_pct >= 0 ? "var(--green)" : "var(--red)") + "'>" + (x.pnl_pct > 0 ? "+" : "") + Number(x.pnl_pct).toFixed(2) + "%</span>")) +
@@ -625,6 +634,17 @@
           const parts = Object.keys(agg).map(k => k + ": " + agg[k].length + " closed, avg " + (agg[k].reduce((a, b) => a + b, 0) / agg[k].length).toFixed(2) + "%, " +
             Math.round(agg[k].filter(v => v > 0).length / agg[k].length * 100) + "% won");
           document.getElementById("gateSummary").textContent = parts.length ? "Paper result of closed trades by decision - " + parts.join("  |  ") : "";
+          // Case 2 view: the same trades judged by Case 2 only (actual result where Case 2 really ran, replay otherwise)
+          const agg2 = {}; let withC2 = 0;
+          g.forEach(x => { const c = c2Of(x); if (!c) return; withC2++;
+            if (x.status !== "OPEN" && x.pnl_pct != null) (agg2[c.d] = agg2[c.d] || []).push(x.pnl_pct); });
+          const prm = data.gate_case2_params;
+          const parts2 = ["APPROVED", "EXPIRED", "REJECTED"].filter(k => agg2[k]).map(k => k + ": " + agg2[k].length + " closed, avg " +
+            (agg2[k].reduce((a, b) => a + b, 0) / agg2[k].length).toFixed(2) + "%, " + Math.round(agg2[k].filter(v => v > 0).length / agg2[k].length * 100) + "% won");
+          document.getElementById("gateSummary2").textContent = withC2 ?
+            "Judged by Case 2 only" + (prm ? " (confirm " + prm.move + "%, max pullback " + prm.pullback + "%, wait " + prm.wait + " min, premium cap " + prm.chase + "%)" : "") +
+            " - " + withC2 + " of " + g.length + " trades covered: " + parts2.join("  |  ") +
+            (withC2 < g.length ? "  |  trades showing - need 'Prepare / update data' on the Gate Backtest tab" : "") : "";
         })();
         (function () {
           const box = document.getElementById("gatePendingBox");
