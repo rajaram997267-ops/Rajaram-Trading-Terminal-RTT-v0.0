@@ -614,9 +614,12 @@
           const col = r => r === "APPROVED" ? "var(--green)" : r === "WATCHING" ? "var(--muted)" : "var(--red)";
           const c2Of = x => {
             if (x.gate_mode === "2" && x.gate_result && x.gate_result !== "WATCHING") return { d: x.gate_result, src: "actual" };
-            if (x.case2) return { d: x.case2.decision, src: "replay", why: x.case2.why };
+            if (x.case2) return { d: x.case2.decision, src: "replay", why: x.case2.why, reason: x.case2.reason };
             return null;
           };
+          const reasonCell = x => { const c = c2Of(x);
+            if (c && c.src === "replay" && c.reason) return esc(c.reason) + "<div style='opacity:.6;font-size:11px;'>As run: " + esc(x.gate_note) + "</div>";
+            return esc(x.gate_note); };
           const c2Cell = x => { const c = c2Of(x); if (!c) return "<span style='opacity:.6'>-</span>";
             return "<span title='" + (c.src === "actual" ? "Case 2 was the active mode for this trade" : "Replayed with the current Case 2 settings on 1-minute candles" + (c.why ? " (" + esc(c.why) + ")" : "")) +
               "' style='color:" + col(c.d) + ";font-weight:700;'>" + esc(c.d) + "</span>" + (c.src === "replay" ? " <span style='opacity:.6;font-size:11px;'>replay</span>" : ""); };
@@ -627,7 +630,7 @@
             "</td><td>" + (x.gate_worst_pct ? Number(x.gate_worst_pct).toFixed(2) + "%" : "-") + "</td><td>" +
             (x.status === "OPEN" ? "<span style='opacity:.7'>open</span>" : (x.pnl_pct == null ? "-" :
               "<span style='color:" + (x.pnl_pct >= 0 ? "var(--green)" : "var(--red)") + "'>" + (x.pnl_pct > 0 ? "+" : "") + Number(x.pnl_pct).toFixed(2) + "%</span>")) +
-            "</td><td>" + esc(x.gate_note) + "</td></tr>").join("");
+            "</td><td>" + reasonCell(x) + "</td></tr>").join("");
           // Summary: average paper result of closed trades by gate decision (is the gate keeping out the losers?)
           const agg = {};
           g.filter(x => x.status !== "OPEN" && x.pnl_pct != null).forEach(x => { const k = x.gate_result; (agg[k] = agg[k] || []).push(x.pnl_pct); });
