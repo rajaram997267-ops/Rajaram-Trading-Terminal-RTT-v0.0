@@ -133,9 +133,9 @@
   </table></div>
 
   <h3>Low Volume signals</h3>
-  <div class="sub" style="margin-bottom:8px;">Low Volume breakouts the scanner acted on or skipped, with the reason (logged only while its auto-entry is ON). These stocks come from the Top 10 movers list, so they are kept out of the alert-type table above.</div>
+  <div class="sub" style="margin-bottom:8px;">Low Volume breakouts the scanner acted on or skipped, with the reason (signals are logged only while auto-entry is ON; trades opened from the scanner always appear). These stocks come from the Top 10 movers list, so they are kept out of the alert-type table above.</div>
   <div class="wrap"><table id="lvTbl">
-    <thead><tr><th>#</th><th>Symbol</th><th>Side</th><th>Breakout candle</th><th class="num">Price</th><th class="num">Breakout vol</th><th class="num">Past level</th><th>Result</th><th>Reason</th></tr></thead>
+    <thead><tr><th>#</th><th>Symbol</th><th>Side</th><th>Breakout candle</th><th class="num">Price</th><th class="num">Breakout vol</th><th class="num">Past level</th><th>Result</th><th class="num">Paper P&amp;L</th><th>Reason</th></tr></thead>
     <tbody id="lvBody"></tbody>
   </table></div>
 
@@ -305,8 +305,9 @@
         "<td>" + esc(x.bo_time) + "</td><td class='num'>" + esc(x.price) + "</td>" +
         "<td class='num'>" + esc(x.bo_vol_x) + "&times;</td><td class='num'>" + esc(x.move_pct) + "%</td>" +
         "<td class='" + (x.decision === "TAKEN" ? "pos" : "mut") + "'><b>" + esc(x.decision) + "</b></td>" +
+        "<td class='num " + ((x.pnl_pct || 0) >= 0 ? "pos" : "neg") + "'>" + (x.pnl_pct == null ? (x.trade_status === "OPEN" ? "open" : "-") : (x.pnl_pct > 0 ? "+" : "") + Number(x.pnl_pct).toFixed(2) + "%") + "</td>" +
         "<td class='mut'>" + esc(x.reason) + "</td></tr>").join("");
-      $("lvBody").innerHTML = rows || "<tr><td colspan='9' class='mut'>No Low Volume signals logged for this day.</td></tr>";
+      $("lvBody").innerHTML = rows || "<tr><td colspan='10' class='mut'>No Low Volume signals logged for this day.</td></tr>";
     } catch (e) { console.error(e); }
   }
   $("loadBtn").onclick = load;
