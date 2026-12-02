@@ -13213,6 +13213,43 @@ def _gbt_evaluate(trades: list, p: dict) -> dict:
             "half1_n": len(h1), "half2_n": len(h2)}
 
 
+def _gbt_reason_text(direction: str, ref: float, ref_prem, path: dict, exit_off, p: dict, sim: dict) -> str:
+    """A plain-English reason for one replayed Case 2 decision, in the same spirit as the live gate's own notes."""
+    sign = 1 if direction == "Buy" else -1
+    move, pb, wait = p["move"], p["pullback"], p["wait"]
+    confirm_at = move if move > 0 else 0.02
+    reject_at = pb if p["mode"] == "2" else (move if move > 0 else 0.05)
+    move_txt = f"{move:g}%" if move > 0 else "any move"
+    worst = best = 0.0
+    stop_off = None
+    for off, hi, lo, _c in path.get("s") or []:
+        if off > wait or (exit_off is not None and off > exit_off):
+            break
+        fav = ((hi - ref) / ref * 100.0) if sign == 1 else ((ref - lo) / ref * 100.0)
+        adv = ((ref - lo) / ref * 100.0) if sign == 1 else ((hi - ref) / ref * 100.0)
+        worst, best = max(worst, adv), max(best, fav)
+        stop_off = off
+        if adv >= reject_at or fav >= confirm_at:
+            break
+    tag = "Case 2 replay"
+    d, why = sim.get("decision"), sim.get("why")
+    if d == "APPROVED":
+        txt = (f"{tag} - approved at minute {sim.get('off')}: stock moved {best:+.2f}% in the trade's direction "
+               f"(needs {move_txt}), deepest dip -{worst:.2f}% (limit {pb:g}%)")
+        prem = sim.get("prem")
+        if prem and ref_prem:
+            txt += f"; option premium {prem:g} vs paper {ref_prem:g} ({(prem - ref_prem) / ref_prem * 100:+.1f}%)"
+        return txt
+    if d == "REJECTED" and why and "premium" in why:
+        return f"{tag} - rejected: confirmed ({best:+.2f}%) but the option premium had already run more than {p['chase']:g}%, so the live entry is skipped"
+    if d == "REJECTED":
+        return f"{tag} - rejected: stock went {worst:.2f}% against the trade, beyond the {pb:g}% pullback limit"
+    if why == "paper closed first":
+        return f"{tag} - expired: paper trade closed before the {move_txt} confirmation"
+    return (f"{tag} - expired: best move only {best:+.2f}% within {wait:g} min (needs {move_txt}); "
+            f"deepest dip -{worst:.2f}% (limit {pb:g}%)")
+
+
 def _gbt_replay_ids(ids: list, p: dict) -> dict:
     """Re-judges specific CLOSED paper trades under one gate setting p, from their prepared 1-minute paths
     (Gate Backtest 'Prepare / update data'). Returns {trade_id: {decision, why}}; a trade with no prepared
@@ -13239,7 +13276,8 @@ def _gbt_replay_ids(ids: list, p: dict) -> dict:
             if not ref or not r["entry_price"]:
                 continue
             sim = _gbt_simulate(r["direction"], ref, r["entry_price"], path, exit_off, p)
-            out[r["id"]] = {"decision": sim["decision"], "why": sim.get("why")}
+            out[r["id"]] = {"decision": sim["decision"], "why": sim.get("why"),
+                            "reason": _gbt_reason_text(r["direction"], ref, r["entry_price"], path, exit_off, p, sim)}
         except Exception:
             continue
     return out
