@@ -13213,6 +13213,38 @@ def _gbt_evaluate(trades: list, p: dict) -> dict:
             "half1_n": len(h1), "half2_n": len(h2)}
 
 
+def _gbt_replay_ids(ids: list, p: dict) -> dict:
+    """Re-judges specific CLOSED paper trades under one gate setting p, from their prepared 1-minute paths
+    (Gate Backtest 'Prepare / update data'). Returns {trade_id: {decision, why}}; a trade with no prepared
+    data is simply absent."""
+    out: dict = {}
+    ids = [int(i) for i in ids if i is not None]
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    with get_db() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT t.id, t.direction, t.entry_price, t.exit_price, t.exit_time, t.entry_time, t.spot_entry_price, g.path "
+            "FROM gate_bt_trades g JOIN paper_trades t ON t.id = g.trade_id "
+            f"WHERE g.status = 'ok' AND t.status = 'CLOSED' AND t.id IN ({marks})", tuple(ids)).fetchall()]
+    for r in rows:
+        try:
+            path = json.loads(r["path"])
+            entry_ist = datetime.fromisoformat(r["entry_time"]) + IST_OFFSET
+            exit_off = None
+            if r.get("exit_time"):
+                exit_off = int(((datetime.fromisoformat(r["exit_time"]) + IST_OFFSET)
+                                - entry_ist.replace(second=0, microsecond=0)).total_seconds() // 60)
+            ref = r.get("spot_entry_price") or path.get("ref0")
+            if not ref or not r["entry_price"]:
+                continue
+            sim = _gbt_simulate(r["direction"], ref, r["entry_price"], path, exit_off, p)
+            out[r["id"]] = {"decision": sim["decision"], "why": sim.get("why")}
+        except Exception:
+            continue
+    return out
+
+
 def _gbt_params_from_request() -> dict | None:
     a = request.args
     try:
@@ -15147,6 +15179,15 @@ def live_trading_data():
             "WHERE gate_result IS NOT NULL ORDER BY id DESC LIMIT 60").fetchall()]
         for _g in gate_decisions:
             _g["entry_time_ist"] = ist_stamp(_g.get("entry_time"))
+    gate_case2_params = None
+    try:   # the same trades re-judged under the CURRENT Case 2 settings (needs Gate Backtest data to be prepared)
+        gate_case2_params = {"mode": "2", "move": get_live_gate_move2_pct(), "wait": get_live_gate_window2_min(),
+                             "pullback": get_live_gate_pullback_pct(), "chase": get_live_gate_max_chase_pct()}
+        _replay = _gbt_replay_ids([g["id"] for g in gate_decisions], gate_case2_params)
+        for _g in gate_decisions:
+            _g["case2"] = _replay.get(_g["id"])
+    except Exception as e:
+        print(f"[live-trading] case 2 replay failed: {type(e).__name__}: {e}", flush=True)
     open_trades = [dict(t) for t in open_trades]
     _attach_rule_notes(open_trades)
     closed_trades = [dict(t) for t in closed_trades]
@@ -15182,6 +15223,7 @@ def live_trading_data():
         "failed": failed_trades,
         "pending": pending_trades,
         "gate_decisions": gate_decisions,
+        "gate_case2_params": gate_case2_params,
         "gate_enabled": get_live_gate_enabled(),
         "live_open": live_stats["live_open"],
         "live_closed": live_stats["live_closed"],
