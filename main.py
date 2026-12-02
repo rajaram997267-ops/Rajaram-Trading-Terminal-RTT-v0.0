@@ -10454,7 +10454,11 @@ def _lowvol_snapshot_loop() -> None:
                     _lowvol_take_snapshot(token, today)
         except Exception as e:
             print(f"[lowvol] snapshot loop: {type(e).__name__}: {e}", flush=True)
-        time.sleep(20)
+        try:
+            _lowvol_auto_tick()
+        except Exception as e:
+            print(f"[lowvol] auto tick: {type(e).__name__}: {e}", flush=True)
+        time.sleep(10)
 
 
 _lowvol_thread_started = False
@@ -10565,15 +10569,12 @@ def low_volume_page():
                            today=(datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"))
 
 
-@app.route("/api/lowvol")
-def api_lowvol():
-    """?list=snapshot (default; the 09:30 list if one was taken today, else live) or ?list=live."""
-    token = get_setting("upstox_access_token")
+def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> dict:
+    """The page data. want = snapshot (the 09:30 list if one was taken today, else live) or live."""
     if not token:
-        return jsonify({"status": "unavailable", "reason": "No Upstox access token saved yet."})
+        return {"status": "unavailable", "reason": "No Upstox access token saved yet."}
     now_ist = datetime.utcnow() + IST_OFFSET
     today = now_ist.strftime("%Y-%m-%d")
-    want = request.args.get("list", "snapshot")
     live = get_fno_movers_cached(token)
 
     snap = _lowvol_load_snapshot(today) if want != "live" else None
@@ -10582,8 +10583,8 @@ def api_lowvol():
     elif live:
         mode, lists, taken_at = "live", live, None
     else:
-        return jsonify({"status": "unavailable",
-                        "reason": "Previous closes are still loading, or Upstox could not be reached - retrying"})
+        return {"status": "unavailable",
+                "reason": "Previous closes are still loading, or Upstox could not be reached - retrying"}
     note = None
     if want != "live" and not snap:
         note = f"No {LOWVOL_SNAPSHOT_AT} snapshot was saved today - showing the live top movers instead."
@@ -10630,6 +10631,8 @@ def api_lowvol():
     gainers, losers = build(lists.get("gainers", []), "Buy"), build(lists.get("losers", []), "Sell")
     both = gainers + losers
     try:
+        if not attach:
+            raise StopIteration
         _attach_volume_readings(both, token, True)
         _attach_sector_0925(both, today, token)
         _attach_fno_rank(both, token, True)
@@ -10637,15 +10640,119 @@ def api_lowvol():
         _attach_oi_range(both, True)
         _attach_fut_spot(both, True)
         _attach_lot_value(both)
+    except StopIteration:
+        pass
     except Exception as e:
         print(f"[lowvol] attach failed: {type(e).__name__}: {e}", flush=True)
     gainers.sort(key=_lowvol_sort_key)
     losers.sort(key=_lowvol_sort_key)
-    return jsonify({
+    return {
         "status": "ok", "mode": mode, "snapshot_at": taken_at, "note": note,
         "as_of": (live or {}).get("as_of"), "market_open": _is_market_hours_ist(),
         "gainers": gainers, "losers": losers,
-    })
+    }
+
+
+@app.route("/api/lowvol")
+def api_lowvol():
+    return jsonify(_lowvol_compute(get_setting("upstox_access_token"), request.args.get("list", "snapshot")))
+
+
+
+# ---- Low Volume auto-entry (OFF by default; switch is on the Low Volume page) ----
+# A row that turns into a fresh LV Breakout is entered through the same entry path as
+# every other trade (paper or live, per the current Paper/Live setting). Every signal,
+# taken or skipped, is logged with the reason so the setup can be reviewed afterwards.
+LOWVOL_AUTO_DEFAULTS = {"max_age": 1.0, "max_chase_pct": 0.5, "min_bo_vol_x": 1.5}
+
+
+def _lowvol_auto_cfg() -> dict:
+    cfg = {"enabled": (get_setting("lowvol_auto_enabled", "0") or "0") == "1"}
+    for k, d in LOWVOL_AUTO_DEFAULTS.items():
+        try:
+            cfg[k] = float(get_setting(f"lowvol_auto_{k}", "") or d)
+        except (TypeError, ValueError):
+            cfg[k] = d
+    return cfg
+
+
+def _lowvol_signals_load(date_str: str) -> dict:
+    try:
+        return json.loads(get_setting(f"lowvol_signals_{date_str}", "") or "{}")
+    except Exception:
+        return {}
+
+
+def _lowvol_auto_tick() -> None:
+    cfg = _lowvol_auto_cfg()
+    if not cfg["enabled"]:
+        return
+    now = datetime.utcnow() + IST_OFFSET
+    if now.weekday() >= 5 or not ("09:30" <= now.strftime("%H:%M") < DERIVATIVES_CLOSE_HHMM):
+        return
+    if new_entry_blocked_by_clock():
+        return
+    token = get_setting("upstox_access_token")
+    d = _lowvol_compute(token, "snapshot", attach=False)
+    if d.get("status") != "ok":
+        return
+    today = now.strftime("%Y-%m-%d")
+    seen = _lowvol_signals_load(today)
+    changed = False
+    rows = [r for r in d["gainers"] + d["losers"] if (r.get("lowvol") or {}).get("state") == "breakout"]
+    for r in sorted(rows, key=lambda x: x["lowvol"].get("bo_ago", 99)):
+        lv, sym, side = r["lowvol"], r["symbol"], r["category"]
+        sig = f"{sym}|{lv['bo_time']}"
+        if sig in seen:
+            continue
+        price, move, why = r.get("trigger_price") or 0.0, lv.get("move_pct"), None
+        key = get_instrument_key(sym)
+        ltp = get_ltp(key, token) if key else None
+        if ltp:
+            price = float(ltp)
+            lvl = lv["level"]
+            move = round(((price - lvl) / lvl * 100.0) * (1 if side == "Buy" else -1), 2) if lvl else move
+        if lv.get("bo_ago", 99) > cfg["max_age"]:
+            why = f"Stale - breakout candle was {lv.get('bo_ago')} candle(s) ago (max {cfg['max_age']:g})"
+        elif move is not None and move > cfg["max_chase_pct"]:
+            why = f"Stretched - price is {move}% past the break level (max {cfg['max_chase_pct']:g}%)"
+        elif lv.get("bo_vol_x") is None or lv["bo_vol_x"] < cfg["min_bo_vol_x"]:
+            why = f"Weak breakout volume {lv.get('bo_vol_x')}x (min {cfg['min_bo_vol_x']:g}x)"
+        taken = False
+        if not why:
+            if price <= 0:
+                why = "No price available"
+            else:
+                taken, why = _open_trade_if_free(sym, side, price, alert_name="Low Volume breakout",
+                                                 scan_name="Low Volume Scanner")
+                why = why or "Trade opened"
+        seen[sig] = {"at": now.strftime("%H:%M:%S"), "symbol": sym, "side": side, "bo_time": lv["bo_time"],
+                     "price": round(price, 2), "bo_vol_x": lv.get("bo_vol_x"), "move_pct": move,
+                     "decision": "TAKEN" if taken else "SKIPPED", "reason": why}
+        changed = True
+        print(f"[lowvol-auto] {sym} {side} {lv['bo_time']}: {seen[sig]['decision']} - {why}", flush=True)
+    if changed:
+        set_setting(f"lowvol_signals_{today}", json.dumps(seen, separators=(",", ":")))
+
+
+@app.route("/api/lowvol/auto", methods=["GET", "POST"])
+def api_lowvol_auto():
+    if request.method == "POST":
+        b = request.get_json(silent=True) or {}
+        if "enabled" in b:
+            set_setting("lowvol_auto_enabled", "1" if b["enabled"] else "0")
+        for k, d in LOWVOL_AUTO_DEFAULTS.items():
+            if k in b:
+                try:
+                    v = float(b[k])
+                except (TypeError, ValueError):
+                    return jsonify({"status": "error", "message": f"{k} must be a number"}), 400
+                if v < 0:
+                    return jsonify({"status": "error", "message": f"{k} cannot be negative"}), 400
+                set_setting(f"lowvol_auto_{k}", str(v))
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    sigs = sorted(_lowvol_signals_load(today).values(), key=lambda x: x.get("at", ""), reverse=True)
+    return jsonify({"status": "ok", "config": _lowvol_auto_cfg(), "signals": sigs})
 
 
 @app.route("/api/lowvol/snapshot", methods=["POST"])
