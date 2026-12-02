@@ -12809,6 +12809,18 @@ def api_alert_stats():
                     "rows": [{k: v for k, v in r.items() if k != "_sort"} for r in rows], "summary": summ})
 
 
+@app.route("/api/alert-stats-lowvol")
+def api_alert_stats_lowvol():
+    """Low Volume scanner signals (taken and skipped, with reasons) for one day - shown on the Alert Stats page."""
+    date_str = request.args.get("date") or _ist_today_str()
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+    sigs = sorted(_lowvol_signals_load(date_str).values(), key=lambda x: (x.get("bo_time", ""), x.get("at", "")))
+    return jsonify({"date": date_str, "signals": sigs})
+
+
 @app.route("/api/alert-stats-range")
 def api_alert_stats_range():
     """Multi-day monitoring. ?days=N (last N weekdays up to today) &top=5|10|15|20|30.
