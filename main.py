@@ -8519,11 +8519,33 @@ def _exit_check_loop() -> None:
             run_paper_trade_check()
         except Exception as e:
             print(f"[exit-check-loop] error: {e}")
+        time.sleep(EXIT_CHECK_INTERVAL_SECONDS)
+
+
+_gate_thread_started = False
+
+
+def _gate_loop() -> None:
+    """The Live Confirmation Gate's own loop, independent of the exit check so a slow exit pass
+    can no longer delay a gate decision. process_live_gate_pending() has exactly ONE caller (this
+    loop) - never call it from anywhere else, or one trade could be released twice."""
+    while True:
+        if not _is_market_hours_ist():
+            time.sleep(60)
+            continue
         try:
             process_live_gate_pending()
         except Exception as e:
             print(f"[live-gate] loop error: {e}")
-        time.sleep(EXIT_CHECK_INTERVAL_SECONDS)
+        time.sleep(3)
+
+
+def ensure_gate_loop_started() -> None:
+    global _gate_thread_started
+    if _gate_thread_started:
+        return
+    _gate_thread_started = True
+    threading.Thread(target=_gate_loop, daemon=True, name="live-gate").start()
 
 
 def ensure_exit_check_loop_started() -> None:
@@ -16031,6 +16053,7 @@ except Exception as _init_err:
     print(f"[init_db] database unavailable at startup ({_init_err}); retrying in background")
     threading.Thread(target=_init_db_with_retry, daemon=True, name="init-db-retry").start()
 ensure_exit_check_loop_started()  # same: starts on import, tab-independent from here on
+ensure_gate_loop_started()  # the Live Confirmation Gate's own loop
 ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
