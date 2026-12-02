@@ -12787,6 +12787,19 @@ def api_alert_stats():
         rows.append({"symbol": sym, "alert_type": (a.get("alert_name") or a.get("scan_name") or "").strip(),
                      "category": cat, "time": t_ist.strftime("%H:%M:%S") if t_ist else "",
                      "_sort": t_ist.isoformat() if t_ist else "", "mover": m, "agrees": agrees})
+    try:
+        for ev in _lowvol_day_events(date_str):          # Low Volume breakouts count as alerts here too
+            sym, cat = (ev.get("symbol") or "").strip().upper(), ev.get("side")
+            if not sym or cat not in ("Buy", "Sell"):
+                continue
+            hm = str(ev.get("bo_time") or "")
+            hms = hm + ":00" if len(hm) == 5 else hm
+            m = movers_map.get(sym)
+            agrees = ((m["type"] == "gain") == (cat == "Buy")) if m else None
+            rows.append({"symbol": sym, "alert_type": f"Low Volume breakout - {cat}", "category": cat,
+                         "time": hms, "_sort": f"{date_str}T{hms}", "mover": m, "agrees": agrees})
+    except Exception as e:
+        print(f"[alert-stats] low volume rows failed: {type(e).__name__}: {e}", flush=True)
     rows.sort(key=lambda r: r["_sort"])
     summary: dict = {}
     for r in rows:
@@ -12809,16 +12822,10 @@ def api_alert_stats():
                     "rows": [{k: v for k, v in r.items() if k != "_sort"} for r in rows], "summary": summ})
 
 
-@app.route("/api/alert-stats-lowvol")
-def api_alert_stats_lowvol():
-    """Low Volume scanner activity for one day, shown on the Alert Stats page: the logged signals (taken and
-    skipped, with reasons - logged only while auto-entry is ON) PLUS every paper trade that was opened from the
-    Low Volume scanner (auto or the manual Enter button), with its paper result."""
-    date_str = request.args.get("date") or _ist_today_str()
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+def _lowvol_day_events(date_str: str) -> list:
+    """Everything the Low Volume scanner did on one IST day: the logged signals (taken and skipped, with reasons -
+    logged only while auto-entry is ON) plus every paper trade opened from the scanner (auto or manual Enter)
+    that has no logged signal, each with its paper result."""
     sigs = sorted(_lowvol_signals_load(date_str).values(), key=lambda x: (x.get("bo_time", ""), x.get("at", "")))
     trades = []
     try:
@@ -12854,7 +12861,17 @@ def api_alert_stats_lowvol():
                     "reason": "Trade opened from the Low Volume scanner (manual Enter or no signal logged)",
                     "pnl_pct": t.get("pnl_pct") if t.get("status") == "CLOSED" else None,
                     "trade_status": t.get("status")})
-    return jsonify({"date": date_str, "signals": out})
+    return out
+
+
+@app.route("/api/alert-stats-lowvol")
+def api_alert_stats_lowvol():
+    date_str = request.args.get("date") or _ist_today_str()
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+    return jsonify({"date": date_str, "signals": _lowvol_day_events(date_str)})
 
 
 @app.route("/api/alert-stats-range")
