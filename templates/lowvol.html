@@ -594,6 +594,20 @@
   </div>
 
   <div class="main-content" style="padding-top:12px;">
+    <div id="autoPanel" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+      <div class="lv-toolbar">
+        <label style="display:flex; gap:6px; align-items:center; font-weight:600;">
+          <input type="checkbox" id="autoEnabled" onchange="saveAuto()"> Auto-entry on LV Breakout
+        </label>
+        <span id="autoStatus" style="font-size:12px; color:var(--muted);"></span>
+        <label style="font-size:12px;">Max candles old <input type="number" step="1" min="0" id="autoMaxAge" style="width:60px;" onchange="saveAuto()"></label>
+        <label style="font-size:12px;">Max % past level <input type="number" step="0.1" min="0" id="autoChase" style="width:60px;" onchange="saveAuto()"></label>
+        <label style="font-size:12px;">Min breakout vol &times; <input type="number" step="0.1" min="0" id="autoVol" style="width:60px;" onchange="saveAuto()"></label>
+        <button type="button" onclick="document.getElementById('autoLog').style.display = document.getElementById('autoLog').style.display === 'none' ? 'block' : 'none'">Signal log</button>
+      </div>
+      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Follows your current Paper/Live setting. One trade at a time. Every signal below is logged as taken or skipped with the reason.</div>
+      <div id="autoLog" style="display:none; margin-top:8px; font-size:12px;"></div>
+    </div>
     <div id="lvNote" class="lv-note" style="display:none;"></div>
     <div id="alertsContainer"><div class="empty">Loading...</div></div>
   </div>
@@ -831,6 +845,36 @@
       refreshLV(true);
     }
 
+
+    async function loadAuto() {
+      try {
+        const d = await (await fetch("/api/lowvol/auto")).json();
+        if (d.status !== "ok") return;
+        const c = d.config;
+        if (document.activeElement && document.activeElement.tagName !== "INPUT") {
+          document.getElementById("autoEnabled").checked = c.enabled;
+          document.getElementById("autoMaxAge").value = c.max_age;
+          document.getElementById("autoChase").value = c.max_chase_pct;
+          document.getElementById("autoVol").value = c.min_bo_vol_x;
+        }
+        document.getElementById("autoStatus").textContent = c.enabled ? "ON" : "OFF";
+        document.getElementById("autoStatus").style.color = c.enabled ? "var(--green)" : "var(--muted)";
+        const rows = d.signals.map(s => `<tr><td>${escapeHtml(s.at)}</td><td>${escapeHtml(s.symbol)}</td><td>${s.side}</td><td>${escapeHtml(s.bo_time)}</td><td>${s.price}</td><td>${s.bo_vol_x}&times;</td><td>${s.move_pct}%</td><td style="color:${s.decision === "TAKEN" ? "var(--green)" : "var(--muted)"}">${s.decision}</td><td>${escapeHtml(s.reason)}</td></tr>`).join("");
+        document.getElementById("autoLog").innerHTML = rows
+          ? `<table style="width:100%; text-align:left;"><tr><th>Time</th><th>Stock</th><th>Side</th><th>Candle</th><th>Price</th><th>Vol</th><th>Past level</th><th>Result</th><th>Reason</th></tr>${rows}</table>`
+          : "No signals yet today.";
+      } catch (e) { console.error(e); }
+    }
+    async function saveAuto() {
+      const body = { enabled: document.getElementById("autoEnabled").checked,
+        max_age: document.getElementById("autoMaxAge").value, max_chase_pct: document.getElementById("autoChase").value,
+        min_bo_vol_x: document.getElementById("autoVol").value };
+      const res = await fetch("/api/lowvol/auto", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+      if (!res.ok) alert((await res.json()).message || "Could not save");
+      loadAuto();
+    }
+    loadAuto();
+    setInterval(loadAuto, 10000);
     refreshLV(true);
     setInterval(refreshLV, 10000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshLV(true); });
