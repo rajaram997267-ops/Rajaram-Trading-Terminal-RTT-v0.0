@@ -12811,14 +12811,50 @@ def api_alert_stats():
 
 @app.route("/api/alert-stats-lowvol")
 def api_alert_stats_lowvol():
-    """Low Volume scanner signals (taken and skipped, with reasons) for one day - shown on the Alert Stats page."""
+    """Low Volume scanner activity for one day, shown on the Alert Stats page: the logged signals (taken and
+    skipped, with reasons - logged only while auto-entry is ON) PLUS every paper trade that was opened from the
+    Low Volume scanner (auto or the manual Enter button), with its paper result."""
     date_str = request.args.get("date") or _ist_today_str()
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
         return jsonify({"error": "date must be YYYY-MM-DD"}), 400
     sigs = sorted(_lowvol_signals_load(date_str).values(), key=lambda x: (x.get("bo_time", ""), x.get("at", "")))
-    return jsonify({"date": date_str, "signals": sigs})
+    trades = []
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT id, symbol, direction, entry_time, spot_entry_price, status, pnl_pct FROM paper_trades "
+                "WHERE scan_name = 'Low Volume Scanner' OR alert_name = 'Low Volume breakout' "
+                "ORDER BY id DESC LIMIT 300").fetchall()
+        for r in rows:
+            r = dict(r)
+            stamp = ist_stamp(r.get("entry_time"))
+            if stamp[:10] == date_str:
+                trades.append({**r, "entry_ist": stamp[11:19]})
+    except Exception as e:
+        print(f"[alert-stats-lowvol] trades query failed: {type(e).__name__}: {e}", flush=True)
+    used = set()
+    out = []
+    for sg in sigs:
+        row = dict(sg)
+        if sg.get("decision") == "TAKEN":
+            for t in trades:
+                if t["id"] not in used and t["symbol"] == sg.get("symbol") and t["direction"] == sg.get("side"):
+                    used.add(t["id"])
+                    row["pnl_pct"] = t.get("pnl_pct") if t.get("status") == "CLOSED" else None
+                    row["trade_status"] = t.get("status")
+                    break
+        out.append(row)
+    for t in sorted(trades, key=lambda x: x["entry_ist"]):      # trades with no logged signal, e.g. the manual Enter button
+        if t["id"] in used:
+            continue
+        out.append({"symbol": t["symbol"], "side": t["direction"], "bo_time": t["entry_ist"][:5],
+                    "price": t.get("spot_entry_price"), "bo_vol_x": None, "move_pct": None, "decision": "TAKEN",
+                    "reason": "Trade opened from the Low Volume scanner (manual Enter or no signal logged)",
+                    "pnl_pct": t.get("pnl_pct") if t.get("status") == "CLOSED" else None,
+                    "trade_status": t.get("status")})
+    return jsonify({"date": date_str, "signals": out})
 
 
 @app.route("/api/alert-stats-range")
