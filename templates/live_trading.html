@@ -699,6 +699,10 @@
       await fetch("/api/paper-trading/check", { method: "POST" }).catch(() => {});
       await refreshTrades();
     }, 60000);
+
+    // Refresh the list (gate decisions, open/closed trades) more often. Read-only: it does not
+    // trigger exit checks, and it pauses while the tab is hidden.
+    setInterval(() => { if (!document.hidden) refreshTrades(); }, 15000);
   </script>
 </body>
 </html>
