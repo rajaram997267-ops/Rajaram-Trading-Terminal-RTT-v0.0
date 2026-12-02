@@ -10683,6 +10683,31 @@ def _lowvol_signals_load(date_str: str) -> dict:
         return {}
 
 
+def _lowvol_volume_rule(sym: str, side: str, price: float, token: str):
+    """The Settings 'Volume entry rule' (only enter when volume is Strong), applied the same way the
+    Chartink path applies it. Returns (skip_reason or None, (label, ratio, asof) or None)."""
+    reading = _build_volume_reading(sym, token)
+    _vol_reading_cache[sym] = reading
+    if reading.get("status") != "ok":
+        r = f"Volume entry rule: no usable volume reading ({reading.get('status')})"
+        _log_volume_entry_decision(sym, side, "skipped", r)
+        return r, None
+    sd = reading["buy" if side == "Buy" else "sell"]
+    label, ratio = sd.get("label"), sd.get("ratio")
+    age = ((datetime.utcnow() + IST_OFFSET) - (reading["candle_start_ist"] + timedelta(minutes=5))).total_seconds() / 60.0
+    if age > _VOL_ENTRY_MAX_READING_AGE_MINUTES:
+        r = f"Volume entry rule: volume reading is stale (as of {reading['asof']})"
+        _log_volume_entry_decision(sym, side, "skipped", r)
+        return r, None
+    if label != "Strong":
+        r = f"Volume entry rule: volume {label} ({ratio}x), not Strong"
+        _log_volume_entry_decision(sym, side, "skipped", r)
+        _log_volume_alert(sym, side, price, label, ratio, reading["asof"], "SKIPPED")
+        return r, None
+    _auto_pick_context[(sym.upper(), side)] = (time.time(), label, ratio)
+    return None, (label, ratio, reading["asof"])
+
+
 def _lowvol_auto_tick() -> None:
     cfg = _lowvol_auto_cfg()
     if not cfg["enabled"]:
@@ -10718,6 +10743,17 @@ def _lowvol_auto_tick() -> None:
             why = f"Stretched - price is {move}% past the break level (max {cfg['max_chase_pct']:g}%)"
         elif lv.get("bo_vol_x") is None or lv["bo_vol_x"] < cfg["min_bo_vol_x"]:
             why = f"Weak breakout volume {lv.get('bo_vol_x')}x (min {cfg['min_bo_vol_x']:g}x)"
+        # The same Settings switches the Chartink webhook path checks before it opens a trade.
+        if not why:
+            if side == "Buy" and not get_buy_alerts_enabled():
+                why = "Buy alerts are switched off in Settings"
+            elif side == "Sell" and not get_sell_alerts_enabled():
+                why = "Sell alerts are switched off in Settings"
+            elif not is_after_entry_time_filter():
+                why = "Before the entry-time filter in Settings"
+        vol_ctx = None
+        if not why and get_volume_entry_enabled():
+            why, vol_ctx = _lowvol_volume_rule(sym, side, price, token)
         taken = False
         if not why:
             if price <= 0:
@@ -10726,6 +10762,11 @@ def _lowvol_auto_tick() -> None:
                 taken, why = _open_trade_if_free(sym, side, price, alert_name="Low Volume breakout",
                                                  scan_name="Low Volume Scanner")
                 why = why or "Trade opened"
+                if vol_ctx:
+                    _log_volume_alert(sym, side, price, vol_ctx[0], vol_ctx[1], vol_ctx[2],
+                                      "ENTERED" if taken else "STRONG_NOT_TAKEN")
+                    _log_volume_entry_decision(sym, side, "ENTERED" if taken else "skipped",
+                                               f"Strong {vol_ctx[1]}x as of {vol_ctx[2]}" + ("" if taken else f" but {why}"))
         seen[sig] = {"at": now.strftime("%H:%M:%S"), "symbol": sym, "side": side, "bo_time": lv["bo_time"],
                      "price": round(price, 2), "bo_vol_x": lv.get("bo_vol_x"), "move_pct": move,
                      "decision": "TAKEN" if taken else "SKIPPED", "reason": why}
