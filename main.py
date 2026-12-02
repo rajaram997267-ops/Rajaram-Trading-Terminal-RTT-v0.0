@@ -12,6 +12,7 @@ import os
 import re
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import time
 import urllib.error
 import urllib.parse
@@ -10391,6 +10392,313 @@ def api_chart(symbol):
     })
 
 
+# ---------------------------------------------------------------------------
+# Low Volume scanner (page: /low-volume).
+# Idea: after 09:30, a 5-min candle with the day's LOWEST volume is a pause; the
+# breakout of that candle in the direction of the day's mover (above its high for
+# a Top Gainer = Buy, below its low for a Top Loser = Sell) has given good
+# momentum. The page lists the top F&O gainers (left) and losers (right) - frozen
+# at 09:30 by default - with a low-volume-breakout badge on each row, plus all
+# the Dashboard's chips and its Enter / Chart buttons. Read-only except the Enter
+# button, which uses the same manual-entry path as the Dashboard.
+# ---------------------------------------------------------------------------
+LOWVOL_MIN_START = "09:30"        # the low-volume candle must START at or after this time
+LOWVOL_SNAPSHOT_AT = "09:30"      # the gainers / losers list is frozen at this time
+LOWVOL_SNAPSHOT_LATEST = "09:40"  # a snapshot is only taken if the server is up by this time
+_lowvol_cache: dict = {}          # symbol -> (5-min slot, closed candles of today)
+_lowvol_lock = threading.Lock()
+
+
+def _lowvol_snapshot_key(date_str: str) -> str:
+    return f"lowvol_snapshot_{date_str}"
+
+
+def _lowvol_load_snapshot(date_str: str) -> dict | None:
+    raw = get_setting(_lowvol_snapshot_key(date_str))
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _lowvol_take_snapshot(token: str, date_str: str, force: bool = False) -> dict | None:
+    """Freezes today's top F&O gainers / losers (rank, % and price at this moment)."""
+    if not force:
+        have = _lowvol_load_snapshot(date_str)
+        if have:
+            return have
+    data = get_fno_movers_cached(token)
+    if not data or (not data.get("gainers") and not data.get("losers")):
+        return None
+    snap = {
+        "taken_at": (datetime.utcnow() + IST_OFFSET).strftime("%H:%M"),
+        "as_of": data.get("as_of"),
+        "gainers": [{"symbol": r["symbol"], "rank": r["rank"], "pct": r["pct"], "ltp": r["ltp"]} for r in data.get("gainers", [])],
+        "losers": [{"symbol": r["symbol"], "rank": r["rank"], "pct": r["pct"], "ltp": r["ltp"]} for r in data.get("losers", [])],
+    }
+    set_setting(_lowvol_snapshot_key(date_str), json.dumps(snap, separators=(",", ":")))
+    return snap
+
+
+def _lowvol_snapshot_loop() -> None:
+    while True:
+        try:
+            now = datetime.utcnow() + IST_OFFSET
+            hm = now.strftime("%H:%M")
+            if now.weekday() < 5 and LOWVOL_SNAPSHOT_AT <= hm <= LOWVOL_SNAPSHOT_LATEST:
+                token = get_setting("upstox_access_token")
+                today = now.strftime("%Y-%m-%d")
+                if token and not _lowvol_load_snapshot(today):
+                    _lowvol_take_snapshot(token, today)
+        except Exception as e:
+            print(f"[lowvol] snapshot loop: {type(e).__name__}: {e}", flush=True)
+        time.sleep(20)
+
+
+_lowvol_thread_started = False
+
+
+def ensure_lowvol_snapshot_loop_started() -> None:
+    global _lowvol_thread_started
+    if _lowvol_thread_started:
+        return
+    _lowvol_thread_started = True
+    threading.Thread(target=_lowvol_snapshot_loop, daemon=True, name="lowvol-snapshot").start()
+
+
+def _lowvol_closed_candles(symbol: str, token: str, slot: str, now_min: int, today: str) -> list | None:
+    """Today's CLOSED 5-min candles (with volume) for one symbol, cached per 5-minute slot."""
+    hit = _lowvol_cache.get(symbol)
+    if hit and hit[0] == slot:
+        return hit[1]
+    key = get_instrument_key(symbol)
+    if not key:
+        return hit[1] if hit else None
+    try:
+        raw = _vol_fetch_candles(
+            f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5", token)
+    except Exception as e:
+        print(f"[lowvol] {symbol}: candles failed: {type(e).__name__}: {e}", flush=True)
+        return hit[1] if hit else None
+    closed = []
+    for c in raw:
+        ts = str(c[0])
+        if ts[:10] != today:
+            continue
+        hm = ts[11:16]
+        if int(hm[:2]) * 60 + int(hm[3:]) + 5 > now_min:     # still forming
+            continue
+        closed.append({"hm": hm, "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)})
+    if len(_lowvol_cache) > 400:
+        _lowvol_cache.clear()
+    _lowvol_cache[symbol] = (slot, closed)
+    return closed
+
+
+def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
+    """The low-volume-breakout reading for one stock. side = 'Buy' (Top Gainer) or 'Sell' (Top Loser).
+    state: breakout (a candle CLOSED beyond the low-volume candle's high/low, in the mover's direction),
+    waiting (low-volume candle found, no close beyond either side yet), failed (a candle closed beyond the
+    OPPOSITE side first), none (no valid low-volume candle yet)."""
+    out: dict = {"state": "none"}
+    if not closed or len(closed) < 4:
+        out["note"] = "Too early - fewer than 4 closed 5-min candles"
+        return out
+    vols = [c["v"] for c in closed]
+    cand = [i for i, v in enumerate(vols) if v > 0]
+    if not cand:
+        out["note"] = "No volume data"
+        return out
+    mi = min(cand, key=lambda i: (vols[i], -i))          # lowest volume of the day so far; a tie -> the later candle
+    lv = closed[mi]
+    if lv["hm"] < LOWVOL_MIN_START:
+        out["note"] = f"Day's lowest-volume candle is {lv['hm']} (before {LOWVOL_MIN_START})"
+        return out
+    avg = sum(vols) / len(vols)
+    buy = side == "Buy"
+    level = lv["h"] if buy else lv["l"]
+    stop = lv["l"] if buy else lv["h"]
+    out.update({
+        "state": "waiting", "lv_time": lv["hm"], "lv_volume": int(lv["v"]),
+        "lv_vs_avg": round(lv["v"] / avg, 2) if avg > 0 else None,
+        "level": round(level, 2), "stop": round(stop, 2),
+    })
+    after = closed[mi + 1:]
+    for k, c in enumerate(after):
+        beyond = c["c"] > lv["h"] if buy else c["c"] < lv["l"]
+        opposite = c["c"] < lv["l"] if buy else c["c"] > lv["h"]
+        if beyond:
+            out.update({
+                "state": "breakout", "bo_time": c["hm"], "bo_close": round(c["c"], 2),
+                "bo_vol_x": round(c["v"] / lv["v"], 1) if lv["v"] > 0 else None,
+                "bo_ago": len(after) - 1 - k,            # closed candles since the breakout candle
+            })
+            break
+        if opposite:
+            out.update({"state": "failed", "fail_time": c["hm"]})
+            break
+    ref = ltp if ltp else (closed[-1]["c"] if closed else None)
+    if ref:
+        out["move_pct"] = round(((ref - level) / level * 100.0) * (1 if buy else -1), 2) if level else None
+        if out["state"] == "waiting":
+            out["live_break"] = (ref > level) if buy else (ref < level)
+    return out
+
+
+def _lowvol_sort_key(a: dict) -> tuple:
+    lv = a.get("lowvol") or {}
+    st = lv.get("state")
+    if st == "breakout":
+        return (0, lv.get("bo_ago", 99), a.get("rank", 99))
+    if st == "waiting":
+        return (1 if lv.get("live_break") else 2, 0, a.get("rank", 99))
+    if st == "failed":
+        return (3, 0, a.get("rank", 99))
+    return (4, 0, a.get("rank", 99))
+
+
+@app.route("/low-volume")
+def low_volume_page():
+    return render_template("lowvol.html", active_tab="lowvol",
+                           today=(datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"))
+
+
+@app.route("/api/lowvol")
+def api_lowvol():
+    """?list=snapshot (default; the 09:30 list if one was taken today, else live) or ?list=live."""
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "unavailable", "reason": "No Upstox access token saved yet."})
+    now_ist = datetime.utcnow() + IST_OFFSET
+    today = now_ist.strftime("%Y-%m-%d")
+    want = request.args.get("list", "snapshot")
+    live = get_fno_movers_cached(token)
+
+    snap = _lowvol_load_snapshot(today) if want != "live" else None
+    if snap:
+        mode, lists, taken_at = "snapshot", snap, snap.get("taken_at")
+    elif live:
+        mode, lists, taken_at = "live", live, None
+    else:
+        return jsonify({"status": "unavailable",
+                        "reason": "Previous closes are still loading, or Upstox could not be reached - retrying"})
+    note = None
+    if want != "live" and not snap:
+        note = f"No {LOWVOL_SNAPSHOT_AT} snapshot was saved today - showing the live top movers instead."
+
+    eff = now_ist - timedelta(seconds=3)
+    now_min = eff.hour * 60 + eff.minute
+    slot = _fno_movers_slot(now_ist)
+    syms = [r["symbol"] for r in lists.get("gainers", [])] + [r["symbol"] for r in lists.get("losers", [])]
+    live_px = {r["symbol"]: r["ltp"] for r in (live or {}).get("gainers", []) + (live or {}).get("losers", [])}
+
+    def _need(s):
+        h = _lowvol_cache.get(s)
+        return not (h and h[0] == slot)
+
+    with _lowvol_lock:
+        todo = [s for s in syms if _need(s)]
+        if todo:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                list(pool.map(lambda s: _lowvol_closed_candles(s, token, slot, now_min, today), todo))
+
+    prev_closes = _get_prev_closes(token) or {}
+
+    def build(rows: list, side: str) -> list:
+        out = []
+        for r in rows:
+            sym = r["symbol"]
+            closed = (_lowvol_cache.get(sym) or (None, None))[1]
+            px = live_px.get(sym) or (closed[-1]["c"] if closed else r.get("ltp"))
+            pc = prev_closes.get(sym)
+            pct_now = round((px - pc) / pc * 100.0, 2) if px and pc else r.get("pct")
+            out.append({
+                "id": None, "symbol": sym, "category": side, "rank": r["rank"],
+                "snap_pct": r.get("pct"), "trigger_price": round(px, 2) if px else None,
+                "pct_change_today": pct_now,
+                "scan_name": "Top Gainer" if side == "Buy" else "Top Loser",
+                "scan_names": ["Top Gainer" if side == "Buy" else "Top Loser"],
+                "alert_name": ("Top Gainer" if side == "Buy" else "Top Loser") + f" #{r['rank']}",
+                "triggered_at": (taken_at if mode == "snapshot" else (live or {}).get("as_of")) or "",
+                "created_at": "", "sector": get_sector(sym),
+                "lowvol": _lowvol_analyze(closed, side, live_px.get(sym)),
+            })
+        return out
+
+    gainers, losers = build(lists.get("gainers", []), "Buy"), build(lists.get("losers", []), "Sell")
+    both = gainers + losers
+    try:
+        _attach_volume_readings(both, token, True)
+        _attach_sector_0925(both, today, token)
+        _attach_fno_rank(both, token, True)
+        _attach_oi_trend(both, token, True)
+        _attach_oi_range(both, True)
+        _attach_fut_spot(both, True)
+        _attach_lot_value(both)
+    except Exception as e:
+        print(f"[lowvol] attach failed: {type(e).__name__}: {e}", flush=True)
+    gainers.sort(key=_lowvol_sort_key)
+    losers.sort(key=_lowvol_sort_key)
+    return jsonify({
+        "status": "ok", "mode": mode, "snapshot_at": taken_at, "note": note,
+        "as_of": (live or {}).get("as_of"), "market_open": _is_market_hours_ist(),
+        "gainers": gainers, "losers": losers,
+    })
+
+
+@app.route("/api/lowvol/snapshot", methods=["POST"])
+def api_lowvol_snapshot():
+    """Saves the CURRENT top gainers / losers as today's list (for a day the 09:30 one was missed)."""
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "error", "message": "No Upstox access token saved yet."}), 400
+    snap = _lowvol_take_snapshot(token, (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"), force=True)
+    if not snap:
+        return jsonify({"status": "error", "message": "Top movers are not available right now."}), 502
+    return jsonify({"status": "ok", "taken_at": snap["taken_at"]})
+
+
+@app.route("/api/lowvol/enter", methods=["POST"])
+def api_lowvol_enter():
+    """The Enter button on the Low Volume page: same checks and same entry path as the Dashboard's manual Enter,
+    for a stock that is not an alert row (so it comes by symbol + side, not by alert id)."""
+    body = request.get_json(silent=True) or {}
+    symbol = (body.get("symbol") or "").strip().upper()
+    category = body.get("category")
+    if not symbol or category not in ("Buy", "Sell"):
+        return jsonify({"status": "error", "message": "Symbol and Buy/Sell are required"}), 400
+    _auto_exit = get_auto_exit_time()
+    if _auto_exit and _ist_hhmm() >= _auto_exit:
+        return jsonify({"status": "error",
+                        "message": f"Auto-exit time ({_auto_exit} IST) has passed - a trade opened now would be closed again immediately."}), 409
+    with get_db() as conn:
+        already_open = conn.execute(
+            "SELECT id FROM paper_trades WHERE status = 'OPEN' OR live_status IN ('OPEN', 'PENDING', 'ENTERING') LIMIT 1"
+        ).fetchone()
+    if already_open:
+        return jsonify({"status": "error", "message": "A trade is already open - exit it first before manually entering another"}), 409
+    token = get_setting("upstox_access_token")
+    price_val = 0.0
+    key = get_instrument_key(symbol)
+    if token and key:
+        ltp = get_ltp(key, token)
+        price_val = float(ltp) if ltp else 0.0
+    if price_val <= 0:
+        try:
+            price_val = float(body.get("price") or 0)
+        except (TypeError, ValueError):
+            price_val = 0.0
+    if price_val <= 0:
+        return jsonify({"status": "error", "message": "Could not get a price for this stock"}), 400
+    created, skip_reason = _open_trade_if_free(symbol, category, price_val,
+                                               alert_name="Low Volume breakout", scan_name="Low Volume Scanner")
+    if not created:
+        return jsonify({"status": "error", "message": skip_reason or "Entry was skipped"}), 422
+    return jsonify({"status": "ok", "symbol": symbol, "category": category})
+
+
 @app.route("/clear", methods=["POST"])
 def clear_alerts():
     with get_db() as conn:
@@ -15579,6 +15887,7 @@ ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
 ensure_oi_range_loop_started()
+ensure_lowvol_snapshot_loop_started()
 
 # ---------------------------------------------------------------------------
 # Date-wise "what if" reports (read-only, nothing is written to the DB):
