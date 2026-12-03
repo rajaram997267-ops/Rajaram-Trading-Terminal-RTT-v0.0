@@ -95,12 +95,20 @@ _WS_BADGE_JS = ("<script>(function(){if(window.__wsBadge)return;window.__wsBadge
     "tick();setInterval(tick,3000);})();</script>")
 
 
+_TAB_ORDER_JS = ("<script>/*__tabOrder*/document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tabbar').forEach("
+                  "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]');"
+                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}});});</script>")
+
+
 @app.after_request
 def _inject_inr_helper(resp):
     try:
         if resp.mimetype == "text/html" and not resp.direct_passthrough:
             body = resp.get_data(as_text=True)
             changed = False
+            if "__tabOrder" not in body and "/low-volume" in body and "</head>" in body:
+                body = body.replace("</head>", _TAB_ORDER_JS + "</head>", 1)
+                changed = True
             if "window.inr=" not in body:
                 body = body.replace("</head>", _INR_JS + "</head>", 1) if "</head>" in body else _INR_JS + body
                 changed = True
@@ -6465,6 +6473,19 @@ def _build_volume_reading(symbol: str, access_token: str, as_of_ist: datetime | 
     if (first_c is not None and base_first and base_first["n"] >= _VOL_MIN_HISTORY_SESSIONS
             and base_first["vol"] > 0):
         out["first_candle"] = {"ratio": round(float(first_c[5] or 0) / base_first["vol"], 2)}
+    try:   # today's volume so far vs the average DAILY volume (10-session average of whole days) and vs the same time
+        _today_cum = sum(float(c[5] or 0) for _st, c in closed)
+        _through = (latest_start + timedelta(minutes=5)).strftime("%H:%M")
+        _avg_full = sum(sb["vol"] for sb in slots.values())
+        _avg_same = sum(sb["vol"] for sl, sb in slots.items() if sl < _through)
+        if _avg_full > 0:
+            out["day_volume"] = {
+                "today": int(_today_cum), "avg_daily": int(_avg_full), "x_daily": round(_today_cum / _avg_full, 2),
+                "avg_same": int(_avg_same) if _avg_same > 0 else None,
+                "x_same": round(_today_cum / _avg_same, 2) if _avg_same > 0 else None, "through": _through,
+            }
+    except Exception:
+        pass
     if as_of_ist is None:      # the dashboard's live reading, not the entry logger's as-of replay
         try:
             pc = _vol_prev_close_cache.get(key)
@@ -6584,6 +6605,11 @@ def _volume_for_alert(symbol: str | None, category: str) -> dict | None:
             "first_ratio": (r.get("first_candle") or {}).get("ratio")}
 
 
+def _day_vol_for_alert(symbol: str | None) -> dict | None:
+    r = _vol_reading_cache.get((symbol or "").strip().upper())
+    return (r or {}).get("day_volume") if r and r.get("status") in ("ok", "no_baseline") else None
+
+
 def _fc_for_alert(symbol: str | None, category: str) -> dict | None:
     """The first-candle line for one Buy/Sell alert. The share is the side that matches
     the alert (buying for Buy, selling for Sell), so a high number always means the 9:15
@@ -6624,6 +6650,7 @@ def _attach_volume_readings(items: list[dict], access_token: str | None, is_toda
         if a.get("category") in ("Buy", "Sell"):
             a["volume"] = _volume_for_alert(a.get("symbol"), a["category"])
             a["fc"] = _fc_for_alert(a.get("symbol"), a["category"])
+            a["day_vol"] = _day_vol_for_alert(a.get("symbol"))
 
 
 def _volume_rank(a: dict) -> tuple:
@@ -12216,6 +12243,7 @@ def _first_candle_stats(symbol: str, date_str: str, hist: list, raw_day: list, d
         "volume": int(cum_today),
         "ratio_vs_same_time_average": round(cum_today / mean_cum, 2) if mean_cum > 0 else None,
         "pct_of_avg_full_day_volume": round(cum_today / daily_mean * 100.0, 1) if daily_mean > 0 else None,
+        "avg_daily": int(daily_mean),
     }
 
     # where the stock was coming from: distance below its recent highs/lows
@@ -12319,6 +12347,10 @@ def _fc_table_row(r: dict) -> dict:
         "first_candle_body_pct": (r.get("first_candle") or {}).get("body_pct"),
         "gap_open_pct": pr.get("gap_open_pct"),
         "day_volume_ratio": (r.get("day_volume_so_far") or {}).get("ratio_vs_same_time_average"),
+        "day_vol_today": (r.get("day_volume_so_far") or {}).get("volume"),
+        "day_vol_avg": (r.get("day_volume_so_far") or {}).get("avg_daily"),
+        "day_vol_x": ((r.get("day_volume_so_far") or {}).get("pct_of_avg_full_day_volume") / 100.0)
+                     if (r.get("day_volume_so_far") or {}).get("pct_of_avg_full_day_volume") is not None else None,
         "dv0930": r.get("dv0930"),
         "dv1030": r.get("dv1030"),
         "below_20d_high_pct": (r.get("context") or {}).get("prev_close_vs_high_20d_pct"),
