@@ -4256,6 +4256,118 @@ def _lot_size_for(symbol: str):
     return _lot_map_cache["map"].get((symbol or "").strip().upper())
 
 
+# ---- "Rule of 16" for stocks: ATM implied volatility / 16 = the expected one-day move in %. ----
+# India VIX only describes the Nifty basket; a stock needs its OWN at-the-money IV (one option-chain call per stock,
+# cached; fetched in a background thread so no page request ever waits on it).
+RANGE16_TTL_SECONDS = 1800
+RANGE16_MIN_DAYS_TO_EXPIRY = 6        # an expiry closer than this gives distorted IV prints - use the next one
+_range16_cache: dict = {}             # symbol -> {"date", "at", "iv", "expiry"}
+_range16_pending: set = set()
+_range16_lock = threading.Lock()
+_range16_busy = False
+
+
+def _fetch_atm_iv(symbol: str, token: str, today: str) -> dict | None:
+    key = get_instrument_key(symbol)
+    contracts = _option_chain_cache.get(symbol.upper())
+    if not key or not contracts:
+        return None
+    expiries = sorted({c["expiry"] for c in contracts if c["expiry"] >= today})
+    if not expiries:
+        return None
+    today_d = datetime.strptime(today, "%Y-%m-%d")
+    far = [e for e in expiries if (datetime.strptime(e, "%Y-%m-%d") - today_d).days >= RANGE16_MIN_DAYS_TO_EXPIRY]
+    expiry = (far or expiries)[0]
+    url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode()).get("data") or []
+    return _atm_iv_from_chain(data, expiry)
+
+
+def _atm_iv_from_chain(data: list, expiry: str) -> dict | None:
+    """ATM IV = the average of the call and put IV at the strike nearest the spot (percent, e.g. 31.2)."""
+    spot = next((r["underlying_spot_price"] for r in data if r.get("underlying_spot_price")), None)
+    if not spot:
+        return None
+    rows = [r for r in data if r.get("strike_price") is not None]
+    for r in sorted(rows, key=lambda r: abs(r["strike_price"] - spot))[:4]:       # nearest strikes first
+        ivs = []
+        for side in ("call_options", "put_options"):
+            iv = ((r.get(side) or {}).get("option_greeks") or {}).get("iv")
+            if iv and iv > 0:
+                ivs.append(float(iv))
+        if ivs:
+            iv = sum(ivs) / len(ivs)
+            return {"iv": round(iv * 100 if iv < 3 else iv, 2), "expiry": expiry}
+    return None
+
+
+def _range16_worker(token: str, today: str) -> None:
+    global _range16_busy
+    try:
+        while True:
+            with _range16_lock:
+                if not _range16_pending:
+                    break
+                sym = _range16_pending.pop()
+            try:
+                got = _fetch_atm_iv(sym, token, today)
+                if got:
+                    _range16_cache[sym] = {"date": today, "at": time.monotonic(), **got}
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    time.sleep(2.0)
+            except Exception as e:
+                print(f"[range16] {sym}: {type(e).__name__}: {e}", flush=True)
+            time.sleep(0.15)
+    finally:
+        _range16_busy = False
+
+
+def _range16_for(symbol: str, price, prev_close, token: str, today: str) -> dict | None:
+    """The stock's Rule-of-16 range for today (from the previous close), or None while its IV is still loading."""
+    global _range16_busy
+    sym = (symbol or "").strip().upper()
+    hit = _range16_cache.get(sym)
+    fresh = hit and hit["date"] == today and time.monotonic() - hit["at"] < RANGE16_TTL_SECONDS
+    if not fresh and token:
+        with _range16_lock:
+            _range16_pending.add(sym)
+            if not _range16_busy:
+                _range16_busy = True
+                threading.Thread(target=_range16_worker, args=(token, today), daemon=True).start()
+    if not hit or hit["date"] != today or not prev_close:
+        return None
+    pct = hit["iv"] / 16.0
+    pts = prev_close * pct / 100.0
+    out = {"iv": hit["iv"], "pct": round(pct, 2), "pts": round(pts, 2), "prev_close": round(prev_close, 2),
+           "lower": round(prev_close - pts, 2), "upper": round(prev_close + pts, 2), "expiry": hit["expiry"]}
+    try:
+        px = float(price or 0)
+    except (TypeError, ValueError):
+        px = 0
+    if px > 0 and pts > 0:
+        out["move_x"] = round((px - prev_close) / pts, 2)       # signed: how many expected-moves from the previous close
+    return out
+
+
+def _attach_range16(items: list, token: str) -> None:
+    """Adds 'range16' to each row: ATM IV / 16 as the expected one-day move, its upper/lower levels, and where
+    the row's price sits against them (move_x; beyond +-1 = outside the 1-standard-deviation band)."""
+    try:
+        today = _ist_today_str()
+        prev = _get_prev_closes(token) or {}
+        for a in items:
+            sym = (a.get("symbol") or "").strip().upper()
+            r = _range16_for(sym, a.get("trigger_price"), prev.get(sym), token, today)
+            if r:
+                a["range16"] = r
+    except Exception as e:
+        print(f"[range16] attach failed: {type(e).__name__}: {e}", flush=True)
+
+
 def _attach_lot_value(items: list) -> None:
     """Adds lot_size and lot_value (= lot size x the alert's trigger price) to each alert dict."""
     for a in items:
@@ -10128,6 +10240,7 @@ def index():
             _attach_oi_range(_items, selected_date == today_str)
             _attach_fut_spot(_items, selected_date == today_str)
             _attach_lot_value(_items)
+            _attach_range16(_items, access_token)
             _items.sort(key=_volume_rank)   # Strong volume first (stable)
 
         html = render_template(
@@ -10218,6 +10331,7 @@ def api_alerts():
     _attach_oi_range(merged_alerts, selected_date == today_str)
     _attach_fut_spot(merged_alerts, selected_date == today_str)
     _attach_lot_value(merged_alerts)
+    _attach_range16(merged_alerts, access_token)
     # Strong volume first within each column (stable: newest-first kept within a rank)
     _cat_pos = {name: i for i, name in enumerate(CATEGORY_ORDER)}
     merged_alerts.sort(key=lambda a: (_cat_pos.get(a.get("category"), len(_cat_pos)), _volume_rank(a)))
@@ -10662,6 +10776,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_oi_range(both, True)
         _attach_fut_spot(both, True)
         _attach_lot_value(both)
+        _attach_range16(both, token)
     except StopIteration:
         pass
     except Exception as e:
@@ -10816,6 +10931,67 @@ def api_lowvol_auto():
     today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
     sigs = sorted(_lowvol_signals_load(today).values(), key=lambda x: x.get("at", ""), reverse=True)
     return jsonify({"status": "ok", "config": _lowvol_auto_cfg(), "signals": sigs})
+
+
+# ---- Nifty range from India VIX: VIX / 16 = the expected one-day move in % (one standard deviation) ----
+_nifty_range_cache: dict = {"at": 0.0, "key": None, "data": None}
+NIFTY_KEY, VIX_KEY = "NSE_INDEX|Nifty 50", "NSE_INDEX|India VIX"
+
+
+def _index_daily_closes(key: str, token: str, today: str) -> list:
+    frm = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=12)).strftime("%Y-%m-%d")
+    raw = _vol_fetch_candles(
+        f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{today}/{frm}", token)
+    return [(str(c[0])[:10], float(c[4])) for c in raw if c[4]]
+
+
+@app.route("/api/nifty-range")
+def api_nifty_range():
+    """Expected Nifty range from India VIX. Before the close (or on a weekend) it is the range for the next/current
+    session from the last COMPLETED session's Nifty close and VIX; after 15:40 on a trading day it uses today's close
+    and VIX, i.e. tomorrow's range. Same formula as close x VIX / 1600."""
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "unavailable", "reason": "No Upstox access token saved yet."})
+    now = datetime.utcnow() + IST_OFFSET
+    today = now.strftime("%Y-%m-%d")
+    after_close = now.weekday() < 5 and now.strftime("%H:%M") >= "15:40"
+    ck = (today, after_close)
+    if _nifty_range_cache["key"] == ck and _nifty_range_cache["data"] and time.time() - _nifty_range_cache["at"] < 120:
+        return jsonify(_nifty_range_cache["data"])
+    try:
+        out = {}
+        for name, key in (("nifty", NIFTY_KEY), ("vix", VIX_KEY)):
+            closes = _index_daily_closes(key, token, today)
+            done = [c for c in closes if c[0] < today]
+            if after_close:
+                live = get_ltp(key, token)
+                if live:
+                    out[name] = (today, float(live))
+                    continue
+                todays = [c for c in closes if c[0] == today]
+                if todays:
+                    out[name] = todays[-1]
+                    continue
+            if not done:
+                return jsonify({"status": "unavailable", "reason": f"No daily close found for {name.upper()} ({key})"})
+            out[name] = done[-1]
+        nifty_date, nifty = out["nifty"]
+        vix_date, vix = out["vix"]
+        pct = vix / 16.0
+        pts = nifty * pct / 100.0
+        data = {"status": "ok",
+                "basis": "Tomorrow's range (from today's close)" if after_close else "Next session range (from the last completed close)",
+                "nifty": round(nifty, 2), "nifty_date": nifty_date, "vix": round(vix, 2), "vix_date": vix_date,
+                "pct": round(pct, 3), "points": round(pts, 1),
+                "upper": round(nifty + pts, 1), "lower": round(nifty - pts, 1),
+                "upper15": round(nifty + 1.5 * pts, 1), "lower15": round(nifty - 1.5 * pts, 1),
+                "as_of": now.strftime("%H:%M")}
+        _nifty_range_cache.update({"at": time.time(), "key": ck, "data": data})
+        return jsonify(data)
+    except Exception as e:
+        print(f"[nifty-range] failed: {type(e).__name__}: {e}", flush=True)
+        return jsonify({"status": "unavailable", "reason": f"Could not fetch Nifty / India VIX from Upstox ({type(e).__name__})"})
 
 
 @app.route("/api/lowvol/snapshot", methods=["POST"])
@@ -12268,6 +12444,10 @@ def api_first_candle_board():
         r["lot_value"] = round(_p * _lot) if _p and _lot else None
         r["sector"] = SECTOR_MAP.get(r["symbol"])
         r["sector_pct_0925"] = sec25.get(r["sector"]) if r["sector"] else None
+    if date_str == _ist_today_str():          # Rule-of-16 column (needs today's previous close and live IV)
+        for r in rows:
+            r["trigger_price"] = r.get("alert_price")
+        _attach_range16(rows, token)
     return jsonify({"date": date_str, "state": st["state"], "total": st["total"], "done": st["done"],
                     "total_alerted": st.get("alerted", st["total"]), "error": st["error"], "rows": rows,
                     "sector_0925_state": _sector0925_state["state"]})
