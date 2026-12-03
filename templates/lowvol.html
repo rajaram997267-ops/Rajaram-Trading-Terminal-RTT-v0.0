@@ -551,6 +551,9 @@
     .lv-chip.live { color:var(--gold); border-color:var(--gold); font-weight:600; }
     .lv-chip.wait { color:var(--text); }
     .lv-chip.fail { color:var(--red); border-color:var(--red); text-decoration:line-through; }
+    .lv-chip.r16-up { color:var(--green); border-color:var(--green); }
+    .lv-chip.r16-dn { color:var(--red); border-color:var(--red); }
+    .lv-chip.r16 { color:var(--text); }
     .row-lv { font-size:12px; color:var(--muted); margin-top:4px; display:flex; flex-wrap:wrap; gap:10px; }
     .row-lv b { color:var(--text); }
     .lv-note { font-size:12px; color:var(--gold); margin:6px 0; }
@@ -568,6 +571,11 @@
       <select id="listSelect" onchange="LIST_MODE=this.value; refreshLV(true);">
         <option value="snapshot">List: 09:30 snapshot</option>
         <option value="live">List: live top movers</option>
+      </select>
+      <select id="sortSelect" title="Order inside each column. Range % = the stock's ATM implied volatility / 16 (expected one-day move). Move vs range = how many expected moves the price is from the previous close." onchange="SORT_MODE=this.value; if (LASTDATA) renderLV(LASTDATA);">
+        <option value="status">Sort: low-volume status</option>
+        <option value="range">Sort: Range % (IV&divide;16), high first</option>
+        <option value="movex">Sort: move vs range, high first</option>
       </select>
       <button type="button" onclick="saveSnapshot()" title="Save the current top gainers/losers as today's list">Save current as list</button>
     </div>
@@ -594,6 +602,10 @@
   </div>
 
   <div class="main-content" style="padding-top:12px;">
+    <div id="rangeBox" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px; font-size:13px;">
+      <div style="font-weight:600;">Nifty range <span style="font-weight:400; color:var(--muted);">(India VIX &divide; 16 = expected one-day move, about 1 standard deviation)</span></div>
+      <div id="rangeBody" style="margin-top:4px; color:var(--muted);">Loading...</div>
+    </div>
     <div id="autoPanel" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
       <div class="lv-toolbar">
         <label style="display:flex; gap:6px; align-items:center; font-weight:600;">
@@ -754,6 +766,32 @@
       return `<span class="lv-chip" title="${escapeHtml(lv.note || "No low-volume candle yet")}">no LV yet</span>`;
     }
 
+    function r16BadgeHtml(a) {
+      const r = a.range16;
+      if (!r) return "";
+      const beyond = r.move_x !== undefined && Math.abs(r.move_x) >= 1;
+      const cls = beyond ? (r.move_x > 0 ? "r16-up" : "r16-dn") : "r16";
+      const tip = `Rule of 16: ATM implied volatility ${r.iv}% (expiry ${r.expiry}) / 16 = expected one-day move ${r.pct}% (${r.pts} pts) from the previous close ${r.prev_close}. Band ${r.lower} to ${r.upper}.` +
+        (r.move_x !== undefined ? ` Price is ${r.move_x} expected moves from the previous close${beyond ? " - outside the band" : ""}.` : "");
+      return `<span class="lv-chip ${cls}" title="${escapeHtml(tip)}">R16 &plusmn;${r.pct}%${r.move_x !== undefined ? " &middot; " + (r.move_x > 0 ? "+" : "") + r.move_x + "&times;" : ""}</span>`;
+    }
+
+    function r16LineHtml(a) {
+      const r = a.range16;
+      if (!r) return "";
+      const f = v => Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return `<div class="row-lv" title="Rule of 16: ATM implied volatility ${r.iv}% (expiry ${escapeHtml(r.expiry)}) / 16 = expected one-day move"><span>Range (IV ${r.iv}% &divide; 16 = &plusmn;${r.pct}%)</span>` +
+        `<span class="neg">Lower target <b>${f(r.lower)}</b></span><span class="pos">Upper target <b>${f(r.upper)}</b></span><span>Prev close <b>${f(r.prev_close)}</b></span></div>`;
+    }
+
+    let SORT_MODE = "status", LASTDATA = null;
+    function sortItems(items) {
+      const arr = items.slice();
+      if (SORT_MODE === "range") arr.sort((x, y) => ((y.range16 && y.range16.pct) || -1) - ((x.range16 && x.range16.pct) || -1));
+      else if (SORT_MODE === "movex") arr.sort((x, y) => Math.abs((y.range16 && y.range16.move_x) || 0) - Math.abs((x.range16 && x.range16.move_x) || 0));
+      return arr;   // "status": the server already ordered them
+    }
+
     function lvLineHtml(a) {
       const lv = a.lowvol || {};
       if (!lv.lv_time) return "";
@@ -781,10 +819,11 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${rankTxt}${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${rangeChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${rangeChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${lvLineHtml(a)}
+          ${r16LineHtml(a)}
           ${volHtml}
           ${fcLineHtml(a.fc)}
           <div class="row-bottom">
@@ -823,8 +862,13 @@
         document.getElementById("lvSub").innerHTML = "Top F&amp;O gainers (left) and losers (right) &middot; " +
           (d.mode === "snapshot" ? `list frozen at ${escapeHtml(d.snapshot_at || "09:30")}` : `live list as of ${escapeHtml(d.as_of || "-")}`) +
           " &middot; badge = low-volume candle breakout &middot; refreshes every 10s";
-        c.innerHTML = `<div class="categories-row">${columnHTML("Top Gainers (Buy)", "buy", d.gainers)}${columnHTML("Top Losers (Sell)", "sell", d.losers)}</div>`;
+        LASTDATA = d;
+        renderLV(d);
       } catch (err) { console.error("Low volume refresh failed", err); }
+    }
+
+    function renderLV(d) {
+      document.getElementById("alertsContainer").innerHTML = `<div class="categories-row">${columnHTML("Top Gainers (Buy)", "buy", sortItems(d.gainers))}${columnHTML("Top Losers (Sell)", "sell", sortItems(d.losers))}</div>`;
     }
 
     async function enterLV(symbol, category, price) {
@@ -875,6 +919,20 @@
     }
     loadAuto();
     setInterval(loadAuto, 10000);
+    async function loadRange() {
+      const el = document.getElementById("rangeBody");
+      try {
+        const d = await (await fetch("/api/nifty-range")).json();
+        if (d.status !== "ok") { el.textContent = d.reason || "Unavailable"; return; }
+        const f = v => Number(v).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+        el.innerHTML = `<div>${escapeHtml(d.basis)}: Nifty close <b>${f(d.nifty)}</b> (${escapeHtml(d.nifty_date)}) &middot; VIX <b>${d.vix}</b> (${escapeHtml(d.vix_date)}) &rarr; <b>${d.pct}%</b> = <b>&plusmn;${f(d.points)}</b> pts</div>` +
+          `<div style="margin-top:4px;"><span class="pos"><b>Upper ${f(d.upper)}</b></span> &nbsp;&middot;&nbsp; <span class="neg"><b>Lower ${f(d.lower)}</b></span>` +
+          ` &nbsp;&middot;&nbsp; <span style="color:var(--muted);">1.5&times; range: ${f(d.lower15)} to ${f(d.upper15)}</span></div>`;
+      } catch (e) { el.textContent = "Could not load the Nifty range."; console.error(e); }
+    }
+    loadRange();
+    setInterval(loadRange, 300000);
+
     refreshLV(true);
     setInterval(refreshLV, 10000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshLV(true); });
