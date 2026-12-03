@@ -577,6 +577,7 @@
         <option value="turnover">Sort: Turnover (lot value, highest first)</option>
         <option value="range16">Sort: Range % (IV&divide;16, highest first)</option>
         <option value="range16x">Sort: Move vs range (&times; expected move, highest first)</option>
+        <option value="dayvol">Sort: Today vs avg daily volume (highest first)</option>
       </select>
       <div class="count">alerts this day: <b id="dayCount">{{ alerts_count }}</b></div>
       <form method="post" action="/clear" onsubmit="return confirm('Clear all saved alerts (all days)?');">
@@ -750,6 +751,7 @@
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol || "")}')" title="Fetch live price">&#8635;</button>
           </div>
           ${volHtml}
+          ${dayVolLineHtml(a)}
           ${r16LineHtml(a)}
           ${fcHtml}
           <div class="row-bottom">
@@ -810,6 +812,17 @@
       const r = a && a.range16;
       if (!r) return "";
       return `<div class="row-vol" title="Rule of 16: ATM implied volatility ${r.iv}% / 16 = expected one-day move"><span>Range (IV ${r.iv}% &divide; 16 = &plusmn;${r.pct}%)</span><span style="color:var(--red);">Lower target <b>${r16Fmt(r.lower)}</b></span><span style="color:var(--green);">Upper target <b>${r16Fmt(r.upper)}</b></span><span>Prev close <b>${r16Fmt(r.prev_close)}</b></span></div>`;
+    }
+    // Today's volume vs the average daily volume (10-session average of whole days), with the actual numbers.
+    function dvFmt(v) { v = Number(v); if (v >= 1e7) return (v / 1e6).toFixed(1) + "M"; if (v >= 1e6) return (v / 1e6).toFixed(2) + "M"; if (v >= 1e3) return Math.round(v / 1e3) + "K"; return String(Math.round(v)); }
+    function dvXOf(a) { return (a && a.day_vol && typeof a.day_vol.x_daily === "number") ? a.day_vol.x_daily : null; }
+    function dayVolLineHtml(a) {
+      const d = a && a.day_vol;
+      if (!d) return "";
+      const cls = d.x_daily >= 1 ? "strong" : d.x_daily >= 0.5 ? "moderate" : "weak";
+      const tip = "Today's volume so far (" + dvFmt(d.today) + ", through " + d.through + ") vs the average FULL-DAY volume of the last 10 sessions (" + dvFmt(d.avg_daily) + ")." +
+        (d.x_same !== null && d.x_same !== undefined ? " Against the same time of day it is " + d.x_same + "x." : "");
+      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}</div>`;
     }
     function lotValueOf(a) { return (a && typeof a.lot_value === "number") ? a.lot_value : null; }
 
@@ -979,7 +992,7 @@
     // Sort choice for the alert columns. "volume" = the server's order (Strong volume first);
     // "share" = highest 9:15 buy share first (selling share for Sell alerts), alerts with no
     // reading yet last, ties keeping the server order. Remembered in this browser.
-    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "breakout", "breakdown", "futpct", "futlead", "turnover", "range16", "range16x"];
+    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "breakout", "breakdown", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol"];
     let sortMode = "volume";
     try { const sv = localStorage.getItem("rtt_dash_sort"); if (SORT_KEYS.indexOf(sv) >= 0) sortMode = sv; } catch (e) {}
     function shareOf(a) { return (a && a.fc && typeof a.fc.share === "number") ? a.fc.share : null; }
@@ -1004,7 +1017,7 @@
     function futLeadKey(a) { const f = a && a.fut_spot; return (f && typeof f.lead_dir_pp === "number") ? f.lead_dir_pp : null; }
     function sortAlerts(list) {
       if (SORT_KEYS.indexOf(sortMode) < 0) return list;
-      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, breakout: a => rangeKey(a, "ceil"), breakdown: a => rangeKey(a, "floor"), futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf }[sortMode];
+      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, breakout: a => rangeKey(a, "ceil"), breakdown: a => rangeKey(a, "floor"), futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf }[sortMode];
       return list.map((a, i) => [a, i]).sort((x, y) => {
         const sx = keyOf(x[0]), sy = keyOf(y[0]);
         if (sx === null && sy === null) return x[1] - y[1];
