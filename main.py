@@ -96,8 +96,10 @@ _WS_BADGE_JS = ("<script>(function(){if(window.__wsBadge)return;window.__wsBadge
 
 
 _TAB_ORDER_JS = ("<script>/*__tabOrder*/document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tabbar').forEach("
-                  "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]');"
-                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}});});</script>")
+                  "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]'),iv=tb.querySelector('a[href=\"/iv-range\"]');"
+                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}"
+                  "if(lv&&!iv){iv=document.createElement('a');iv.href='/iv-range';iv.textContent='IV Range';"
+                  "if(location.pathname==='/iv-range'){iv.className='active';}lv.after(iv);}});});</script>")
 
 
 @app.after_request
@@ -4273,10 +4275,15 @@ _range16_cache: dict = {}             # symbol -> {"date", "at", "iv", "expiry"}
 _range16_pending: set = set()
 _range16_lock = threading.Lock()
 _range16_busy = False
+_ivr_master_lock = threading.Lock()
 
 
 def _fetch_atm_iv(symbol: str, token: str, today: str) -> dict | None:
     key = get_instrument_key(symbol)
+    if not _option_chain_cache:
+        with _ivr_master_lock:                 # one thread loads the instrument master, the others wait for it
+            if not _option_chain_cache:
+                _load_instrument_master()
     contracts = _option_chain_cache.get(symbol.upper())
     if not key or not contracts:
         return None
@@ -4308,7 +4315,7 @@ def _atm_iv_from_chain(data: list, expiry: str) -> dict | None:
                 ivs.append(float(iv))
         if ivs:
             iv = sum(ivs) / len(ivs)
-            return {"iv": round(iv * 100 if iv < 3 else iv, 2), "expiry": expiry}
+            return {"iv": round(iv * 100 if iv < 3 else iv, 2), "expiry": expiry, "spot": float(spot)}
     return None
 
 
@@ -11021,6 +11028,231 @@ def api_nifty_range():
         return jsonify({"status": "unavailable", "reason": f"Could not fetch Nifty / India VIX from Upstox ({type(e).__name__})"})
 
 
+# ---------------------------------------------------------------------------
+# IV Range tab (/iv-range): every F&O stock's ATM implied volatility, the Rule-of-16 expected next-day range, and -
+# once the next session is complete - what actually happened, so the rule can be checked against real data.
+# A snapshot (spot + ATM IV per stock) is taken near the close each day and stored in the settings table
+# ("ivsnap_<date>"); the next day's high / low / close are filled in later from daily candles ("ivactual_<date>").
+# ---------------------------------------------------------------------------
+IVR_SNAP_FROM, IVR_SNAP_TO, IVR_EVAL_AT = "15:20", "16:30", "16:00"
+IVR_FLAT_IV_POINTS = 1.0               # an IV change smaller than this many IV points counts as 'flat'
+_ivr_state: dict = {
+    "snap": {"running": False, "done": 0, "total": 0, "date": None, "msg": ""},
+    "eval": {"running": False, "done": 0, "total": 0, "msg": "", "day": None},
+}
+
+
+def _ivr_index() -> list:
+    try:
+        return sorted(json.loads(get_setting("ivsnap_index", "") or "[]"))
+    except Exception:
+        return []
+
+
+def _ivr_json(key: str):
+    try:
+        return json.loads(get_setting(key, "") or "null")
+    except Exception:
+        return None
+
+
+def _ivr_snapshot_job(token: str, date_str: str) -> None:
+    st = _ivr_state["snap"]
+    syms = sorted(SECTOR_MAP)
+    st.update({"running": True, "done": 0, "total": len(syms), "date": date_str, "msg": "Taking snapshot..."})
+    try:
+        out = {}
+        for i, sym in enumerate(syms):
+            try:
+                got = _fetch_atm_iv(sym, token, date_str)
+                if got and got.get("spot"):
+                    out[sym] = [round(got["spot"], 2), got["iv"], got["expiry"]]
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    time.sleep(2.0)
+            except Exception:
+                pass
+            st["done"] = i + 1
+            time.sleep(0.12)
+        if out:
+            set_setting(f"ivsnap_{date_str}", json.dumps(
+                {"at": (datetime.utcnow() + IST_OFFSET).strftime("%H:%M"), "rows": out}, separators=(",", ":")))
+            set_setting("ivsnap_index", json.dumps(sorted(set(_ivr_index() + [date_str]))[-90:]))
+            st["msg"] = f"Saved {len(out)} of {len(syms)} stocks"
+        else:
+            st["msg"] = "No IV data came back (market closed, or Upstox not reachable)"
+    except Exception as e:
+        st["msg"] = f"Snapshot failed: {type(e).__name__}"
+        print(f"[iv-range] snapshot failed: {type(e).__name__}: {e}", flush=True)
+    finally:
+        st["running"] = False
+
+
+def _ivr_daily_ohlc(sym: str, token: str, today: str) -> dict:
+    key = get_instrument_key(sym)
+    if not key:
+        return {}
+    frm = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=45)).strftime("%Y-%m-%d")
+    raw = _vol_fetch_candles(
+        f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{today}/{frm}", token)
+    return {str(c[0])[:10]: (float(c[1]), float(c[2]), float(c[3]), float(c[4])) for c in raw if c[4]}
+
+
+def _ivr_eval_job(token: str) -> None:
+    """Fills in the NEXT session's open / high / low / close for every stored snapshot day whose next session is complete."""
+    st = _ivr_state["eval"]
+    dates = _ivr_index()
+    syms = sorted({s_ for d in dates for s_ in ((_ivr_json(f"ivsnap_{d}") or {}).get("rows") or {})})
+    st.update({"running": True, "done": 0, "total": len(syms), "msg": "Fetching daily candles..."})
+    try:
+        now = datetime.utcnow() + IST_OFFSET
+        today = now.strftime("%Y-%m-%d")
+        done_today = now.weekday() < 5 and now.strftime("%H:%M") >= "15:45"
+        series: dict = {}
+        for i, sym in enumerate(syms):
+            try:
+                series[sym] = _ivr_daily_ohlc(sym, token, today)
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    time.sleep(2.0)
+            except Exception:
+                pass
+            st["done"] = i + 1
+            time.sleep(0.12)
+        filled = 0
+        for d in dates:
+            nxts = [min((x for x in ser if x > d), default=None) for ser in series.values()]
+            nxts = [x for x in nxts if x]
+            if not nxts:
+                continue
+            nxt = max(set(nxts), key=nxts.count)               # the next session most stocks share
+            if nxt > today or (nxt == today and not done_today):
+                continue                                        # that session is not complete yet
+            act = {sym: [nxt, *ser[nxt]] for sym, ser in series.items() if nxt in ser}
+            if act:
+                set_setting(f"ivactual_{d}", json.dumps(act, separators=(",", ":")))
+                filled += 1
+        st["msg"] = f"Actuals updated for {filled} day(s)"
+        st["day"] = today
+    except Exception as e:
+        st["msg"] = f"Evaluation failed: {type(e).__name__}"
+        print(f"[iv-range] eval failed: {type(e).__name__}: {e}", flush=True)
+    finally:
+        st["running"] = False
+
+
+def _ivr_loop() -> None:
+    while True:
+        try:
+            now = datetime.utcnow() + IST_OFFSET
+            hm = now.strftime("%H:%M")
+            token = get_setting("upstox_access_token")
+            if token and now.weekday() < 5:
+                today = now.strftime("%Y-%m-%d")
+                if IVR_SNAP_FROM <= hm <= IVR_SNAP_TO and today not in _ivr_index() and not _ivr_state["snap"]["running"]:
+                    threading.Thread(target=_ivr_snapshot_job, args=(token, today), daemon=True).start()
+                elif (hm >= IVR_EVAL_AT and _ivr_state["eval"]["day"] != today and not _ivr_state["eval"]["running"]
+                        and not _ivr_state["snap"]["running"] and _ivr_index()):
+                    _ivr_state["eval"]["day"] = today          # once a day
+                    threading.Thread(target=_ivr_eval_job, args=(token,), daemon=True).start()
+        except Exception as e:
+            print(f"[iv-range] loop: {type(e).__name__}: {e}", flush=True)
+        time.sleep(30)
+
+
+_ivr_thread_started = False
+
+
+def ensure_ivr_loop_started() -> None:
+    global _ivr_thread_started
+    if _ivr_thread_started:
+        return
+    _ivr_thread_started = True
+    threading.Thread(target=_ivr_loop, daemon=True, name="iv-range").start()
+
+
+@app.route("/iv-range")
+def iv_range_page():
+    return render_template("iv_range.html", active_tab="ivrange")
+
+
+@app.route("/api/iv-range")
+def api_iv_range():
+    idx = _ivr_index()
+    date_str = request.args.get("date") or (idx[-1] if idx else "")
+    state = {"snap": dict(_ivr_state["snap"]), "eval": dict(_ivr_state["eval"])}
+    snap = _ivr_json(f"ivsnap_{date_str}") if date_str else None
+    if not snap or not snap.get("rows"):
+        return jsonify({"status": "empty", "dates": idx, "state": state})
+    prev_date = max((d for d in idx if d < date_str), default=None)
+    prev_rows = ((_ivr_json(f"ivsnap_{prev_date}") or {}).get("rows") or {}) if prev_date else {}
+    act = _ivr_json(f"ivactual_{date_str}") or {}
+    rows = []
+    for sym, (close, iv, expiry) in snap["rows"].items():
+        pct = iv / 16.0
+        pts = close * pct / 100.0
+        lower, upper = close - pts, close + pts
+        row = {"symbol": sym, "sector": get_sector(sym), "close": close, "iv": iv, "expiry": expiry,
+               "move_pct": round(pct, 2), "move_pts": round(pts, 2), "lower": round(lower, 2), "upper": round(upper, 2)}
+        pv = prev_rows.get(sym)
+        if pv:
+            chg = iv - pv[1]
+            row.update({"iv_prev": pv[1], "iv_chg": round(chg, 2),
+                        "iv_trend": "Expansion" if chg > IVR_FLAT_IV_POINTS else "Contraction" if chg < -IVR_FLAT_IV_POINTS else "Flat"})
+        a = act.get(sym)
+        if a:
+            nd, o, h, l, c = a
+            actual = (c - close) / close * 100.0
+            hit_up, hit_dn = h > upper, l < lower
+            row.update({"next_date": nd, "nx_high": h, "nx_low": l, "nx_close": c,
+                        "actual_pct": round(actual, 2),
+                        "x_move": round(abs(actual) / pct, 2) if pct > 0 else None,
+                        "breakout": "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside",
+                        "closed_outside": bool(c > upper or c < lower)})
+        rows.append(row)
+    ev = [r for r in rows if r.get("breakout")]
+    summary = None
+    if ev:
+        def share(sub, key):
+            return round(sum(1 for r in sub if key(r)) / len(sub) * 100.0, 1) if sub else None
+        by_trend = {}
+        for t in ("Expansion", "Flat", "Contraction"):
+            sub = [r for r in ev if r.get("iv_trend") == t]
+            by_trend[t] = {"n": len(sub), "breakout_pct": share(sub, lambda r: r["breakout"] != "Inside")}
+        xs = [r["x_move"] for r in ev if r.get("x_move") is not None]
+        summary = {"n": len(ev), "next_date": ev[0]["next_date"],
+                   "inside_pct": share(ev, lambda r: r["breakout"] == "Inside"),
+                   "breakout_pct": share(ev, lambda r: r["breakout"] != "Inside"),
+                   "closed_outside_pct": share(ev, lambda r: r["closed_outside"]),
+                   "avg_x_move": round(sum(xs) / len(xs), 2) if xs else None,
+                   "by_trend": by_trend}
+    return jsonify({"status": "ok", "date": date_str, "dates": idx, "taken_at": snap.get("at"),
+                    "prev_date": prev_date, "rows": rows, "summary": summary, "state": state})
+
+
+@app.route("/api/iv-range/snapshot", methods=["POST"])
+def api_iv_range_snapshot():
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "error", "message": "No Upstox access token saved yet."}), 400
+    if _ivr_state["snap"]["running"]:
+        return jsonify({"status": "error", "message": "A snapshot is already running."}), 409
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    threading.Thread(target=_ivr_snapshot_job, args=(token, today), daemon=True).start()
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/iv-range/evaluate", methods=["POST"])
+def api_iv_range_evaluate():
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "error", "message": "No Upstox access token saved yet."}), 400
+    if _ivr_state["eval"]["running"] or _ivr_state["snap"]["running"]:
+        return jsonify({"status": "error", "message": "A snapshot or evaluation is already running."}), 409
+    threading.Thread(target=_ivr_eval_job, args=(token,), daemon=True).start()
+    return jsonify({"status": "ok"})
+
+
 @app.route("/api/lowvol/snapshot", methods=["POST"])
 def api_lowvol_snapshot():
     """Saves the CURRENT top gainers / losers as today's list (for a day the 09:30 one was missed)."""
@@ -16411,6 +16643,7 @@ except Exception as _init_err:
     threading.Thread(target=_init_db_with_retry, daemon=True, name="init-db-retry").start()
 ensure_exit_check_loop_started()  # same: starts on import, tab-independent from here on
 ensure_gate_loop_started()  # the Live Confirmation Gate's own loop
+ensure_ivr_loop_started()  # IV Range tab: daily snapshot near the close + next-day actuals
 ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
