@@ -575,6 +575,8 @@
         <option value="futpct">Sort: Futures % move (strongest first)</option>
         <option value="futlead">Sort: Futures lead over spot</option>
         <option value="turnover">Sort: Turnover (lot value, highest first)</option>
+        <option value="range16">Sort: Range % (IV&divide;16, highest first)</option>
+        <option value="range16x">Sort: Move vs range (&times; expected move, highest first)</option>
       </select>
       <div class="count">alerts this day: <b id="dayCount">{{ alerts_count }}</b></div>
       <form method="post" action="/clear" onsubmit="return confirm('Clear all saved alerts (all days)?');">
@@ -744,10 +746,11 @@
       return `
         <div class="list-row${isConfirmed ? " confirmed" : ""}${isTripleConfirmed ? " triple-confirmed" : ""}" data-sector="${escapeHtml(a.sector || "Unclassified")}"${titleAttr}>
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${rangeChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${r16ChipHtml(a)}${oiChipHtml(a)}${rangeChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol || "")}')" title="Fetch live price">&#8635;</button>
           </div>
           ${volHtml}
+          ${r16LineHtml(a)}
           ${fcHtml}
           <div class="row-bottom">
             <span class="badges-inline">${badgesHtml}</span>
@@ -789,6 +792,24 @@
       if (!a || !a.lot_value) return "";
       const tip = "Lot value (turnover) = lot size " + a.lot_size + " x alert price " + a.trigger_price + " = Rs " + Number(a.lot_value).toLocaleString("en-IN");
       return `<span class="lot-chip" title="${escapeHtml(tip)}">Lot ${fmtLotValue(a.lot_value)}</span>`;
+    }
+    // Rule of 16: the stock's ATM implied volatility / 16 = expected one-day move (%), measured from the previous close.
+    function r16PctOf(a) { return (a && a.range16 && typeof a.range16.pct === "number") ? a.range16.pct : null; }
+    function r16MoveOf(a) { return (a && a.range16 && typeof a.range16.move_x === "number") ? Math.abs(a.range16.move_x) : null; }
+    function r16Fmt(v) { return Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+    function r16ChipHtml(a) {
+      const r = a && a.range16;
+      if (!r) return "";
+      const beyond = typeof r.move_x === "number" && Math.abs(r.move_x) >= 1;
+      const col = beyond ? (r.move_x > 0 ? "var(--green)" : "var(--red)") : "";
+      const tip = "Rule of 16: ATM implied volatility " + r.iv + "% (expiry " + r.expiry + ") / 16 = expected one-day move " + r.pct + "% (" + r.pts + " pts) from the previous close " + r.prev_close +
+        (typeof r.move_x === "number" ? ". At the alert price the stock was " + r.move_x + " expected moves from the previous close" + (beyond ? " - outside the band." : ".") : ".");
+      return `<span class="lot-chip" style="${col ? "color:" + col + ";border-color:" + col + ";" : ""}" title="${escapeHtml(tip)}">R16 &plusmn;${r.pct}%${typeof r.move_x === "number" ? " &middot; " + (r.move_x > 0 ? "+" : "") + r.move_x + "&times;" : ""}</span>`;
+    }
+    function r16LineHtml(a) {
+      const r = a && a.range16;
+      if (!r) return "";
+      return `<div class="row-vol" title="Rule of 16: ATM implied volatility ${r.iv}% / 16 = expected one-day move"><span>Range (IV ${r.iv}% &divide; 16 = &plusmn;${r.pct}%)</span><span style="color:var(--red);">Lower target <b>${r16Fmt(r.lower)}</b></span><span style="color:var(--green);">Upper target <b>${r16Fmt(r.upper)}</b></span><span>Prev close <b>${r16Fmt(r.prev_close)}</b></span></div>`;
     }
     function lotValueOf(a) { return (a && typeof a.lot_value === "number") ? a.lot_value : null; }
 
@@ -958,7 +979,7 @@
     // Sort choice for the alert columns. "volume" = the server's order (Strong volume first);
     // "share" = highest 9:15 buy share first (selling share for Sell alerts), alerts with no
     // reading yet last, ties keeping the server order. Remembered in this browser.
-    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "breakout", "breakdown", "futpct", "futlead", "turnover"];
+    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "breakout", "breakdown", "futpct", "futlead", "turnover", "range16", "range16x"];
     let sortMode = "volume";
     try { const sv = localStorage.getItem("rtt_dash_sort"); if (SORT_KEYS.indexOf(sv) >= 0) sortMode = sv; } catch (e) {}
     function shareOf(a) { return (a && a.fc && typeof a.fc.share === "number") ? a.fc.share : null; }
@@ -983,7 +1004,7 @@
     function futLeadKey(a) { const f = a && a.fut_spot; return (f && typeof f.lead_dir_pp === "number") ? f.lead_dir_pp : null; }
     function sortAlerts(list) {
       if (SORT_KEYS.indexOf(sortMode) < 0) return list;
-      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, breakout: a => rangeKey(a, "ceil"), breakdown: a => rangeKey(a, "floor"), futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf }[sortMode];
+      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, breakout: a => rangeKey(a, "ceil"), breakdown: a => rangeKey(a, "floor"), futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf }[sortMode];
       return list.map((a, i) => [a, i]).sort((x, y) => {
         const sx = keyOf(x[0]), sy = keyOf(y[0]);
         if (sx === null && sy === null) return x[1] - y[1];
