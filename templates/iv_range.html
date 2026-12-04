@@ -608,6 +608,8 @@
       <label>Snapshot date <select id="dateSel" onchange="load(this.value)"></select></label>
       <label>Sector <select id="secSel" onchange="render()"><option value="">All sectors</option></select></label>
       <input id="q" placeholder="Search stock" oninput="render()" style="width:130px;">
+      <label>Min IV % <input id="minIv" type="number" step="1" min="0" placeholder="e.g. 30" oninput="render()" style="width:70px;"></label>
+      <label>Show <select id="topSel" onchange="render()"><option value="">All stocks</option><option value="10">Top 10 by IV</option><option value="20">Top 20 by IV</option><option value="30">Top 30 by IV</option><option value="50">Top 50 by IV</option></select></label>
       <label>Result <select id="resSel" onchange="render()">
         <option value="">All</option><option value="Inside">Inside the range</option><option value="out">Went outside the range</option>
         <option value="Above">Above the upper</option><option value="Below">Below the lower</option></select></label>
@@ -640,8 +642,25 @@
       ["nx_low", "Next low", true], ["nx_high", "Next high", true], ["breakout", "Range result", false]
     ];
 
+    const LIVE_COLS = [["lv_price", "Price (5-min close)", true], ["lv_pct", "Move % so far", true], ["lv_x", "Move ÷ expected", true], ["lv_result", "Range status so far", false]];
+    const NEXT_KEYS = ["nx_close", "actual_pct", "x_move", "nx_low", "nx_high", "breakout"];
+    function colsNow() {
+      if (!DATA || !DATA.monitor) return COLS;
+      const base = COLS.filter(c => !NEXT_KEYS.includes(c[0]));
+      const i = base.findIndex(c => c[0] === "upper") + 1;
+      return base.slice(0, i).concat(LIVE_COLS, base.slice(i));
+    }
+
     function cell(k, r) {
       const v = r[k];
+      if (k === "lv_price") return v === undefined ? "-" : f2(v);
+      if (k === "lv_pct") return v === undefined ? "-" : `<span class="${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${sgn(v)}%</span>`;
+      if (k === "lv_x") return v === undefined || v === null ? "-" : `<span class="${v >= 1 ? "pos" : v <= -1 ? "neg" : ""}" title="Move so far from yesterday's close as a multiple of the expected move; beyond 1 = outside the range">${sgn(v)}&times;</span>`;
+      if (k === "lv_result") {
+        if (v === undefined) return "<span style='color:var(--muted);'>-</span>";
+        const cls = v === "Inside" ? "in" : v === "Above" ? "up" : v === "Below" ? "dn" : "exp";
+        return `<span class="tag-r ${cls}" title="Today's high / low so far versus yesterday's range: ${v === "Inside" ? "no boundary touched yet" : v === "Both" ? "both boundaries touched" : "the " + (v === "Above" ? "upper" : "lower") + " boundary has been crossed"}">${v}</span>`;
+      }
       if (k === "symbol") return "<b>" + esc(v) + "</b>";
       if (k === "close" || k === "lower" || k === "upper" || k === "nx_close" || k === "nx_low" || k === "nx_high") return v === undefined ? "-" : f2(v);
       if (k === "iv") return (v === undefined ? "-" : v + "%");
@@ -664,29 +683,38 @@
     function rowsFiltered() {
       const sec = document.getElementById("secSel").value, q = document.getElementById("q").value.trim().toUpperCase();
       const res = document.getElementById("resSel").value, tr = document.getElementById("trendSel").value;
-      return DATA.rows.filter(r =>
-        (!sec || r.sector === sec) && (!q || r.symbol.includes(q)) && (!tr || r.iv_trend === tr) &&
-        (!res || (res === "out" ? (r.breakout && r.breakout !== "Inside") : r.breakout === res)));
+      const minIv = parseFloat(document.getElementById("minIv").value), topN = parseInt(document.getElementById("topSel").value, 10);
+      const rs = DATA.rows.filter(r =>
+        (!sec || r.sector === sec) && (!q || r.symbol.includes(q)) && (!tr || r.iv_trend === tr) && (isNaN(minIv) || r.iv >= minIv) &&
+        (!res || (res === "out" ? ((r.breakout || r.lv_result) && (r.breakout || r.lv_result) !== "Inside") : (r.breakout || r.lv_result) === res)));
+      return topN ? rs.slice().sort((a, b) => b.iv - a.iv).slice(0, topN) : rs;
     }
 
     function render() {
       if (!DATA || DATA.status !== "ok") return;
-      document.getElementById("thead").innerHTML = "<tr>" + COLS.map(c => `<th class="${c[2] ? "num " : ""}${SORT.key === c[0] ? "sorted" + (SORT.dir > 0 ? " asc" : "") : ""}" onclick="sortBy('${c[0]}')">${esc(c[1])}</th>`).join("") + "</tr>";
+      const CS = colsNow();
+      document.getElementById("thead").innerHTML = "<tr>" + CS.map(c => `<th class="${c[2] ? "num " : ""}${SORT.key === c[0] ? "sorted" + (SORT.dir > 0 ? " asc" : "") : ""}" onclick="sortBy('${c[0]}')">${esc(c[1])}</th>`).join("") + "</tr>";
       const rows = rowsFiltered().slice().sort((a, b) => {
         const x = a[SORT.key], y = b[SORT.key];
         if (x === undefined || x === null) return 1;
         if (y === undefined || y === null) return -1;
         return (typeof x === "string" ? x.localeCompare(y) : x - y) * SORT.dir;
       });
-      document.getElementById("tbody").innerHTML = rows.map(r => "<tr>" + COLS.map(c => `<td class="${c[2] ? "num" : ""}">${cell(c[0], r)}</td>`).join("") + "</tr>").join("") ||
-        `<tr><td colspan="${COLS.length}" style="color:var(--muted);">No stocks match.</td></tr>`;
+      document.getElementById("tbody").innerHTML = rows.map(r => "<tr>" + CS.map(c => `<td class="${c[2] ? "num" : ""}">${cell(c[0], r)}</td>`).join("") + "</tr>").join("") ||
+        `<tr><td colspan="${CS.length}" style="color:var(--muted);">No stocks match.</td></tr>`;
       document.getElementById("ivrSub").innerHTML = `Snapshot ${esc(DATA.date)} (taken at ${esc(DATA.taken_at || "-")}) &middot; ${DATA.rows.length} F&amp;O stocks &middot; expected move = ATM IV &divide; 16`;
     }
 
     function sortBy(k) { SORT = { key: k, dir: SORT.key === k ? -SORT.dir : (k === "sector" || k === "symbol" ? 1 : -1) }; render(); }
 
     function renderSummary() {
-      const box = document.getElementById("sumBox"), s = DATA.summary;
+      const box = document.getElementById("sumBox"), s = DATA.summary, ls = DATA.live_summary;
+      if (DATA.monitor && ls) {
+        box.style.display = "block";
+        box.innerHTML = `<div style="font-weight:600;">5-minute data as of ${esc(ls.at)}, against the ranges from the ${esc(DATA.date)} snapshot (fixed until the close)</div>` +
+          `<div style="margin-top:4px;"><b>${ls.inside}</b> of ${ls.n} still inside their range &middot; <span class="pos"><b>${ls.above}</b> crossed the upper</span> &middot; <span class="neg"><b>${ls.below}</b> crossed the lower</span>. Use <i>Top N by IV</i> or <i>Min IV</i> to watch only the high-IV stocks.</div>`;
+        return;
+      }
       if (!s) { box.style.display = "none"; return; }
       const t = s.by_trend, fmt = x => (x === null || x === undefined) ? "-" : x + "%";
       box.style.display = "block";
@@ -735,6 +763,7 @@
     async function poll() {
       const running = await load(document.getElementById("dateSel").value);
       if (running) setTimeout(poll, 3000);
+      else if (DATA && DATA.monitor) setTimeout(poll, 60000);
     }
     poll();
   </script>
