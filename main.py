@@ -3036,6 +3036,60 @@ _option_debug: dict = {}
 _futures_cache: dict[str, list] = {}   # SYMBOL -> [(expiry 'YYYY-MM-DD', instrument_key)] for stock futures
 
 UPSTOX_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/complete.csv.gz"
+# Upstox deprecated the CSV instrument file (no sunset date announced yet) and recommends the JSON file. JSON is tried
+# first; the CSV is kept only as an automatic fallback in case the JSON download or parse ever fails.
+UPSTOX_INSTRUMENTS_JSON_URL = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
+
+
+def _iter_json_array(text_stream, chunk: int = 1 << 18):
+    """Yields the objects of a huge top-level JSON array one at a time, reading the stream in small chunks, so the
+    ~100 MB instrument file is never held in memory (Render has 512 MB). Raises if the stream ends mid-object."""
+    dec = json.JSONDecoder()
+    buf, pos, eof = "", 0, False
+    while True:
+        n = len(buf)
+        while pos < n and buf[pos] in " \t\r\n,[":
+            pos += 1
+        if pos < n and buf[pos] == "]":
+            return
+        if pos >= n:
+            if eof:
+                return
+            more = text_stream.read(chunk)
+            if not more:
+                eof = True
+            buf, pos = more, 0
+            continue
+        try:
+            obj, pos = dec.raw_decode(buf, pos)
+        except json.JSONDecodeError:
+            if eof:
+                raise
+            more = text_stream.read(chunk)
+            if not more:
+                eof = True
+            buf, pos = buf[pos:] + more, 0
+            continue
+        yield obj
+
+
+def _norm_json_instrument(o: dict) -> dict:
+    """Maps one record of Upstox's JSON instrument file onto the column names the CSV loader below already uses
+    (JSON: segment/trading_symbol/strike_price/instrument_type EQ|CE|PE|FUT; CSV: exchange/tradingsymbol/strike/...)."""
+    seg = (o.get("segment") or "")
+    itype = (o.get("instrument_type") or "").upper()
+    return {
+        "instrument_key": o.get("instrument_key") or "",
+        "exchange": seg,
+        "tradingsymbol": o.get("trading_symbol") or "",
+        "name": o.get("name") or "",
+        "expiry": o.get("expiry"),                      # epoch milliseconds; _parse_expiry handles it
+        "strike": o.get("strike_price"),
+        "lot_size": o.get("lot_size"),
+        "instrument_type": "EQUITY" if (seg == "NSE_EQ" and itype == "EQ") else itype,
+        "option_type": itype if itype in ("CE", "PE") else "",
+        "asset_symbol": o.get("underlying_symbol") or "",
+    }
 
 
 def _parse_expiry(raw) -> str | None:
@@ -3095,7 +3149,7 @@ def _load_instrument_master() -> None:
         _load_instrument_master_impl()
 
 
-def _load_instrument_master_impl() -> None:
+def _load_instrument_master_impl(fmt: str = "json") -> None:
     """Downloads Upstox's public instrument master file and builds two
     lookups in a single pass: a trading-symbol -> instrument_key map for
     NSE equities, and an underlying-symbol -> option-contract-list map for
@@ -3111,7 +3165,8 @@ def _load_instrument_master_impl() -> None:
     global _instrument_loaded_at, _instrument_fail_at
     resp = None
     try:
-        req = urllib.request.Request(UPSTOX_INSTRUMENTS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        url = UPSTOX_INSTRUMENTS_JSON_URL if fmt == "json" else UPSTOX_INSTRUMENTS_URL
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         resp = urllib.request.urlopen(req, timeout=30)
         content_type = resp.headers.get("Content-Type", "")
         # Parse as a STREAM (download -> gunzip -> text -> csv row by row) so the file is never held in memory as a
@@ -3120,9 +3175,14 @@ def _load_instrument_master_impl() -> None:
         head = resp.peek(2)[:2] if hasattr(resp, "peek") else b""
         source = gzip.GzipFile(fileobj=compressed) if head == b"\x1f\x8b" else compressed
         decompressed = _CountingReader(source)
-        reader = csv.DictReader(io.TextIOWrapper(io.BufferedReader(decompressed, buffer_size=1 << 16),
-                                                 encoding="utf-8", errors="replace", newline=""))
-        fieldnames = reader.fieldnames or []
+        text = io.TextIOWrapper(io.BufferedReader(decompressed, buffer_size=1 << 16),
+                                encoding="utf-8", errors="replace", newline="")
+        if fmt == "json":
+            reader = (_norm_json_instrument(o) for o in _iter_json_array(text))
+            fieldnames = []                               # filled from the first record below
+        else:
+            reader = csv.DictReader(text)
+            fieldnames = reader.fieldnames or []
         sample_rows = []
         fo_sample_rows = []
         index_sample_rows = []
@@ -3134,6 +3194,8 @@ def _load_instrument_master_impl() -> None:
         index_rows_seen = 0
         for i, row in enumerate(reader):
             row_count = i + 1
+            if i == 0 and not fieldnames:
+                fieldnames = list(row.keys())
             if i < 3:
                 sample_rows.append(dict(row))
             exch = (row.get("exchange") or "").upper()
@@ -3179,6 +3241,9 @@ def _load_instrument_master_impl() -> None:
                     "opt_type": opt_type,
                     "instrument_key": ikey,
                 })
+
+        if fmt == "json" and not mapping:
+            raise ValueError("JSON instrument file parsed but contained no NSE equities")
 
         # Option rows store the underlying under its descriptive company
         # name (e.g. "ORACLE FIN SERV SOFT LTD."), not its trading symbol -
@@ -3230,6 +3295,7 @@ def _load_instrument_master_impl() -> None:
         _instrument_loaded_at = time.time()
         _instrument_debug = {
             "ok": True,
+            "format": fmt,
             "content_type": content_type,
             "raw_bytes_len": compressed.n,
             "decompressed_len": decompressed.n,
@@ -3259,6 +3325,9 @@ def _load_instrument_master_impl() -> None:
                 resp.close()
         except Exception:
             pass
+        if fmt == "json":
+            print(f"[instruments] JSON file failed ({e}); falling back to the CSV file")
+            return _load_instrument_master_impl("csv")
         _instrument_fail_at = time.time()
         _instrument_cache = {}
         _option_chain_cache = {}
