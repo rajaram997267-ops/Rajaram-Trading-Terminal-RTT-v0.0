@@ -96,10 +96,8 @@ _WS_BADGE_JS = ("<script>(function(){if(window.__wsBadge)return;window.__wsBadge
 
 
 _TAB_ORDER_JS = ("<script>/*__tabOrder*/document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tabbar').forEach("
-                  "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]'),iv=tb.querySelector('a[href=\"/iv-range\"]');"
-                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}"
-                  "if(lv&&!iv){iv=document.createElement('a');iv.href='/iv-range';iv.textContent='IV Range';"
-                  "if(location.pathname==='/iv-range'){iv.className='active';}lv.after(iv);}});});</script>")
+                  "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]');"
+                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}});});</script>")
 
 
 @app.after_request
@@ -815,39 +813,6 @@ def init_db():
                 buy_qty DOUBLE PRECISION,
                 sell_qty DOUBLE PRECISION,
                 PRIMARY KEY (date, symbol)
-            )
-            """
-        )
-        # OI range logger (read-only research): per scan, the stock's Max Call OI / Max Put OI strikes.
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS oi_range_log (
-                id SERIAL PRIMARY KEY,
-                date TEXT NOT NULL,
-                slot TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                expiry TEXT,
-                spot DOUBLE PRECISION,
-                call_strike DOUBLE PRECISION,
-                call_oi DOUBLE PRECISION,
-                call_prev_oi DOUBLE PRECISION,
-                put_strike DOUBLE PRECISION,
-                put_oi DOUBLE PRECISION,
-                put_prev_oi DOUBLE PRECISION,
-                UNIQUE (date, slot, symbol)
-            )
-            """
-        )
-        # OI range logger: the stock's 5-min price path for the day (09:15-15:00), refreshed each scan.
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS oi_range_day (
-                id SERIAL PRIMARY KEY,
-                date TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                path TEXT NOT NULL,
-                updated TEXT,
-                UNIQUE (date, symbol)
             )
             """
         )
@@ -4107,7 +4072,6 @@ FEATURE_SWITCHES = {
     "oi_snapshot": "Daily ~09:26 OI snapshot of all F&O futures (writes to the database once a day)",
     "sector_925": "Sector % / flow at 09:25 (calculated from 5-min candles of all F&O stocks)",
     "fno_rank": "Top F&O gainers / losers rank on the dashboard",
-    "oi_range": "OI range logger (read-only): every 30 min, option-chain Max Call/Put OI of today's alert stocks (about 1 API call per stock)",
     "preopen_context": "Pre-open context: nightly build of sector rotation, stage, breadth and volume spikes (after 16:00 IST)",
 }
 _feature_flags: dict = {"t": 0.0, "v": {}}
@@ -4275,13 +4239,13 @@ _range16_cache: dict = {}             # symbol -> {"date", "at", "iv", "expiry"}
 _range16_pending: set = set()
 _range16_lock = threading.Lock()
 _range16_busy = False
-_ivr_master_lock = threading.Lock()
+_atm_iv_master_lock = threading.Lock()
 
 
 def _fetch_atm_iv(symbol: str, token: str, today: str) -> dict | None:
     key = get_instrument_key(symbol)
     if not _option_chain_cache:
-        with _ivr_master_lock:                 # one thread loads the instrument master, the others wait for it
+        with _atm_iv_master_lock:                 # one thread loads the instrument master, the others wait for it
             if not _option_chain_cache:
                 _load_instrument_master()
     contracts = _option_chain_cache.get(symbol.upper())
@@ -4611,284 +4575,6 @@ def _oi_snapshot_loop() -> None:
             print(f"[oi-snapshot] {e}", flush=True)
         time.sleep(45)
 
-
-
-# ---------------------------------------------------------------------------
-# OI range logger (read-only research, places NO orders): for the stocks that
-# have alerts today, every 30 min log the strike with the highest Call OI
-# (ceiling) and the highest Put OI (floor) from Upstox's option chain, so the
-# "stock stays between Max Call OI and Max Put OI" idea can be measured on
-# your own alerts. Cost: about 1 API call per alert stock per scan.
-# ---------------------------------------------------------------------------
-OI_RANGE_SCAN_TIMES = (
-    [f"{h:02d}:{m:02d}" for h in range(9, 16) for m in (0, 30) if "09:30" <= f"{h:02d}:{m:02d}" <= "15:00"] + ["15:25"]
-)
-_oi_range_state: dict = {"state": "idle", "last_scan": None, "last_count": 0, "last_error": None}
-
-
-def _fetch_oi_range(symbol: str, token: str, today: str) -> dict | None:
-    """One option-chain call -> {expiry, spot, call/put strike + oi + prev_oi} for the strikes with the highest OI."""
-    key = get_instrument_key(symbol)
-    contracts = _option_chain_cache.get(symbol.upper())
-    if not key or not contracts:
-        return None
-    expiries = sorted({c["expiry"] for c in contracts if c["expiry"] >= today})
-    if not expiries:
-        return None
-    expiry = expiries[0]
-    url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        payload = json.loads(resp.read().decode())
-    spot = None
-    best_call = best_put = None
-    for r in payload.get("data") or []:
-        if r.get("underlying_spot_price"):
-            spot = r["underlying_spot_price"]
-        strike = r.get("strike_price")
-        cmd = (r.get("call_options") or {}).get("market_data") or {}   # edge strikes can come back empty
-        pmd = (r.get("put_options") or {}).get("market_data") or {}
-        if strike is None:
-            continue
-        if cmd.get("oi") is not None and (best_call is None or cmd["oi"] > best_call[1]):
-            best_call = (strike, cmd["oi"], cmd.get("prev_oi"))
-        if pmd.get("oi") is not None and (best_put is None or pmd["oi"] > best_put[1]):
-            best_put = (strike, pmd["oi"], pmd.get("prev_oi"))
-    if spot is None or not best_call or not best_put:
-        return None
-    return {"expiry": expiry, "spot": spot, "call": best_call, "put": best_put}
-
-
-def _fetch_day_path(symbol: str, token: str, today: str) -> list | None:
-    """Today's 5-min candles from 09:15 up to the 15:00 close, as [[HH:MM, open, high, low, close], ...]."""
-    key = get_instrument_key(symbol)
-    if not key:
-        return None
-    url = f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5"
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw = (json.loads(resp.read().decode()).get("data") or {}).get("candles") or []
-    out = []
-    for c in sorted(raw, key=lambda c: c[0]):
-        if str(c[0])[:10] != today:
-            continue
-        hm = str(c[0])[11:16]
-        if "09:15" <= hm < "15:00":                       # a candle starting 14:55 closes at 15:00
-            out.append([hm, float(c[1]), float(c[2]), float(c[3]), float(c[4])])
-    return out or None
-
-
-def _oi_range_scan(token: str, today: str, slot: str, only_new: bool = False) -> None:
-    if not _option_chain_cache:
-        get_instrument_key("RELIANCE")                     # loads the instrument master + option contracts
-    syms = sorted({(a.get("symbol") or "").strip().upper() for a in _alerts_for_ist_date(today) if a.get("symbol")})
-    if only_new:                                           # a stock alerted since the last scan: get its range now
-        with get_db() as conn:
-            seen = {r["symbol"] for r in conn.execute("SELECT DISTINCT symbol FROM oi_range_log WHERE date = ?", (today,)).fetchall()}
-        syms = [x for x in syms if x not in seen][:15]
-        if not syms:
-            return
-    _oi_range_state.update({"state": "running", "last_error": None})
-    rows = []
-    paths: dict = {}
-    for sym in syms:
-        try:
-            res = _fetch_oi_range(sym, token, today)
-        except urllib.error.HTTPError as e:
-            if e.code == 429:                              # Upstox says too many requests: stop this scan
-                _oi_range_state["last_error"] = "Upstox rate limit (429) - scan stopped, retries next slot"
-                break
-            continue
-        except Exception:
-            continue
-        if res:
-            c, p = res["call"], res["put"]
-            rows.append((today, slot, sym, res["expiry"], res["spot"], c[0], c[1], c[2], p[0], p[1], p[2]))
-        time.sleep(1.0)                                    # ~1 call/second, far below Upstox's per-second limit
-        try:
-            path = _fetch_day_path(sym, token, today)      # day's price path, replaced on every scan
-        except urllib.error.HTTPError as e:
-            path = None
-            if e.code == 429:
-                _oi_range_state["last_error"] = "Upstox rate limit (429) - scan stopped, retries next slot"
-                break
-        except Exception:
-            path = None
-        if path:
-            paths[sym] = path
-        time.sleep(1.0)
-    if rows or paths:
-        with get_db() as conn:
-            for sym, path in paths.items():
-                conn.execute(
-                    "INSERT INTO oi_range_day (date, symbol, path, updated) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT (date, symbol) DO UPDATE SET path = excluded.path, updated = excluded.updated",
-                    (today, sym, json.dumps(path, separators=(",", ":")), slot))
-            for r in rows:
-                conn.execute(
-                    "INSERT INTO oi_range_log (date, slot, symbol, expiry, spot, call_strike, call_oi, call_prev_oi, "
-                    "put_strike, put_oi, put_prev_oi) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (date, slot, symbol) DO NOTHING", r)
-            conn.commit()
-    _oi_range_state.update({"state": "idle", "last_scan": f"{today} {slot}", "last_count": len(rows)})
-
-
-def _oi_range_loop() -> None:
-    done: set = set()
-    while True:
-        try:
-            now = datetime.utcnow() + IST_OFFSET
-            today, hm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
-            done = {k for k in done if k[0] == today}
-            if now.weekday() < 5 and _feature_on("oi_range") and "09:20" <= hm <= "15:25":
-                token0 = get_setting("upstox_access_token")
-                if token0 and hm >= "09:30":
-                    _oi_range_scan(token0, today, hm, only_new=True)
-            if now.weekday() < 5 and _feature_on("oi_range"):
-                due = [t for t in OI_RANGE_SCAN_TIMES if t <= hm]
-                if due:
-                    slot = due[-1]
-                    late = (int(hm[:2]) * 60 + int(hm[3:])) - (int(slot[:2]) * 60 + int(slot[3:]))
-                    if late <= 20 and (today, slot) not in done:
-                        token = get_setting("upstox_access_token")
-                        if token:
-                            _oi_range_scan(token, today, slot)
-                            done.add((today, slot))
-        except Exception as e:
-            _oi_range_state.update({"state": "error", "last_error": f"{type(e).__name__}: {e}"})
-            print(f"[oi-range] {e}", flush=True)
-        time.sleep(45)
-
-
-_oi_range_thread_started = False
-
-
-def ensure_oi_range_loop_started() -> None:
-    global _oi_range_thread_started
-    if _oi_range_thread_started:
-        return
-    _oi_range_thread_started = True
-    threading.Thread(target=_oi_range_loop, daemon=True, name="oi-range").start()
-
-
-_oi_range_levels: dict = {"t": 0.0, "date": None, "map": {}}
-
-
-def _oi_range_levels_today(today: str) -> dict:
-    """{symbol: (floor, ceiling)} from each stock's FIRST OI scan today. Cached 60s so dashboard polls stay cheap."""
-    c = _oi_range_levels
-    if c["date"] == today and time.time() - c["t"] < 60:
-        return c["map"]
-    m: dict = {}
-    with get_db() as conn:
-        for r in conn.execute("SELECT symbol, put_strike, call_strike FROM oi_range_log WHERE date = ? ORDER BY slot", (today,)).fetchall():
-            if r["symbol"] not in m and r["call_strike"] > r["put_strike"]:
-                m[r["symbol"]] = (r["put_strike"], r["call_strike"])
-    c.update({"t": time.time(), "date": today, "map": m})
-    return m
-
-
-def _oi_range_break_state(last: float, hi: float, lo: float, floor: float, ceil: float) -> dict:
-    """ceil_state / floor_state: 2 = price is beyond the level now, 1 = it crossed earlier today and is back inside, 0 = no."""
-    cs = 2 if last > ceil else (1 if hi > ceil else 0)
-    fs = 2 if last < floor else (1 if lo < floor else 0)
-    return {
-        "ceiling": ceil, "floor": floor, "last": last, "ceil_state": cs, "floor_state": fs,
-        "ceil_over_pct": round(((last if cs == 2 else hi) - ceil) / ceil * 100, 2) if cs else 0,
-        "floor_over_pct": round((floor - (last if fs == 2 else lo)) / floor * 100, 2) if fs else 0,
-    }
-
-
-def _attach_oi_range(items: list, is_today: bool) -> None:
-    """Adds 'oi_range' (ceiling/floor from the OI Range logger + break state) to today's alerts that have both
-    a logged range and a live first-candle reading. Read-only; any failure just leaves the chip off."""
-    if not is_today:
-        return
-    try:
-        levels = _oi_range_levels_today((datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"))
-    except Exception:
-        return
-    for a in items:
-        fc = a.get("fc")
-        lv = levels.get((a.get("symbol") or "").strip().upper())
-        if not lv or not fc or fc.get("last_px") is None or fc.get("day_high_px") is None or fc.get("day_low_px") is None:
-            continue
-        a["oi_range"] = _oi_range_break_state(fc["last_px"], fc["day_high_px"], fc["day_low_px"], lv[0], lv[1])
-
-
-def _oi_range_summarize(rows: list[dict], paths: dict | None = None) -> list[dict]:
-    """rows: oi_range_log rows of ONE day, any order. One summary per stock. The range is the FIRST scan's
-    (put max-OI strike = floor, call max-OI strike = ceiling), so later OI shifts don't move the goalposts."""
-    by_sym: dict = {}
-    for r in sorted(rows, key=lambda x: x["slot"]):
-        by_sym.setdefault(r["symbol"], []).append(r)
-    def _chg(oi, prev):
-        return round((oi - prev) / prev * 100, 1) if (oi is not None and prev) else None
-    paths = paths or {}
-    out = []
-    for sym, rs in by_sym.items():
-        f, l = rs[0], rs[-1]
-        floor, ceil = f["put_strike"], f["call_strike"]
-        valid = ceil > floor
-        pos = round((f["spot"] - floor) / (ceil - floor) * 100, 1) if valid else None
-        path = paths.get(sym) or []                         # [[HH:MM, o, h, l, c], ...] 09:15-15:00
-        last_px = path[-1][4] if path else l["spot"]
-        open_px = path[0][1] if path else None
-        hi = max(path, key=lambda c: c[2]) if path else None
-        lo = min(path, key=lambda c: c[3]) if path else None
-        broke_ceil = next((c[0] for c in path if valid and c[2] > ceil), None)
-        broke_floor = next((c[0] for c in path if valid and c[3] < floor), None)
-        if not valid:
-            result = "Inverted (floor above ceiling)"
-        elif last_px > ceil:
-            result = "Above ceiling"
-        elif last_px < floor:
-            result = "Below floor"
-        else:
-            result = "Inside range"
-        call_chg = _chg(l["call_oi"], l["call_prev_oi"])
-        put_chg = _chg(l["put_oi"], l["put_prev_oi"])
-        out.append({
-            "symbol": sym, "scans": len(rs), "first_slot": f["slot"], "last_slot": l["slot"], "expiry": f["expiry"],
-            "floor": floor, "ceiling": ceil, "spot_first": f["spot"], "spot_last": last_px, "pos_pct": pos,
-            "open_0915": open_px, "price_1500": last_px if path else None, "path_end": path[-1][0] if path else None,
-            "day_move_pct": round((last_px - open_px) / open_px * 100, 2) if open_px else None,
-            "day_high": hi[2] if hi else None, "day_high_time": hi[0] if hi else None,
-            "day_low": lo[3] if lo else None, "day_low_time": lo[0] if lo else None,
-            "broke_ceiling": broke_ceil, "broke_floor": broke_floor,
-            "closes": [[c[0], c[4]] for c in path],
-            "move_pct": round((last_px - f["spot"]) / f["spot"] * 100, 2) if f["spot"] else None,
-            "any_outside": bool(broke_ceil or broke_floor) if path else bool(valid and any(x["spot"] > ceil or x["spot"] < floor for x in rs)),
-            "result": result, "call_oi_chg": call_chg, "put_oi_chg": put_chg,
-            "call_unwind": call_chg is not None and call_chg <= -20,
-            "put_unwind": put_chg is not None and put_chg <= -20,
-            "strikes_shifted": (l["call_strike"] != f["call_strike"]) or (l["put_strike"] != f["put_strike"]),
-        })
-    return sorted(out, key=lambda x: x["symbol"])
-
-
-@app.route("/oi-range")
-def oi_range_page():
-    return render_template("oi_range.html", active_tab="oi_range")
-
-
-@app.route("/api/oi-range")
-def api_oi_range():
-    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
-    date = request.args.get("date") or today
-    with get_db() as conn:
-        dates = [r["date"] for r in conn.execute("SELECT DISTINCT date FROM oi_range_log ORDER BY date DESC LIMIT 60").fetchall()]
-        rows = [dict(r) for r in conn.execute("SELECT * FROM oi_range_log WHERE date = ?", (date,)).fetchall()]
-        paths = {}
-        for r in conn.execute("SELECT symbol, path FROM oi_range_day WHERE date = ?", (date,)).fetchall():
-            try:
-                paths[r["symbol"]] = json.loads(r["path"])
-            except Exception:
-                pass
-    return jsonify({"date": date, "dates": dates, "stocks": _oi_range_summarize(rows, paths),
-                    "state": dict(_oi_range_state), "enabled": _feature_on("oi_range")})
 
 
 _oi_thread_started = False
@@ -10271,7 +9957,6 @@ def index():
             _attach_sector_0925(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
-            _attach_oi_range(_items, selected_date == today_str)
             _attach_fut_spot(_items, selected_date == today_str)
             _attach_lot_value(_items)
             _attach_range16(_items, access_token)
@@ -10362,7 +10047,6 @@ def api_alerts():
     _attach_sector_0925(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
-    _attach_oi_range(merged_alerts, selected_date == today_str)
     _attach_fut_spot(merged_alerts, selected_date == today_str)
     _attach_lot_value(merged_alerts)
     _attach_range16(merged_alerts, access_token)
@@ -10807,7 +10491,6 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_sector_0925(both, today, token)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
-        _attach_oi_range(both, True)
         _attach_fut_spot(both, True)
         _attach_lot_value(both)
         _attach_range16(both, token)
@@ -11026,352 +10709,6 @@ def api_nifty_range():
     except Exception as e:
         print(f"[nifty-range] failed: {type(e).__name__}: {e}", flush=True)
         return jsonify({"status": "unavailable", "reason": f"Could not fetch Nifty / India VIX from Upstox ({type(e).__name__})"})
-
-
-# ---------------------------------------------------------------------------
-# IV Range tab (/iv-range): every F&O stock's ATM implied volatility, the Rule-of-16 expected next-day range, and -
-# once the next session is complete - what actually happened, so the rule can be checked against real data.
-# A snapshot (spot + ATM IV per stock) is taken near the close each day and stored in the settings table
-# ("ivsnap_<date>"); the next day's high / low / close are filled in later from daily candles ("ivactual_<date>").
-# ---------------------------------------------------------------------------
-IVR_SNAP_FROM, IVR_SNAP_TO, IVR_EVAL_AT = "15:20", "16:30", "16:00"
-IVR_FLAT_IV_POINTS = 1.0               # an IV change smaller than this many IV points counts as 'flat'
-_ivr_state: dict = {
-    "snap": {"running": False, "done": 0, "total": 0, "date": None, "msg": ""},
-    "eval": {"running": False, "done": 0, "total": 0, "msg": "", "day": None},
-}
-
-
-def _ivr_index() -> list:
-    try:
-        return sorted(json.loads(get_setting("ivsnap_index", "") or "[]"))
-    except Exception:
-        return []
-
-
-def _ivr_json(key: str):
-    try:
-        return json.loads(get_setting(key, "") or "null")
-    except Exception:
-        return None
-
-
-def _ivr_snapshot_job(token: str, date_str: str) -> None:
-    st = _ivr_state["snap"]
-    syms = sorted(SECTOR_MAP)
-    st.update({"running": True, "done": 0, "total": len(syms), "date": date_str, "msg": "Taking snapshot..."})
-    try:
-        out = {}
-        for i, sym in enumerate(syms):
-            try:
-                got = _fetch_atm_iv(sym, token, date_str)
-                if got and got.get("spot"):
-                    out[sym] = [round(got["spot"], 2), got["iv"], got["expiry"]]
-            except urllib.error.HTTPError as e:
-                if e.code == 429:
-                    time.sleep(2.0)
-            except Exception:
-                pass
-            st["done"] = i + 1
-            time.sleep(0.12)
-        if out:
-            set_setting(f"ivsnap_{date_str}", json.dumps(
-                {"at": (datetime.utcnow() + IST_OFFSET).strftime("%H:%M"), "rows": out}, separators=(",", ":")))
-            set_setting("ivsnap_index", json.dumps(sorted(set(_ivr_index() + [date_str]))[-90:]))
-            st["msg"] = f"Saved {len(out)} of {len(syms)} stocks"
-        else:
-            st["msg"] = "No IV data came back (market closed, or Upstox not reachable)"
-    except Exception as e:
-        st["msg"] = f"Snapshot failed: {type(e).__name__}"
-        print(f"[iv-range] snapshot failed: {type(e).__name__}: {e}", flush=True)
-    finally:
-        st["running"] = False
-
-
-def _ivr_daily_ohlc(sym: str, token: str, today: str) -> dict:
-    key = get_instrument_key(sym)
-    if not key:
-        return {}
-    frm = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=45)).strftime("%Y-%m-%d")
-    raw = _vol_fetch_candles(
-        f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{today}/{frm}", token)
-    return {str(c[0])[:10]: (float(c[1]), float(c[2]), float(c[3]), float(c[4])) for c in raw if c[4]}
-
-
-def _ivr_eval_job(token: str) -> None:
-    """Fills in the NEXT session's open / high / low / close for every stored snapshot day whose next session is complete."""
-    st = _ivr_state["eval"]
-    dates = _ivr_index()
-    syms = sorted({s_ for d in dates for s_ in ((_ivr_json(f"ivsnap_{d}") or {}).get("rows") or {})})
-    st.update({"running": True, "done": 0, "total": len(syms), "msg": "Fetching daily candles..."})
-    try:
-        now = datetime.utcnow() + IST_OFFSET
-        today = now.strftime("%Y-%m-%d")
-        done_today = now.weekday() < 5 and now.strftime("%H:%M") >= "15:45"
-        series: dict = {}
-        for i, sym in enumerate(syms):
-            try:
-                series[sym] = _ivr_daily_ohlc(sym, token, today)
-            except urllib.error.HTTPError as e:
-                if e.code == 429:
-                    time.sleep(2.0)
-            except Exception:
-                pass
-            st["done"] = i + 1
-            time.sleep(0.12)
-        filled = 0
-        for d in dates:
-            nxts = [min((x for x in ser if x > d), default=None) for ser in series.values()]
-            nxts = [x for x in nxts if x]
-            if not nxts:
-                continue
-            nxt = max(set(nxts), key=nxts.count)               # the next session most stocks share
-            if nxt > today or (nxt == today and not done_today):
-                continue                                        # that session is not complete yet
-            act = {sym: [nxt, *ser[nxt]] for sym, ser in series.items() if nxt in ser}
-            if act:
-                set_setting(f"ivactual_{d}", json.dumps(act, separators=(",", ":")))
-                filled += 1
-        st["msg"] = f"Actuals updated for {filled} day(s)"
-        st["day"] = today
-    except Exception as e:
-        st["msg"] = f"Evaluation failed: {type(e).__name__}"
-        print(f"[iv-range] eval failed: {type(e).__name__}: {e}", flush=True)
-    finally:
-        st["running"] = False
-
-
-def _ivr_loop() -> None:
-    while True:
-        try:
-            now = datetime.utcnow() + IST_OFFSET
-            hm = now.strftime("%H:%M")
-            token = get_setting("upstox_access_token")
-            if token and now.weekday() < 5:
-                today = now.strftime("%Y-%m-%d")
-                if IVR_SNAP_FROM <= hm <= IVR_SNAP_TO and today not in _ivr_index() and not _ivr_state["snap"]["running"]:
-                    threading.Thread(target=_ivr_snapshot_job, args=(token, today), daemon=True).start()
-                elif (hm >= IVR_EVAL_AT and _ivr_state["eval"]["day"] != today and not _ivr_state["eval"]["running"]
-                        and not _ivr_state["snap"]["running"] and _ivr_index()):
-                    _ivr_state["eval"]["day"] = today          # once a day
-                    threading.Thread(target=_ivr_eval_job, args=(token,), daemon=True).start()
-            if token and now.weekday() < 5 and "09:20" <= hm <= "15:36":
-                _ivr_refresh_quotes(token)                 # 5-minute close data for the next-day monitor
-        except Exception as e:
-            print(f"[iv-range] loop: {type(e).__name__}: {e}", flush=True)
-        time.sleep(30)
-
-
-_ivr_thread_started = False
-
-
-def ensure_ivr_loop_started() -> None:
-    global _ivr_thread_started
-    if _ivr_thread_started:
-        return
-    _ivr_thread_started = True
-    threading.Thread(target=_ivr_loop, daemon=True, name="iv-range").start()
-
-
-_ivr_q: dict = {"slot": None, "label": None, "data": {}}      # prices as of the last 5-minute candle close
-
-
-def _ivr_fetch_quotes(token: str, symbols: list) -> dict:
-    """Last price and today's high / low so far for the whole list in ONE batched call (the v3 OHLC quote with the
-    plain last-price call as the fallback). Called once per 5-minute candle close, never per page refresh."""
-    keys = {}
-    for sym in symbols:
-        k = get_instrument_key(sym)
-        if k:
-            keys[k] = sym
-    out: dict = {}
-    if not keys:
-        return out
-    for path in ("ohlc", "ltp"):
-        url = ("https://api.upstox.com/v3/market-quote/" + path + "?instrument_key=" +
-               urllib.parse.quote(",".join(keys), safe=",|") + ("&interval=1d" if path == "ohlc" else ""))
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
-                                                   "User-Agent": BROWSER_USER_AGENT})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = (json.loads(resp.read().decode()).get("data") or {})
-        except Exception as e:
-            print(f"[iv-range] quotes {path} failed: {type(e).__name__}: {e}", flush=True)
-            continue
-        for entry in data.values():
-            sym = keys.get(entry.get("instrument_token"))
-            if not sym or not entry.get("last_price"):
-                continue
-            lo = entry.get("live_ohlc") or {}
-            out[sym] = {"ltp": float(entry["last_price"]),
-                        "high": float(lo["high"]) if lo.get("high") else None,
-                        "low": float(lo["low"]) if lo.get("low") else None}
-        if out:
-            break
-    return out
-
-
-def _ivr_prior_date():
-    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
-    return max((d for d in _ivr_index() if d < today), default=None)
-
-
-def _ivr_monitor_symbols() -> list:
-    """The stocks to watch today: those of the session-before-today snapshot, until its final actuals are stored."""
-    prior = _ivr_prior_date()
-    if not prior or _ivr_json(f"ivactual_{prior}"):
-        return []
-    return list(((_ivr_json(f"ivsnap_{prior}") or {}).get("rows") or {}).keys())
-
-
-def _ivr_refresh_quotes(token: str) -> None:
-    now = datetime.utcnow() + IST_OFFSET
-    slot = f"{now.hour:02d}:{now.minute // 5 * 5:02d}"
-    if _ivr_q["slot"] == slot and _ivr_q["data"]:
-        return
-    syms = _ivr_monitor_symbols()
-    if not syms:
-        return
-    data = _ivr_fetch_quotes(token, syms)
-    if data:
-        _ivr_q.update({"slot": slot, "label": slot, "data": data})
-
-
-@app.route("/iv-range")
-def iv_range_page():
-    return render_template("iv_range.html", active_tab="ivrange")
-
-
-def _ivr_default_date(idx: list) -> str:
-    """Which snapshot the page shows by default. The snapshot of the session BEFORE today stays on screen, fixed,
-    until today's market close (15:40 IST, which also leaves room for the new snapshot taken from 15:20); after that
-    the newest snapshot (today's) takes over. Weekends and holidays show the newest."""
-    now = datetime.utcnow() + IST_OFFSET
-    if now.weekday() < 5 and now.strftime("%H:%M") < "15:40":
-        prior = max((d for d in idx if d < now.strftime("%Y-%m-%d")), default=None)
-        if prior:
-            return prior
-    return idx[-1] if idx else ""
-
-
-@app.route("/api/iv-range")
-def api_iv_range():
-    idx = _ivr_index()
-    date_str = request.args.get("date") or _ivr_default_date(idx)
-    state = {"snap": dict(_ivr_state["snap"]), "eval": dict(_ivr_state["eval"])}
-    snap = _ivr_json(f"ivsnap_{date_str}") if date_str else None
-    if not snap or not snap.get("rows"):
-        return jsonify({"status": "empty", "dates": idx, "state": state})
-    prev_date = max((d for d in idx if d < date_str), default=None)
-    prev_rows = ((_ivr_json(f"ivsnap_{prev_date}") or {}).get("rows") or {}) if prev_date else {}
-    act = _ivr_json(f"ivactual_{date_str}") or {}
-    rows = []
-    for sym, (close, iv, expiry) in snap["rows"].items():
-        pct = iv / 16.0
-        pts = close * pct / 100.0
-        lower, upper = close - pts, close + pts
-        row = {"symbol": sym, "sector": get_sector(sym), "close": close, "iv": iv, "expiry": expiry,
-               "move_pct": round(pct, 2), "move_pts": round(pts, 2), "lower": round(lower, 2), "upper": round(upper, 2)}
-        pv = prev_rows.get(sym)
-        if pv:
-            chg = iv - pv[1]
-            row.update({"iv_prev": pv[1], "iv_chg": round(chg, 2),
-                        "iv_trend": "Expansion" if chg > IVR_FLAT_IV_POINTS else "Contraction" if chg < -IVR_FLAT_IV_POINTS else "Flat"})
-        a = act.get(sym)
-        if a:
-            nd, o, h, l, c = a
-            row.update(_ivr_actual_fields(close, pct, lower, upper, nd, h, l, c, False))
-        rows.append(row)
-
-    # LIVE monitor: the snapshot is the session just before today, its final actuals are not stored yet, and today's
-    # session has started - so the "actual" columns show today's price now and the high / low so far, refreshed live.
-    # The snapshot figures themselves (close, IV, expected move, lower, upper) never change.
-    now_ist = datetime.utcnow() + IST_OFFSET
-    today_s = now_ist.strftime("%Y-%m-%d")
-    prior = max((d for d in idx if d < today_s), default=None)
-    monitor = bool(date_str == prior and not act and now_ist.weekday() < 5 and now_ist.strftime("%H:%M") >= "09:20")
-    live_summary = None
-    live_label = None
-    if monitor:
-        token = get_setting("upstox_access_token")
-        if token and not _ivr_q["data"]:
-            _ivr_refresh_quotes(token)                       # the server was just (re)started - fill the cache once
-        quotes, live_label = _ivr_q["data"], _ivr_q["label"]
-        n = ins = ab = be = 0
-        for r in rows:
-            q = quotes.get(r["symbol"])
-            if not q:
-                continue
-            ltp = q["ltp"]
-            hi, lo = q.get("high") or ltp, q.get("low") or ltp
-            pct_now = (ltp - r["close"]) / r["close"] * 100.0
-            hit_up, hit_dn = hi > r["upper"], lo < r["lower"]
-            res = "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside"
-            r.update({"lv_price": round(ltp, 2), "lv_pct": round(pct_now, 2),
-                      "lv_x": round(pct_now / r["move_pct"], 2) if r["move_pct"] > 0 else None, "lv_result": res})
-            n += 1
-            ins += res == "Inside"
-            ab += res in ("Above", "Both")
-            be += res in ("Below", "Both")
-        if n:
-            live_summary = {"at": f"{live_label} candle close", "n": n, "inside": ins, "above": ab, "below": be}
-
-    ev = [r for r in rows if r.get("breakout")]
-    summary = None
-    if ev:
-        def share(sub, key):
-            return round(sum(1 for r in sub if key(r)) / len(sub) * 100.0, 1) if sub else None
-        by_trend = {}
-        for t in ("Expansion", "Flat", "Contraction"):
-            sub = [r for r in ev if r.get("iv_trend") == t]
-            by_trend[t] = {"n": len(sub), "breakout_pct": share(sub, lambda r: r["breakout"] != "Inside")}
-        xs = [r["x_move"] for r in ev if r.get("x_move") is not None]
-        summary = {"n": len(ev), "next_date": ev[0]["next_date"],
-                   "inside_pct": share(ev, lambda r: r["breakout"] == "Inside"),
-                   "breakout_pct": share(ev, lambda r: r["breakout"] != "Inside"),
-                   "above_n": sum(1 for r in ev if r["breakout"] in ("Above", "Both")),
-                   "below_n": sum(1 for r in ev if r["breakout"] in ("Below", "Both")),
-                   "closed_outside_pct": share(ev, lambda r: r["closed_outside"]),
-                   "avg_x_move": round(sum(xs) / len(xs), 2) if xs else None,
-                   "by_trend": by_trend}
-    return jsonify({"status": "ok", "date": date_str, "dates": idx, "taken_at": snap.get("at"),
-                    "prev_date": prev_date, "rows": rows, "summary": summary, "state": state,
-                    "monitor": monitor, "live_at": live_label, "live_summary": live_summary})
-
-
-def _ivr_actual_fields(close, move_pct, lower, upper, next_date, high, low, last, live: bool) -> dict:
-    """The 'what actually happened' columns for one stock. For a finished session `last` is its close; while live it is
-    the price now and high / low are the extremes so far."""
-    actual = (last - close) / close * 100.0
-    hit_up, hit_dn = high > upper, low < lower
-    return {"next_date": next_date, "nx_high": high, "nx_low": low, "nx_close": last, "live": live,
-            "actual_pct": round(actual, 2),
-            "x_move": round(abs(actual) / move_pct, 2) if move_pct > 0 else None,
-            "breakout": "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside",
-            "closed_outside": bool(last > upper or last < lower)}
-
-
-@app.route("/api/iv-range/snapshot", methods=["POST"])
-def api_iv_range_snapshot():
-    token = get_setting("upstox_access_token")
-    if not token:
-        return jsonify({"status": "error", "message": "No Upstox access token saved yet."}), 400
-    if _ivr_state["snap"]["running"]:
-        return jsonify({"status": "error", "message": "A snapshot is already running."}), 409
-    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
-    threading.Thread(target=_ivr_snapshot_job, args=(token, today), daemon=True).start()
-    return jsonify({"status": "ok"})
-
-
-@app.route("/api/iv-range/evaluate", methods=["POST"])
-def api_iv_range_evaluate():
-    token = get_setting("upstox_access_token")
-    if not token:
-        return jsonify({"status": "error", "message": "No Upstox access token saved yet."}), 400
-    if _ivr_state["eval"]["running"] or _ivr_state["snap"]["running"]:
-        return jsonify({"status": "error", "message": "A snapshot or evaluation is already running."}), 409
-    threading.Thread(target=_ivr_eval_job, args=(token,), daemon=True).start()
-    return jsonify({"status": "ok"})
 
 
 @app.route("/api/lowvol/snapshot", methods=["POST"])
@@ -16764,11 +16101,9 @@ except Exception as _init_err:
     threading.Thread(target=_init_db_with_retry, daemon=True, name="init-db-retry").start()
 ensure_exit_check_loop_started()  # same: starts on import, tab-independent from here on
 ensure_gate_loop_started()  # the Live Confirmation Gate's own loop
-ensure_ivr_loop_started()  # IV Range tab: daily snapshot near the close + next-day actuals
 ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
-ensure_oi_range_loop_started()
 ensure_lowvol_snapshot_loop_started()
 
 # ---------------------------------------------------------------------------
