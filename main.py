@@ -11155,6 +11155,8 @@ def _ivr_loop() -> None:
                         and not _ivr_state["snap"]["running"] and _ivr_index()):
                     _ivr_state["eval"]["day"] = today          # once a day
                     threading.Thread(target=_ivr_eval_job, args=(token,), daemon=True).start()
+            if token and now.weekday() < 5 and "09:20" <= hm <= "15:36":
+                _ivr_refresh_quotes(token)                 # 5-minute close data for the next-day monitor
         except Exception as e:
             print(f"[iv-range] loop: {type(e).__name__}: {e}", flush=True)
         time.sleep(30)
@@ -11171,15 +11173,91 @@ def ensure_ivr_loop_started() -> None:
     threading.Thread(target=_ivr_loop, daemon=True, name="iv-range").start()
 
 
+_ivr_q: dict = {"slot": None, "label": None, "data": {}}      # prices as of the last 5-minute candle close
+
+
+def _ivr_fetch_quotes(token: str, symbols: list) -> dict:
+    """Last price and today's high / low so far for the whole list in ONE batched call (the v3 OHLC quote with the
+    plain last-price call as the fallback). Called once per 5-minute candle close, never per page refresh."""
+    keys = {}
+    for sym in symbols:
+        k = get_instrument_key(sym)
+        if k:
+            keys[k] = sym
+    out: dict = {}
+    if not keys:
+        return out
+    for path in ("ohlc", "ltp"):
+        url = ("https://api.upstox.com/v3/market-quote/" + path + "?instrument_key=" +
+               urllib.parse.quote(",".join(keys), safe=",|") + ("&interval=1d" if path == "ohlc" else ""))
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
+                                                   "User-Agent": BROWSER_USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = (json.loads(resp.read().decode()).get("data") or {})
+        except Exception as e:
+            print(f"[iv-range] quotes {path} failed: {type(e).__name__}: {e}", flush=True)
+            continue
+        for entry in data.values():
+            sym = keys.get(entry.get("instrument_token"))
+            if not sym or not entry.get("last_price"):
+                continue
+            lo = entry.get("live_ohlc") or {}
+            out[sym] = {"ltp": float(entry["last_price"]),
+                        "high": float(lo["high"]) if lo.get("high") else None,
+                        "low": float(lo["low"]) if lo.get("low") else None}
+        if out:
+            break
+    return out
+
+
+def _ivr_prior_date():
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    return max((d for d in _ivr_index() if d < today), default=None)
+
+
+def _ivr_monitor_symbols() -> list:
+    """The stocks to watch today: those of the session-before-today snapshot, until its final actuals are stored."""
+    prior = _ivr_prior_date()
+    if not prior or _ivr_json(f"ivactual_{prior}"):
+        return []
+    return list(((_ivr_json(f"ivsnap_{prior}") or {}).get("rows") or {}).keys())
+
+
+def _ivr_refresh_quotes(token: str) -> None:
+    now = datetime.utcnow() + IST_OFFSET
+    slot = f"{now.hour:02d}:{now.minute // 5 * 5:02d}"
+    if _ivr_q["slot"] == slot and _ivr_q["data"]:
+        return
+    syms = _ivr_monitor_symbols()
+    if not syms:
+        return
+    data = _ivr_fetch_quotes(token, syms)
+    if data:
+        _ivr_q.update({"slot": slot, "label": slot, "data": data})
+
+
 @app.route("/iv-range")
 def iv_range_page():
     return render_template("iv_range.html", active_tab="ivrange")
 
 
+def _ivr_default_date(idx: list) -> str:
+    """Which snapshot the page shows by default. The snapshot of the session BEFORE today stays on screen, fixed,
+    until today's market close (15:40 IST, which also leaves room for the new snapshot taken from 15:20); after that
+    the newest snapshot (today's) takes over. Weekends and holidays show the newest."""
+    now = datetime.utcnow() + IST_OFFSET
+    if now.weekday() < 5 and now.strftime("%H:%M") < "15:40":
+        prior = max((d for d in idx if d < now.strftime("%Y-%m-%d")), default=None)
+        if prior:
+            return prior
+    return idx[-1] if idx else ""
+
+
 @app.route("/api/iv-range")
 def api_iv_range():
     idx = _ivr_index()
-    date_str = request.args.get("date") or (idx[-1] if idx else "")
+    date_str = request.args.get("date") or _ivr_default_date(idx)
     state = {"snap": dict(_ivr_state["snap"]), "eval": dict(_ivr_state["eval"])}
     snap = _ivr_json(f"ivsnap_{date_str}") if date_str else None
     if not snap or not snap.get("rows"):
@@ -11202,14 +11280,42 @@ def api_iv_range():
         a = act.get(sym)
         if a:
             nd, o, h, l, c = a
-            actual = (c - close) / close * 100.0
-            hit_up, hit_dn = h > upper, l < lower
-            row.update({"next_date": nd, "nx_high": h, "nx_low": l, "nx_close": c,
-                        "actual_pct": round(actual, 2),
-                        "x_move": round(abs(actual) / pct, 2) if pct > 0 else None,
-                        "breakout": "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside",
-                        "closed_outside": bool(c > upper or c < lower)})
+            row.update(_ivr_actual_fields(close, pct, lower, upper, nd, h, l, c, False))
         rows.append(row)
+
+    # LIVE monitor: the snapshot is the session just before today, its final actuals are not stored yet, and today's
+    # session has started - so the "actual" columns show today's price now and the high / low so far, refreshed live.
+    # The snapshot figures themselves (close, IV, expected move, lower, upper) never change.
+    now_ist = datetime.utcnow() + IST_OFFSET
+    today_s = now_ist.strftime("%Y-%m-%d")
+    prior = max((d for d in idx if d < today_s), default=None)
+    monitor = bool(date_str == prior and not act and now_ist.weekday() < 5 and now_ist.strftime("%H:%M") >= "09:20")
+    live_summary = None
+    live_label = None
+    if monitor:
+        token = get_setting("upstox_access_token")
+        if token and not _ivr_q["data"]:
+            _ivr_refresh_quotes(token)                       # the server was just (re)started - fill the cache once
+        quotes, live_label = _ivr_q["data"], _ivr_q["label"]
+        n = ins = ab = be = 0
+        for r in rows:
+            q = quotes.get(r["symbol"])
+            if not q:
+                continue
+            ltp = q["ltp"]
+            hi, lo = q.get("high") or ltp, q.get("low") or ltp
+            pct_now = (ltp - r["close"]) / r["close"] * 100.0
+            hit_up, hit_dn = hi > r["upper"], lo < r["lower"]
+            res = "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside"
+            r.update({"lv_price": round(ltp, 2), "lv_pct": round(pct_now, 2),
+                      "lv_x": round(pct_now / r["move_pct"], 2) if r["move_pct"] > 0 else None, "lv_result": res})
+            n += 1
+            ins += res == "Inside"
+            ab += res in ("Above", "Both")
+            be += res in ("Below", "Both")
+        if n:
+            live_summary = {"at": f"{live_label} candle close", "n": n, "inside": ins, "above": ab, "below": be}
+
     ev = [r for r in rows if r.get("breakout")]
     summary = None
     if ev:
@@ -11223,11 +11329,26 @@ def api_iv_range():
         summary = {"n": len(ev), "next_date": ev[0]["next_date"],
                    "inside_pct": share(ev, lambda r: r["breakout"] == "Inside"),
                    "breakout_pct": share(ev, lambda r: r["breakout"] != "Inside"),
+                   "above_n": sum(1 for r in ev if r["breakout"] in ("Above", "Both")),
+                   "below_n": sum(1 for r in ev if r["breakout"] in ("Below", "Both")),
                    "closed_outside_pct": share(ev, lambda r: r["closed_outside"]),
                    "avg_x_move": round(sum(xs) / len(xs), 2) if xs else None,
                    "by_trend": by_trend}
     return jsonify({"status": "ok", "date": date_str, "dates": idx, "taken_at": snap.get("at"),
-                    "prev_date": prev_date, "rows": rows, "summary": summary, "state": state})
+                    "prev_date": prev_date, "rows": rows, "summary": summary, "state": state,
+                    "monitor": monitor, "live_at": live_label, "live_summary": live_summary})
+
+
+def _ivr_actual_fields(close, move_pct, lower, upper, next_date, high, low, last, live: bool) -> dict:
+    """The 'what actually happened' columns for one stock. For a finished session `last` is its close; while live it is
+    the price now and high / low are the extremes so far."""
+    actual = (last - close) / close * 100.0
+    hit_up, hit_dn = high > upper, low < lower
+    return {"next_date": next_date, "nx_high": high, "nx_low": low, "nx_close": last, "live": live,
+            "actual_pct": round(actual, 2),
+            "x_move": round(abs(actual) / move_pct, 2) if move_pct > 0 else None,
+            "breakout": "Both" if hit_up and hit_dn else "Above" if hit_up else "Below" if hit_dn else "Inside",
+            "closed_outside": bool(last > upper or last < lower)}
 
 
 @app.route("/api/iv-range/snapshot", methods=["POST"])
