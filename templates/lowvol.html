@@ -212,12 +212,6 @@
     .oi-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid transparent; cursor: help; background: rgba(127,127,127,0.18); color: var(--muted); }
     .oi-chip.up { background: #0a6b3f; border-color: #0a6b3f; color: #fff; }
     .oi-chip.down { background: #c62839; border-color: #c62839; color: #fff; }
-    .rng-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid transparent; cursor: help; color: #fff; }
-    .rng-chip.up { background: #0a6b3f; border-color: #0a6b3f; }
-    .rng-chip.down { background: #c62839; border-color: #c62839; }
-    .rng-chip.fail { background: transparent; color: var(--muted); border-style: dashed; border-color: currentColor; }
-    .rng-chip.fail.up { color: var(--green); }
-    .rng-chip.fail.down { color: #ff5370; }
     .fs-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); cursor: help; }
     .fs-chip.up { background: #0a6b3f; border-color: #0a6b3f; color: #fff; }
     .fs-chip.down { background: #c62839; border-color: #c62839; color: #fff; }
@@ -597,7 +591,6 @@
     <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
     <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
     <a href="/preopen-context" class="{% if active_tab == 'preopen_context' %}active{% endif %}">Pre-Open Context</a>
-    <a href="/oi-range" class="{% if active_tab == 'oi_range' %}active{% endif %}">OI Range</a>
     <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
     <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
   </div>
@@ -696,18 +689,6 @@
         Number(f.spot_ltp).toFixed(2) + ", " + sg(f.spot_pct) + "%. Future premium over spot " + sg(f.premium_pct || 0) +
         "%. Future % minus spot % in the alert's direction: " + sg(ld) + " pp (green = futures leading, red = lagging).";
       return `<span class="fs-chip${ld >= 0.1 ? " up" : (ld <= -0.1 ? " down" : "")}" title="${escapeHtml(tip)}">Fut ${sg(f.fut_pct)}% / Spot ${sg(f.spot_pct)}%</span>`;
-    }
-
-    // OI ceiling/floor (strikes with the most Call / Put OI, from the OI Range logger): green = price is beyond it now,
-    // dashed = it crossed earlier today and is back inside.
-    function rangeChipHtml(a) {
-      const r = a.oi_range;
-      if (!r || (!r.ceil_state && !r.floor_state)) return "";
-      const f = v => Number(v).toFixed(2);
-      let h = "";
-      if (r.ceil_state) h += `<span class="rng-chip up${r.ceil_state === 1 ? " fail" : ""}" title="${escapeHtml("OI ceiling " + f(r.ceiling) + " (strike with the most Call OI, first scan today): " + (r.ceil_state === 2 ? "price is above it now" : "price crossed it earlier today and is back inside") + " (" + f(r.ceil_over_pct) + "% beyond)")}">Breakout &#9650;${r.ceil_state === 1 ? " (back inside)" : ""}</span>`;
-      if (r.floor_state) h += `<span class="rng-chip down${r.floor_state === 1 ? " fail" : ""}" title="${escapeHtml("OI floor " + f(r.floor) + " (strike with the most Put OI, first scan today): " + (r.floor_state === 2 ? "price is below it now" : "price crossed it earlier today and is back inside") + " (" + f(r.floor_over_pct) + "% beyond)")}">Breakdown &#9660;${r.floor_state === 1 ? " (back inside)" : ""}</span>`;
-      return h;
     }
 
     // OI change vs the previous day at the 09:15 candle and now. Dark green = OI rising since 09:15, red = falling.
@@ -832,7 +813,7 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${rangeChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${lvLineHtml(a)}
