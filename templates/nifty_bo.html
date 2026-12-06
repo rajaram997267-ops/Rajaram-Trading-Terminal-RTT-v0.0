@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <script>(function(){try{var t=localStorage.getItem('rtt-theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nifty Breakout - RTT v0.0</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131722;
+      --border: #1e222d;
+      --text: #e6e9f0;
+      --muted: #6b7280;
+      --green: #00c896;
+      --gold: #ffb800;
+      --red: #ff5370;
+    }
+    :root[data-theme="light-gray"] {
+      --red: #dc2626;
+      --bg: #e9ebee;
+      --panel: #ffffff;
+      --border: #d0d4da;
+      --text: #1a1d23;
+      --muted: #6b7280;
+      --green: #0e9f6e;
+      --gold: #b45309;
+    }
+    :root[data-theme="sky-blue"] {
+      --red: #dc2626;
+      --bg: #eaf4fb;
+      --panel: #ffffff;
+      --border: #bfe0f2;
+      --text: #10222c;
+      --muted: #4a6572;
+      --green: #0e9f6e;
+      --gold: #b45309;
+    }
+    :root[data-theme="off-white"] {
+      --red: #dc2626;
+      --bg: #f7f5f0;
+      --panel: #ffffff;
+      --border: #e2ddd2;
+      --text: #1f1c16;
+      --muted: #6b6455;
+      --green: #0e9f6e;
+      --gold: #b45309;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      font-family: 'Segoe UI', Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 24px;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h2 { margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .sub code {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: var(--green);
+    }
+    .pulse {
+      display: inline-block;
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      margin-right: 6px;
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(0,200,150,0.5); }
+      70% { box-shadow: 0 0 0 8px rgba(0,200,150,0); }
+      100% { box-shadow: 0 0 0 0 rgba(0,200,150,0); }
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    select {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 13px;
+      padding: 8px 12px;
+      border-radius: 8px;
+    }
+    .count {
+      font-size: 12px;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 8px;
+      white-space: nowrap;
+    }
+    .count b { color: var(--text); }
+    button {
+      background: #ff5370;
+      color: #fff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-enter {
+      background: var(--green);
+      color: #06110d;
+      border: none;
+      padding: 3px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .btn-enter:hover { opacity: 0.85; }
+    .btn-chart {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 3px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      margin-left: 6px;
+    }
+    .btn-chart:hover { opacity: 0.85; border-color: var(--green); }
+
+    .chart-modal-overlay {
+      display: none;
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.6);
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+    }
+    .chart-modal-overlay.open { display: flex; }
+    .chart-modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      width: min(900px, 92vw);
+      max-height: 85vh;
+      overflow: auto;
+    }
+    .chart-modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .chart-modal-header h3 { margin: 0; font-size: 16px; }
+    .chart-modal-close {
+      background: var(--border);
+      color: var(--text);
+      border: none;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .chart-modal-body { position: relative; height: 400px; }
+    .chart-modal-status { color: var(--muted); font-size: 13px; text-align: center; padding: 40px 0; }
+
+    /* --- List row (replaces the old card grid) --- */
+    .category-list {
+      display: flex;
+      flex-direction: column;
+    }
+    .list-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+      border-left: 2px solid transparent;
+      cursor: default;
+    }
+    .list-row:hover { background: rgba(127,127,127,0.12); }
+    .list-row.confirmed {
+      border-left-color: var(--gold);
+      background: rgba(255,184,0,0.04);
+    }
+    .row-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .sym-wrap { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+    .sec-chip { font-size: 10px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      max-width: 170px; padding: 1px 6px; border-radius: 8px; background: rgba(127,127,127,0.14); color: var(--muted); }
+    .dp-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); cursor: help; }
+    .oi-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid transparent; cursor: help; background: rgba(127,127,127,0.18); color: var(--muted); }
+    .oi-chip.up { background: #0a6b3f; border-color: #0a6b3f; color: #fff; }
+    .oi-chip.down { background: #c62839; border-color: #c62839; color: #fff; }
+    .fs-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); cursor: help; }
+    .fs-chip.up { background: #0a6b3f; border-color: #0a6b3f; color: #fff; }
+    .fs-chip.down { background: #c62839; border-color: #c62839; color: #fff; }
+    .mv-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 6px; border-radius: 8px; border: 1px solid currentColor; cursor: help; }
+    .lot-chip { font-size: 10px; font-weight: 600; white-space: nowrap; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--border, #2a3140); color: var(--muted, #8b95a7); cursor: help; }
+    .mv-chip.pos { color: var(--green); }
+    .mv-chip.neg { color: #ff5370; }
+    .dp-chip.good { color: var(--green); border-color: var(--green); }
+    .sec-chip.pos { color: var(--green); }
+    .sec-chip.neg { color: #ff5370; }
+    .row-top .sym {
+      font-size: 14px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .row-top .price {
+      color: var(--gold);
+      font-weight: 600;
+      font-size: 13px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .row-top .price::before { content: "Rs "; opacity: 0.7; font-weight: 400; }
+    .row-vol {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .vol-pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 6px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      white-space: nowrap;
+      cursor: help;
+    }
+    .vol-pill.strong { color: var(--green); border-color: var(--green); }
+    .vol-pill.moderate { color: var(--gold); border-color: var(--gold); }
+    .vol-pill.weak { color: var(--muted); }
+    .vol-pill.fc { color: var(--text); }
+    .row-fc { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 10px; color: var(--muted); margin-top: 2px; }
+    .fc-share { font-size: 11px; font-weight: 700; padding: 0 7px; border-radius: 8px; border: 1px solid var(--border); color: var(--text); white-space: nowrap; cursor: help; }
+    .fc-share.hot { background: var(--green); border-color: var(--green); color: #04130e; }
+    .fc-share.good { color: var(--green); border-color: var(--green); }
+    .fc-share.low { color: var(--red); border-color: var(--red); }
+    .fc-stat { white-space: nowrap; cursor: help; }
+    .fc-stat b { font-weight: 600; }
+    .fc-stat b.pos { color: var(--green); }
+    .fc-stat b.neg { color: var(--red); }
+    .pct-change {
+      font-size: 11px;
+      font-weight: 600;
+      margin-left: 6px;
+      white-space: nowrap;
+    }
+    .pct-change.pos { color: var(--green); }
+    .pct-change.neg { color: var(--red); }
+    .btn-refresh-price {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 11px;
+      margin-left: 6px;
+      line-height: 1.4;
+    }
+    .btn-refresh-price:hover { color: var(--text); border-color: var(--green); }
+    .btn-refresh-price:disabled { opacity: 0.4; cursor: default; }
+    .row-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .badges-inline {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      min-width: 0;
+    }
+    .badge {
+      display: inline-block;
+      background: rgba(0,200,150,0.1);
+      color: var(--green);
+      border: 1px solid rgba(0,200,150,0.25);
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+    .time-inline {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .confirm-badge {
+      display: inline-block;
+      background: rgba(255,184,0,0.12);
+      color: var(--gold);
+      border: 1px solid rgba(255,184,0,0.35);
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      margin-left: 6px;
+    }
+    /* A stock that triggered on 3+ scans at once - stronger signal than
+       the regular 2x confirmed border, so it blinks to stand out. */
+    @keyframes triple-blink {
+      0%, 100% { box-shadow: inset 0 0 0 1px var(--gold), 0 0 8px rgba(255,184,0,0.55); }
+      50% { box-shadow: inset 0 0 0 1px rgba(255,184,0,0.15), 0 0 0 rgba(255,184,0,0); }
+    }
+    .list-row.triple-confirmed {
+      border-left-color: var(--gold);
+      animation: triple-blink 1.1s ease-in-out infinite;
+    }
+    .list-row.triple-confirmed .confirm-badge {
+      background: var(--gold);
+      color: #16130a;
+      border-color: var(--gold);
+    }
+    /* --- end list row --- */
+
+    .empty {
+      padding: 60px 20px;
+      text-align: center;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .section {
+      margin-bottom: 28px;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .section-header h3 {
+      margin: 0;
+      font-size: 15px;
+      letter-spacing: 0.02em;
+    }
+    .section-count {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .section-header.sell h3 { color: #ff5370; }
+    .section-header.buy h3 { color: var(--green); }
+    .section-header.others h3 { color: var(--gold); }
+    .side-switch {
+      position: relative;
+      display: inline-block;
+      width: 32px;
+      height: 18px;
+      flex: none;
+      margin-left: 4px;
+    }
+    .side-switch input { opacity: 0; width: 0; height: 0; }
+    .side-slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-color: var(--border);
+      transition: .15s;
+      border-radius: 18px;
+    }
+    .side-slider:before {
+      position: absolute;
+      content: "";
+      height: 13px; width: 13px;
+      left: 2.5px; bottom: 2.5px;
+      background-color: var(--text);
+      transition: .15s;
+      border-radius: 50%;
+    }
+    .section-header.sell .side-switch input:checked + .side-slider { background-color: #ff5370; }
+    .section-header.buy .side-switch input:checked + .side-slider { background-color: var(--green); }
+    .side-switch input:checked + .side-slider:before { transform: translateX(14px); }
+    .category-column.side-off {
+      opacity: 0.4;
+    }
+    .side-off-label {
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-left: 2px;
+    }
+    .section-line {
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+    .tabbar {
+      display: flex;
+      gap: 4px;
+      margin: 20px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .tabbar a {
+      padding: 10px 18px;
+      color: var(--muted);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+    }
+    .tabbar a.active { color: var(--text); border-bottom-color: var(--green); }
+    .tabbar a:hover { color: var(--text); }
+    .layout {
+      display: flex;
+      align-items: flex-start;
+      gap: 24px;
+    }
+    .sidebar {
+      width: 220px;
+      flex-shrink: 0;
+      border-right: 1px solid var(--border);
+      padding-right: 20px;
+      position: sticky;
+      top: 24px;
+    }
+    .sidebar h4 {
+      margin: 0 0 8px;
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .sidebar select {
+      width: 100%;
+    }
+    .sector-list {
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100vh - 100px);
+      overflow-y: auto;
+    }
+    .sector-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      border-left: 2px solid transparent;
+    }
+    .sector-row:hover { background: rgba(127,127,127,0.12); }
+    .sector-row.selected {
+      background: rgba(0,200,150,0.08);
+      border-left-color: var(--green);
+    }
+    .sector-row .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sector-row.all .name { color: var(--text); font-weight: 600; }
+    .sector-row .pct {
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .sector-row .pct.pos { color: var(--green); }
+    .sector-row .pct.neg { color: #ff5370; }
+    .sector-row .pct.na { color: var(--muted); font-weight: 400; }
+    .main-content {
+      flex: 1;
+      min-width: 0;
+    }
+    .categories-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 0;
+    }
+    .category-column {
+      flex: 1;
+      min-width: 0;
+      padding: 0 20px;
+      border-right: 1px solid var(--border);
+    }
+    .category-column:first-child { padding-left: 0; }
+    .category-column:last-child { border-right: none; padding-right: 0; }
+    @media (max-width: 900px) {
+      .layout {
+        flex-direction: column;
+      }
+      .sidebar {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 0 0 16px 0;
+        position: static;
+      }
+    }
+    @media (max-width: 640px) {
+      .categories-row {
+        flex-direction: column;
+      }
+      .category-column {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 0 0 20px 0;
+        margin-bottom: 20px;
+        width: 100%;
+      }
+      .category-column:last-child { border-bottom: none; margin-bottom: 0; }
+    }
+    .lv-chip { display:inline-block; font-size:11px; padding:1px 7px; border-radius:10px; border:1px solid var(--border); margin-left:6px; white-space:nowrap; color:var(--muted); }
+    .lv-chip.bo { color:#fff; background:var(--green); border-color:var(--green); font-weight:600; }
+    .lv-chip.bo.sell { background:var(--red); border-color:var(--red); }
+    .lv-chip.live { color:var(--gold); border-color:var(--gold); font-weight:600; }
+    .lv-chip.wait { color:var(--text); }
+    .lv-chip.fail { color:var(--red); border-color:var(--red); text-decoration:line-through; }
+    .lv-chip.r16-up { color:var(--green); border-color:var(--green); }
+    .lv-chip.r16-dn { color:var(--red); border-color:var(--red); }
+    .lv-chip.r16 { color:var(--text); }
+    .row-lv { font-size:12px; color:var(--muted); margin-top:4px; display:flex; flex-wrap:wrap; gap:10px; }
+    .row-lv b { color:var(--text); }
+    .lv-note { font-size:12px; color:var(--gold); margin:6px 0; }
+    .rank-chip { font-size:11px; color:var(--muted); margin-left:6px; }
+    .lv-toolbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  </style>
+
+<style>
+  .nb-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+  .nb-row { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  .nb-warn { border-color: #f23645; color: #f23645; }
+  .nb-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .nb-table th, .nb-table td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .nb-table th:first-child, .nb-table td:first-child { text-align: left; }
+  .nb-pos { color: #26a69a; } .nb-neg { color: #f23645; }
+  .nb-log { font-family: Consolas, monospace; font-size: 12px; color: var(--muted); max-height: 150px; overflow: auto; white-space: pre-wrap; }
+  .nb-rules { font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <h2><span class="pulse"></span>Nifty Breakout <span style="color: var(--muted); font-weight: 400; font-size: 14px;">RTT v0.0</span></h2>
+      <div class="sub" id="nbSub">Nifty 50 weekly options &middot; 09:20 pick &middot; buy on +50% &middot; stop at 50% of entry &middot; exit 09:20 next morning</div>
+    </div>
+  </div>
+  <div class="tabbar">
+    <a href="/" class="{% if active_tab == 'dashboard' %}active{% endif %}">Dashboard</a>
+    <a href="/paper-trading" class="{% if active_tab == 'paper' %}active{% endif %}">Paper Trading</a>
+    <a href="/live-trading" class="{% if active_tab == 'live' %}active{% endif %}">Live Trading</a>
+    <a href="/stats" class="{% if active_tab == 'stats' %}active{% endif %}">Stats</a>
+    <a href="/websocket-stats" class="{% if active_tab == 'websocket_stats' %}active{% endif %}">WS Speed</a>
+    <a href="/settings" class="{% if active_tab == 'settings' %}active{% endif %}">Settings</a>
+    <a href="/shadow" class="{% if active_tab == 'shadow' %}active{% endif %}">Manual vs RSI</a>
+    <a href="/exit-lab" class="{% if active_tab == 'exit_lab' %}active{% endif %}">Exit Lab</a>
+    <a href="/first-candle" class="{% if active_tab == 'first_candle' %}active{% endif %}">First Candle</a>
+    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
+    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
+    <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/preopen-context" class="{% if active_tab == 'preopen_context' %}active{% endif %}">Pre-Open Context</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
+    <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
+    <a href="/nifty-breakout" class="{% if active_tab == 'nifty' %}active{% endif %}">Nifty BO</a>
+  </div>
+
+  <div class="nb-card nb-warn" id="nbBlocked" style="display:none;"></div>
+
+  <div class="nb-card">
+    <div class="nb-row">
+      <label><input type="checkbox" id="nbEnabled" onchange="save({enabled:this.checked})"> Strategy ON</label>
+      <label><input type="checkbox" id="nbLive" onchange="liveToggle(this)"> Live orders (sent at the same moment as the paper trade)</label>
+      <label>Lots <input type="number" id="nbLots" min="1" max="50" style="width:60px" onchange="save({lots:+this.value})"></label>
+      <label>On expiry day
+        <select id="nbMode" onchange="save({expiry_mode:this.value})">
+          <option value="skip">skip the day</option><option value="next">use next week's expiry</option>
+        </select></label>
+      <button type="button" id="nbExit" onclick="if(confirm('Exit the open position now?')) save({exit_now:true})">Exit open trade now</button>
+      <button type="button" id="nbClear" onclick="save({clear_block:true})" style="display:none;">Clear pause</button>
+    </div>
+    <div class="sub" id="nbStatus" style="margin-top:10px;"></div>
+  </div>
+
+  <div class="nb-card">
+    <b>Today's pair</b> <span class="sub" id="nbPairInfo"></span>
+    <table class="nb-table" style="margin-top:8px;"><thead><tr><th>Leg</th><th>Strike</th><th>09:20 ref</th><th>Trigger (+50%)</th><th>LTP now</th><th>Away from trigger</th></tr></thead>
+      <tbody id="nbLegs"><tr><td colspan="6" class="sub">Nothing selected yet</td></tr></tbody></table>
+  </div>
+
+  <div class="nb-card" id="nbOpenCard" style="display:none;"></div>
+
+  <div class="nb-card">
+    <b>Trades</b> <span class="sub" id="nbSummary"></span>
+    <div style="overflow-x:auto;"><table class="nb-table" style="margin-top:8px;"><thead><tr>
+      <th>Date</th><th>Mode</th><th>Leg</th><th>Entry</th><th>Stop</th><th>Qty</th><th>Exit</th><th>Reason</th><th>P&amp;L (Rs)</th></tr></thead>
+      <tbody id="nbTrades"></tbody></table></div>
+  </div>
+
+  <div class="nb-card nb-rules">
+    <b>Rules this page follows</b><br>
+    1. At 09:20 pick one CE and one PE with LTP nearest &#8377;62.50 and inside &#8377;50&ndash;75 (tie: strike nearest the index). That LTP is the reference.<br>
+    2. Buy a leg when it reaches 1.5&times; its reference. The first leg to trigger wins and the other is cancelled. One trade per day.<br>
+    3. Stop-loss = 50% of the entry price, watched by this app every ~2 s (not an exchange order). A gap through it exits at the first price seen.<br>
+    4. If the stop is not hit, sell at 09:20 on the next trading morning. No new entries after 15:25.<br>
+    5. After a stop-loss there is no repeat order: no new entry for the rest of that day, even if the price comes back above the trigger. A live exit that keeps failing is tried at most 3 times, then live orders pause.<br>
+    6. Expiry day: no entry (the contract cannot be held overnight) unless you pick next week's expiry above.<br>
+    7. This strategy is separate from the rest of RTT: it has its own Live box and its own order code, and ignores RTT's volume rule, Live Confirmation Gate and exit strategies. When a leg triggers, the paper trade is recorded and, if Live is ticked, a market order is sent at the same moment. If the live order is rejected it is not retried.
+  </div>
+  <div class="nb-card"><b>Log</b><div class="nb-log" id="nbLog"></div></div>
+
+<script>
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+  const f2 = v => (v == null ? "-" : Number(v).toFixed(2));
+  const money = v => (v == null ? "-" : (v >= 0 ? "+" : "") + Number(v).toLocaleString("en-IN", {maximumFractionDigits: 2}));
+  let STATE = null;
+  async function save(body) {
+    await fetch("/api/nifty-bo/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    refresh();
+  }
+  function liveToggle(el) {
+    if (el.checked && !confirm("Turn LIVE orders ON for the Nifty strategy? The next entry will place a real market order immediately.")) { el.checked = false; return; }
+    save({live: el.checked});
+  }
+  async function refresh() {
+    let s;
+    try { s = await (await fetch("/api/nifty-bo")).json(); } catch (e) { return; }
+    STATE = s;
+    const act = document.activeElement;
+    if (act.id !== "nbLots") document.getElementById("nbLots").value = s.lots;
+    document.getElementById("nbEnabled").checked = s.enabled;
+    document.getElementById("nbLive").checked = s.live;
+    document.getElementById("nbMode").value = s.expiry_mode;
+    const b = document.getElementById("nbBlocked");
+    b.style.display = s.blocked ? "block" : "none"; b.textContent = s.blocked || "";
+    document.getElementById("nbClear").style.display = s.blocked ? "inline-block" : "none";
+    document.getElementById("nbExit").style.display = s.open ? "inline-block" : "none";
+    document.getElementById("nbStatus").innerHTML =
+      "On a trigger: <b>" + (s.live ? "PAPER + LIVE order" : "PAPER only") + "</b>" +
+      " &middot; lot size " + s.lot_size + " &middot; " + esc(s.msg) +
+      (s.loop_age != null ? " &middot; engine seen " + s.loop_age + "s ago" : "");
+    document.getElementById("nbPairInfo").textContent = s.expiry ? "expiry " + s.expiry + " &middot; Nifty " + f2(s.spot) : "";
+    document.getElementById("nbPairInfo").innerHTML = s.expiry ? "expiry " + esc(s.expiry) + " &middot; Nifty " + f2(s.spot) : "";
+    const legs = s.legs || [];
+    document.getElementById("nbLegs").innerHTML = legs.length ? legs.map(l => {
+      const p = s.ltp[l.instrument_key];
+      return "<tr><td>" + l.side + "</td><td>" + l.strike + "</td><td>" + f2(l.ref) + "</td><td>" + f2(l.trigger) + "</td><td>" + f2(p) +
+             "</td><td>" + (p ? (((l.trigger - p) / l.trigger) * 100).toFixed(1) + "%" : "-") + "</td></tr>";
+    }).join("") : '<tr><td colspan="6" class="sub">Nothing selected yet</td></tr>';
+    const oc = document.getElementById("nbOpenCard");
+    if (s.open && s.open.length) {
+      oc.style.display = "block";
+      oc.innerHTML = "<b>Open positions</b>" + s.open.map(o => {
+        const p = s.ltp[o.instrument_key], pnl = p ? (p - o.entry_price) * o.qty : null;
+        return "<div style='margin-top:6px;'>" + esc(o.mode) + " &middot; " + esc(o.side) + " " + o.strike + " &middot; bought " + f2(o.entry_price) + " on " + esc(o.trade_date) +
+          " &middot; stop " + f2(o.sl_price) + " &middot; qty " + o.qty + " &middot; LTP " + f2(p) +
+          (pnl != null ? " &middot; open P&amp;L <span class='" + (pnl >= 0 ? "nb-pos" : "nb-neg") + "'>" + money(pnl) + "</span>" : "") +
+          (o.note ? "<div class='sub'>" + esc(o.note) + "</div>" : "") + "</div>";
+      }).join("");
+    } else oc.style.display = "none";
+    const sm = m => { const x = s.summary[m]; return m.toUpperCase() + ": closed " + x.closed + ", wins " + x.wins + ", net <span class='" + (x.pnl >= 0 ? "nb-pos" : "nb-neg") + "'>" + money(x.pnl) + "</span>"; };
+    document.getElementById("nbSummary").innerHTML = "&middot; " + sm("paper") + " &middot; " + sm("live");
+    document.getElementById("nbTrades").innerHTML = s.trades.map(t =>
+      "<tr><td>" + esc(t.trade_date) + "</td><td>" + esc(t.mode) + "</td><td>" + esc(t.side) + " " + t.strike + "</td><td>" + f2(t.entry_price) + "</td><td>" + f2(t.sl_price) +
+      "</td><td>" + t.qty + "</td><td>" + (t.status === "OPEN" ? "open" : f2(t.exit_price)) + "</td><td>" + esc(t.exit_reason || "") +
+      "</td><td class='" + ((t.pnl || 0) >= 0 ? "nb-pos" : "nb-neg") + "'>" + (t.pnl == null ? "-" : money(t.pnl)) + "</td></tr>").join("") ||
+      '<tr><td colspan="9" class="sub">No trades yet</td></tr>';
+    document.getElementById("nbLog").textContent = s.log.join("\n");
+  }
+  refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>
