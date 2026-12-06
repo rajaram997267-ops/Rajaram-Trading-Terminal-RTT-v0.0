@@ -97,7 +97,8 @@ _WS_BADGE_JS = ("<script>(function(){if(window.__wsBadge)return;window.__wsBadge
 
 _TAB_ORDER_JS = ("<script>/*__tabOrder*/document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tabbar').forEach("
                   "function(tb){var lv=tb.querySelector('a[href=\"/low-volume\"]'),d=tb.querySelector('a[href=\"/\"]');"
-                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}});});</script>")
+                  "if(lv&&d&&d.nextElementSibling!==lv){d.after(lv);}"
+                  "if(!tb.querySelector('a[href=\"/nifty-breakout\"]')){var n=document.createElement('a');n.href='/nifty-breakout';n.textContent='Nifty BO';tb.appendChild(n);}});});</script>")
 
 
 @app.after_request
@@ -912,6 +913,7 @@ def init_db():
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_planned_risk_pct DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_volume_label TEXT",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_volume_ratio DOUBLE PRECISION",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_cvd_pct DOUBLE PRECISION",
             # First-candle (09:15) volume snapshot, logged on every trade at entry.
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_fc_ratio DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_fc_dir_share DOUBLE PRECISION",
@@ -4414,6 +4416,166 @@ def _attach_range16(items: list, token: str) -> None:
                 a["range16"] = r
     except Exception as e:
         print(f"[range16] attach failed: {type(e).__name__}: {e}", flush=True)
+    _attach_gamma(items, token)
+
+
+# ---- "Gamma setup" chip (display only - never gates an entry or an exit) ----
+# How close a stock option expiry is to the "gamma blast" regime, and how loaded that expiry looks. Adapted from the
+# open-source GammaGEX (aakash-code/GammaGEX; Upstox via OpenAlgo): call/put OI wall concentration and distance of
+# price to the wall, plus GAMMA_TERMINAL's idea of gating everything on days to expiry. The weights and thresholds
+# below are DEFAULTS, not tested on NSE stock options - judge them against what you see before trusting them.
+GAMMA_MAX_DTE = 2                       # calendar days; further from expiry the chip is simply not shown
+GAMMA_DTE_GATE = {0: 1.0, 1: 0.6, 2: 0.3}
+GAMMA_TTL_SECONDS = 300
+GAMMA_LEVEL_CAP = 0.30                  # ATM delta shift per 1% move that counts as "fully loaded"
+GAMMA_WALL_NEAR_PCT = 3.0               # a wall this far (or further) from price adds nothing
+GAMMA_WALL_SHARE_CAP = 0.30             # one strike holding this share of a side's OI counts as fully concentrated
+_gamma_cache: dict = {}                 # symbol -> {"date", "at", "dte", "expiry", "chain": dict | None}
+_gamma_pending: set = set()
+_gamma_lock = threading.Lock()
+_gamma_busy = False
+
+
+def _gamma_side(r: dict, side: str, field: str):
+    return ((r.get(side) or {}).get("option_greeks") or {}).get(field) if field == "gamma" else \
+        ((r.get(side) or {}).get("market_data") or {}).get(field)
+
+
+def _gamma_chain_summary(data: list) -> dict | None:
+    """One option-chain response (one expiry) -> the numbers the chip needs. Pure calculation."""
+    rows = [r for r in data if r.get("strike_price") is not None]
+    spot = next((float(r["underlying_spot_price"]) for r in data if r.get("underlying_spot_price")), None)
+    if not rows or not spot:
+        return None
+    atm = min(rows, key=lambda r: abs(float(r["strike_price"]) - spot))
+    gs = []
+    for side in ("call_options", "put_options"):
+        g = _gamma_side(atm, side, "gamma")
+        if g is not None and float(g) > 0:
+            gs.append(float(g))
+    gamma_atm = (sum(gs) / len(gs)) if gs else None
+    call_oi, put_oi = {}, {}
+    for r in rows:
+        k = float(r["strike_price"])
+        co, po = _gamma_side(r, "call_options", "oi"), _gamma_side(r, "put_options", "oi")
+        if co:
+            call_oi[k] = float(co)
+        if po:
+            put_oi[k] = float(po)
+    tot_c, tot_p = sum(call_oi.values()), sum(put_oi.values())
+    up = {k: v for k, v in call_oi.items() if k >= spot}
+    dn = {k: v for k, v in put_oi.items() if k <= spot}
+    out = {"spot": spot, "atm_strike": float(atm["strike_price"]), "gamma_atm": gamma_atm,
+           "delta_shift_1pct": (gamma_atm * spot * 0.01) if gamma_atm else None,
+           "pcr": round(tot_p / tot_c, 2) if tot_c > 0 else None}
+    if up and tot_c > 0:
+        k = max(up, key=up.get)
+        out["call_wall"] = {"strike": k, "dist_pct": round((k - spot) / spot * 100.0, 2), "share": round(up[k] / tot_c, 3)}
+    if dn and tot_p > 0:
+        k = max(dn, key=dn.get)
+        out["put_wall"] = {"strike": k, "dist_pct": round((spot - k) / spot * 100.0, 2), "share": round(dn[k] / tot_p, 3)}
+    return out
+
+
+def _gamma_score(chain: dict | None, dte: int, category: str) -> dict | None:
+    """The 0-100 setup score for one alert. Buy looks at the call wall above price, Sell at the put wall below it.
+    score = days-to-expiry gate x (50% how fast delta moves, 30% how close the wall is, 20% how concentrated it is)."""
+    gate = GAMMA_DTE_GATE.get(dte)
+    if not chain or not gate or category not in ("Buy", "Sell") or chain.get("delta_shift_1pct") is None:
+        return None                                     # no gamma in the chain: do not guess from the wall alone
+    wall = chain.get("call_wall" if category == "Buy" else "put_wall")
+    level = min(1.0, (chain.get("delta_shift_1pct") or 0.0) / GAMMA_LEVEL_CAP)
+    prox = max(0.0, 1.0 - abs(wall["dist_pct"]) / GAMMA_WALL_NEAR_PCT) if wall else 0.0
+    conc = min(1.0, wall["share"] / GAMMA_WALL_SHARE_CAP) if wall else 0.0
+    raw = 0.5 * level + 0.3 * prox + 0.2 * conc
+    return {"score": int(round(100.0 * gate * raw)), "dte": dte,
+            "gamma_1pct": round(chain["delta_shift_1pct"], 3) if chain.get("delta_shift_1pct") else None,
+            "wall_side": "call" if category == "Buy" else "put",
+            "wall_strike": wall["strike"] if wall else None, "wall_dist_pct": wall["dist_pct"] if wall else None,
+            "wall_share_pct": round(wall["share"] * 100.0, 1) if wall else None, "pcr": chain.get("pcr")}
+
+
+def _gamma_nearest_expiry(symbol: str, today: str):
+    contracts = _option_chain_cache.get((symbol or "").upper())
+    if not contracts:
+        return None, None
+    ex = sorted({c["expiry"] for c in contracts if c["expiry"] >= today})
+    if not ex:
+        return None, None
+    return ex[0], (datetime.strptime(ex[0], "%Y-%m-%d") - datetime.strptime(today, "%Y-%m-%d")).days
+
+
+def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> dict:
+    if not _option_chain_cache:
+        with _atm_iv_master_lock:
+            if not _option_chain_cache:
+                _load_instrument_master()
+    expiry, dte = _gamma_nearest_expiry(symbol, today)
+    rec = {"date": today, "at": time.monotonic(), "dte": dte, "expiry": expiry, "chain": None}
+    key = get_instrument_key(symbol)
+    if not key or expiry is None or (dte > GAMMA_MAX_DTE and not force):
+        return rec                                      # too far from expiry: no API call at all
+    url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode()).get("data") or []
+    rec["chain"] = _gamma_chain_summary(data)
+    return rec
+
+
+def _gamma_worker(token: str, today: str) -> None:
+    global _gamma_busy
+    try:
+        while True:
+            with _gamma_lock:
+                if not _gamma_pending:
+                    break
+                sym = _gamma_pending.pop()
+            try:
+                _gamma_cache[sym] = _gamma_fetch(sym, token, today)
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    time.sleep(2.0)
+            except Exception as e:
+                print(f"[gamma] {sym}: {type(e).__name__}: {e}", flush=True)
+            time.sleep(0.15)
+    finally:
+        _gamma_busy = False
+
+
+def _gamma_for(symbol: str, category: str, token: str, today: str) -> dict | None:
+    global _gamma_busy
+    sym = (symbol or "").strip().upper()
+    hit = _gamma_cache.get(sym)
+    far = hit and hit["date"] == today and hit.get("dte") is not None and hit["dte"] > GAMMA_MAX_DTE
+    ttl = 1800 if far else GAMMA_TTL_SECONDS
+    fresh = hit and hit["date"] == today and time.monotonic() - hit["at"] < ttl
+    if not fresh and token:
+        with _gamma_lock:
+            _gamma_pending.add(sym)
+            if not _gamma_busy:
+                _gamma_busy = True
+                threading.Thread(target=_gamma_worker, args=(token, today), daemon=True).start()
+    if not hit or hit["date"] != today or hit.get("dte") is None or hit["dte"] > GAMMA_MAX_DTE:
+        return None
+    out = _gamma_score(hit.get("chain"), hit["dte"], category)
+    if out:
+        out["expiry"] = hit["expiry"]
+    return out
+
+
+def _attach_gamma(items: list, token: str) -> None:
+    """Adds 'gamma' to each Buy/Sell row whose stock expires within GAMMA_MAX_DTE days (otherwise nothing)."""
+    try:
+        today = _ist_today_str()
+        for a in items:
+            if a.get("category") in ("Buy", "Sell") and a.get("symbol"):
+                g = _gamma_for(a["symbol"], a["category"], token, today)
+                if g:
+                    a["gamma"] = g
+    except Exception as e:
+        print(f"[gamma] attach failed: {type(e).__name__}: {e}", flush=True)
 
 
 def _attach_lot_value(items: list) -> None:
@@ -6165,6 +6327,50 @@ def _volume_strength_label(ratio: float | None, prev_ratio: float | None) -> str
     return "Weak"
 
 
+# Session CVD (cumulative volume delta) PROXY. Display + logging only - it never gates an entry or an exit.
+_CVD_RECENT_CANDLES = 6       # 6 x 5 min = the last 30 minutes
+_CVD_DIV_PRICE_PCT = 0.10     # price must have moved at least this % over the recent window to call a divergence
+_CVD_DIV_DELTA_PCT = 10.0     # and the recent delta must be at least this % of the recent volume, the other way
+
+
+def _session_cvd(closed: list) -> dict | None:
+    """closed = [(candle_start_datetime, [ts, o, h, l, c, v, ...]), ...] for today's closed continuous-session 5-min
+    candles, in time order. Each candle's volume is split buy/sell by where the close sits in its high-low range (the
+    same estimate the Strong/Moderate volume badge uses), so this is an ESTIMATE of real aggressor-based CVD, not the
+    exchange's buyer/seller flags. Returns the whole-session cumulative delta as a % of volume, the same for the
+    last _CVD_RECENT_CANDLES candles, and a divergence flag (price one way, delta the other)."""
+    if not closed:
+        return None
+    deltas, vols = [], []
+    for _st, c in closed:
+        buy, sell = _directional_pressure(c[2], c[3], c[4], c[5])
+        deltas.append(buy - sell)
+        vols.append(float(c[5] or 0))
+    tot_v = sum(vols)
+    if tot_v <= 0:
+        return None
+    cum = sum(deltas)
+    k = min(_CVD_RECENT_CANDLES, len(closed))
+    rec_v = sum(vols[-k:])
+    rec_d = sum(deltas[-k:])
+    rec_pct = (rec_d / rec_v * 100.0) if rec_v > 0 else 0.0
+    first_open = float(closed[-k][1][1] or 0)
+    last_close = float(closed[-1][1][4] or 0)
+    price_chg = ((last_close - first_open) / first_open * 100.0) if first_open > 0 else 0.0
+    div = None
+    if k >= 3:
+        if price_chg >= _CVD_DIV_PRICE_PCT and rec_pct <= -_CVD_DIV_DELTA_PCT:
+            div = "bearish"      # price rising while the recent delta is selling
+        elif price_chg <= -_CVD_DIV_PRICE_PCT and rec_pct >= _CVD_DIV_DELTA_PCT:
+            div = "bullish"      # price falling while the recent delta is buying
+    start = closed[-1][0]
+    return {
+        "cum": int(round(cum)), "pct": round(cum / tot_v * 100.0, 1),
+        "recent_pct": round(rec_pct, 1), "price_chg": round(price_chg, 2), "div": div,
+        "n": len(closed), "through": (start + timedelta(minutes=5)).strftime("%H:%M"),
+    }
+
+
 def _build_volume_reading(symbol: str, access_token: str, as_of_ist: datetime | None = None) -> dict:
     """The full reading for one stock, both sides. `as_of_ist` lets the
     entry logger ask 'what did this look like at the moment of entry'
@@ -6229,6 +6435,12 @@ def _build_volume_reading(symbol: str, access_token: str, as_of_ist: datetime | 
         }
     if out["buy"]["label"] is None and out["sell"]["label"] is None:
         out["status"] = "no_baseline"
+    try:
+        _cvd = _session_cvd(closed)
+        if _cvd:
+            out["cvd"] = _cvd
+    except Exception:
+        pass
     # The 09:15 candle vs the same candle of earlier sessions (total volume).
     first_c = next((c for st, c in closed if c[0][11:16] == "09:15"), None)
     base_first = slots.get("09:15")
@@ -6367,6 +6579,24 @@ def _volume_for_alert(symbol: str | None, category: str) -> dict | None:
             "first_ratio": (r.get("first_candle") or {}).get("ratio")}
 
 
+def _cvd_for_alert(symbol: str | None, category: str) -> dict | None:
+    """Session CVD for one Buy/Sell alert. Signs are flipped for a Sell so that a POSITIVE number always means the
+    delta agrees with the alert's own direction; 'div' is 'against' when price and delta disagree in a way that
+    works against the alert (bearish divergence on a Buy, bullish on a Sell)."""
+    r = _vol_reading_cache.get((symbol or "").strip().upper())
+    if not r or r.get("status") not in ("ok", "no_baseline"):
+        return None
+    c = r.get("cvd")
+    if not c:
+        return None
+    sg = 1.0 if category == "Buy" else -1.0
+    div = c.get("div")
+    against = (div == "bearish" and category == "Buy") or (div == "bullish" and category == "Sell")
+    return {"pct": round(c["pct"] * sg, 1), "recent_pct": round(c["recent_pct"] * sg, 1),
+            "price_chg": c["price_chg"], "div": ("against" if against else ("with" if div else None)),
+            "through": c["through"], "n": c["n"]}
+
+
 def _day_vol_for_alert(symbol: str | None) -> dict | None:
     r = _vol_reading_cache.get((symbol or "").strip().upper())
     return (r or {}).get("day_volume") if r and r.get("status") in ("ok", "no_baseline") else None
@@ -6413,6 +6643,7 @@ def _attach_volume_readings(items: list[dict], access_token: str | None, is_toda
             a["volume"] = _volume_for_alert(a.get("symbol"), a["category"])
             a["fc"] = _fc_for_alert(a.get("symbol"), a["category"])
             a["day_vol"] = _day_vol_for_alert(a.get("symbol"))
+            a["cvd"] = _cvd_for_alert(a.get("symbol"), a["category"])
 
 
 def _volume_rank(a: dict) -> tuple:
@@ -6501,10 +6732,12 @@ def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: 
         side = reading["buy" if category == "Buy" else "sell"]
         if side.get("label") is None:
             return
+        _cvd = reading.get("cvd")
+        _cvd_pct = (_cvd["pct"] * (1.0 if category == "Buy" else -1.0)) if _cvd else None   # + = agrees with the trade
         with get_db() as conn:
             conn.execute(
-                "UPDATE paper_trades SET entry_volume_label = ?, entry_volume_ratio = ? WHERE id = ?",
-                (side["label"], side["ratio"], trade_id),
+                "UPDATE paper_trades SET entry_volume_label = ?, entry_volume_ratio = ?, entry_cvd_pct = ? WHERE id = ?",
+                (side["label"], side["ratio"], _cvd_pct, trade_id),
             )
             conn.commit()
     except Exception:
@@ -10484,6 +10717,477 @@ def _lowvol_sort_key(a: dict) -> tuple:
     if st == "failed":
         return (3, 0, a.get("rank", 99))
     return (4, 0, a.get("rank", 99))
+
+
+# ---------------------------------------------------------------------------
+# Nifty 50 weekly-options momentum breakout (/nifty-breakout)
+#   09:20  pick one CE and one PE whose LTP is nearest Rs 62.50 (inside Rs 50-75) -> that LTP is the reference price
+#   entry  buy a leg the moment it is up 50% from its reference (first leg to trigger wins, the other is cancelled)
+#   stop   50% of the entry price
+#   exit   if the stop was not hit: sell at 09:20 on the next trading morning
+# This strategy is SEPARATE from the rest of RTT: its own rules, its own Live switch, its own order code. It does not use
+# RTT's volume rule, Live Confirmation Gate, exit strategies or global live switch. When a leg triggers, the paper trade
+# and (if this page's Live box is ticked) the live order are placed at the same moment - no confirmation step.
+# The stop is watched by this app (polled every ~2 s), not placed at the exchange: an exchange SL order lapses at the
+# close and cannot protect an overnight position anyway. A gap through the stop exits at the first price seen.
+# ---------------------------------------------------------------------------
+NB_INDEX_KEY = "NSE_INDEX|Nifty 50"
+NB_TARGET, NB_MIN, NB_MAX = 62.5, 50.0, 75.0
+NB_TRIGGER_MULT, NB_SL_MULT = 1.5, 0.5
+NB_DEFAULT_LOT = 65                     # only a fallback; the lot size comes from Upstox's contract list
+NB_SELECT_FROM, NB_SELECT_UNTIL = (9, 20), (9, 25)
+NB_EXIT_AT = (9, 20)
+NB_LAST_ENTRY = (15, 25)                # no new entries after this
+NB_TICK = "0.05"
+_nb = {"date": "", "legs": {}, "expiry": None, "spot": None, "lot": NB_DEFAULT_LOT, "msg": "Waiting for 09:20",
+       "scan_done": False, "ltp": {}, "blocked": "", "exit_retry_at": 0.0, "force_exit": False, "loop_at": 0.0,
+       "log": [], "open": [], "retry": {}, "tries": {}, "stopped_today": False, "enabled": False, "live": False, "lots": 1, "mode": "skip", "loaded": False}
+_nb_thread_started = False
+
+
+def _nb_round(x: float, up: bool = False) -> float:
+    from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
+    t = Decimal(NB_TICK)
+    q = (Decimal(str(round(x, 6))) / t).quantize(Decimal("1"), rounding=ROUND_CEILING if up else ROUND_HALF_UP)
+    return float(q * t)
+
+
+def _nb_log(msg: str) -> None:
+    line = f"{(datetime.utcnow() + IST_OFFSET).strftime('%H:%M:%S')}  {msg}"
+    _nb["log"] = (_nb["log"] + [line])[-40:]
+    print("[nifty-bo]", msg, flush=True)
+
+
+def _nb_pick_legs(rows: list, spot: float) -> dict:
+    """One CE and one PE with LTP inside [50, 75] and nearest 62.50; a tie goes to the strike nearest the index."""
+    best = {}
+    for r in rows:
+        k = r.get("strike_price")
+        if k is None:
+            continue
+        for side, name in (("call_options", "CE"), ("put_options", "PE")):
+            o = r.get(side) or {}
+            key, ltp = o.get("instrument_key"), (o.get("market_data") or {}).get("ltp")
+            if not key or ltp is None:
+                continue
+            ltp = float(ltp)
+            if not (NB_MIN <= ltp <= NB_MAX):
+                continue
+            score = (abs(ltp - NB_TARGET), abs(float(k) - spot))
+            if name not in best or score < best[name][0]:
+                best[name] = (score, {"side": name, "strike": float(k), "instrument_key": key, "ref": ltp,
+                                      "trading_symbol": o.get("trading_symbol") or ""})
+    out = {}
+    for name, (_s, leg) in best.items():
+        leg["trigger"] = _nb_round(leg["ref"] * NB_TRIGGER_MULT, up=True)    # never below +50%
+        out[name] = leg
+    return out
+
+
+def _nb_http(url: str, token: str) -> dict:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
+                                               "User-Agent": BROWSER_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _nb_date(v) -> str | None:
+    if v is None:
+        return None
+    s = str(v)
+    if s.isdigit() and len(s) >= 12:                                   # epoch milliseconds
+        return (datetime.utcfromtimestamp(int(s) / 1000) + IST_OFFSET).strftime("%Y-%m-%d")
+    return s[:10]
+
+
+def _nb_ltps(keys: list, token: str) -> dict:
+    url = "https://api.upstox.com/v3/market-quote/ltp?instrument_key=" + ",".join(urllib.parse.quote(k, safe="|") for k in keys)
+    out = {}
+    for e in ((_nb_http(url, token).get("data")) or {}).values():
+        if e.get("instrument_token") and e.get("last_price"):
+            out[e["instrument_token"]] = float(e["last_price"])
+    return out
+
+
+def _nb_scan(token: str, today: str) -> dict:
+    j = _nb_http("https://api.upstox.com/v2/option/contract?instrument_key=" + urllib.parse.quote(NB_INDEX_KEY, safe="|"), token)
+    ex = {}
+    for c in (j.get("data") or []):
+        d = _nb_date(c.get("expiry"))
+        if d:
+            ex.setdefault(d, c.get("lot_size"))
+    dates = sorted(d for d in ex if d >= today)
+    if not dates:
+        raise RuntimeError("Upstox returned no Nifty option expiries")
+    expiry = dates[0]
+    if expiry == today:
+        if _nb["mode"] == "next" and len(dates) > 1:
+            expiry = dates[1]
+        else:
+            return {"skip": f"Today ({today}) is the weekly expiry: no entry, because the contract cannot be held overnight."}
+    q = urllib.parse.urlencode({"instrument_key": NB_INDEX_KEY, "expiry_date": expiry})
+    rows = (_nb_http("https://api.upstox.com/v2/option/chain?" + q, token).get("data")) or []
+    spot = next((float(r["underlying_spot_price"]) for r in rows if r.get("underlying_spot_price")), None)
+    if not spot:
+        raise RuntimeError("option chain had no spot price")
+    return {"expiry": expiry, "spot": spot, "lot": int(ex.get(expiry) or NB_DEFAULT_LOT), "legs": _nb_pick_legs(rows, spot)}
+
+
+def _nb_market_open(now: datetime) -> bool:
+    return now.weekday() < 5 and (9, 15) <= (now.hour, now.minute) <= (15, 30)
+
+
+def _nb_opener():
+    """Upstox only accepts order calls from a whitelisted static IP. This reads the same STATICIP_* environment
+    variables as the rest of RTT (configuration only, no RTT code) and routes this module's order calls through it."""
+    host, port, user, pw = (os.environ.get(k) for k in ("STATICIP_HOST", "STATICIP_PORT", "STATICIP_USER", "STATICIP_PASS"))
+    if not all([host, port, user, pw]):
+        return None
+    url = f"https://{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@{host}:{port}"
+    return urllib.request.build_opener(urllib.request.ProxyHandler({"http": url, "https": url}))
+
+
+def _nb_order_http(url: str, token: str, method: str = "GET", body: dict | None = None) -> dict:
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers.update({"Content-Type": "application/json", "Api-Version": "3.0"})
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    op = _nb_opener()
+    with (op.open if op else urllib.request.urlopen)(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _nb_order(key: str, side: str, qty: int, token: str, tag: str) -> dict:
+    """Places one MARKET order (delivery/NRML product, so it can be carried overnight) and confirms it with Upstox.
+    Returns {"ok", "order_id", "fill_price", "pending", "unverified", "error"}. A timeout is checked against the order
+    book by tag, so an order that really went through is found instead of being forgotten or sent twice."""
+    body = {"quantity": qty, "product": "D", "validity": "DAY", "price": 0, "tag": tag, "instrument_token": key,
+            "order_type": "MARKET", "transaction_type": side, "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False}
+    order_id, err = None, None
+    try:
+        ids = ((_nb_order_http("https://api-hft.upstox.com/v3/order/place", token, "POST", body).get("data")) or {}).get("order_ids") or []
+        order_id = ids[0] if ids else None
+        if not order_id:
+            return {"ok": False, "error": "Upstox returned no order id"}
+    except urllib.error.HTTPError as e:
+        try:
+            txt = e.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            txt = ""
+        if e.code < 500:
+            return {"ok": False, "error": f"HTTP {e.code}: {txt}"}
+        err = f"HTTP {e.code}: {txt}"
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+    if err:                                              # may or may not have been placed: look it up by tag
+        time.sleep(2)
+        try:
+            book = (_nb_order_http("https://api.upstox.com/v2/order/retrieve-all", token).get("data")) or []
+        except Exception:
+            return {"ok": False, "unverified": True, "error": f"{err} - could not read the order book to check"}
+        hit = next((o for o in book if o.get("tag") == tag and str(o.get("transaction_type")).upper() == side), None)
+        if not hit:
+            return {"ok": False, "error": f"{err} (order book checked: nothing was placed)"}
+        order_id = hit.get("order_id")
+    for _ in range(6):
+        try:
+            d = (_nb_order_http("https://api.upstox.com/v2/order/details?order_id=" + urllib.parse.quote(str(order_id)), token).get("data")) or {}
+        except Exception:
+            d = {}
+        st = str(d.get("status") or "").lower()
+        if st == "complete":
+            avg = d.get("average_price")
+            return {"ok": True, "order_id": order_id, "fill_price": float(avg) if avg else None}
+        if st in ("rejected", "cancelled"):
+            return {"ok": False, "order_id": order_id, "error": f"order {st}: {d.get('status_message') or ''}"}
+        time.sleep(1.0)
+    return {"ok": True, "order_id": order_id, "fill_price": None, "pending": True}
+
+
+def _nb_init() -> None:
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS nb_trades (
+                id SERIAL PRIMARY KEY, trade_date TEXT, expiry TEXT, side TEXT, instrument_key TEXT, trading_symbol TEXT,
+                strike DOUBLE PRECISION, ref_price DOUBLE PRECISION, trigger_price DOUBLE PRECISION,
+                entry_price DOUBLE PRECISION, entry_time TEXT, sl_price DOUBLE PRECISION, qty INTEGER, mode TEXT,
+                status TEXT, exit_price DOUBLE PRECISION, exit_time TEXT, exit_reason TEXT, pnl DOUBLE PRECISION,
+                entry_order_id TEXT, exit_order_id TEXT, note TEXT)""")
+        conn.commit()
+    _nb["enabled"] = get_setting("nb_enabled", "false") == "true"
+    _nb["live"] = get_setting("nb_live", "false") == "true"
+    _nb["lots"] = max(1, int(get_setting("nb_lots", "1") or 1))
+    _nb["mode"] = get_setting("nb_expiry_day_mode", "skip")
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM nb_trades WHERE status = 'OPEN' ORDER BY id").fetchall()
+    _nb["open"] = [dict(r) for r in rows]
+    try:
+        st = json.loads(get_setting("nb_state", "") or "{}")
+        if st.get("date") == (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"):
+            _nb.update({k: st[k] for k in ("date", "expiry", "spot", "lot", "legs", "msg", "scan_done") if k in st})
+    except Exception:
+        pass
+    _nb["loaded"] = True
+
+
+def _nb_save_state() -> None:
+    try:
+        set_setting("nb_state", json.dumps({k: _nb[k] for k in ("date", "expiry", "spot", "lot", "legs", "msg", "scan_done")}))
+    except Exception as e:
+        print(f"[nifty-bo] state save failed: {e}", flush=True)
+
+
+def _nb_traded_on(day: str) -> bool:
+    with get_db() as conn:
+        return conn.execute("SELECT id FROM nb_trades WHERE trade_date = ? LIMIT 1", (day,)).fetchone() is not None
+
+
+def _nb_stopped_on(day: str) -> bool:
+    """True if any Nifty trade was closed by its stop-loss today (whatever day it was bought)."""
+    with get_db() as conn:
+        return conn.execute("SELECT id FROM nb_trades WHERE exit_reason LIKE ? AND exit_time LIKE ? LIMIT 1",
+                            ("stop-loss%", day + "%")).fetchone() is not None
+
+
+def _nb_insert(leg: dict, today: str, now: datetime, qty: int, mode: str, entry: float, order_id, note: str) -> None:
+    sl = _nb_round(entry * NB_SL_MULT)
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO nb_trades (trade_date, expiry, side, instrument_key, trading_symbol, strike, ref_price, trigger_price, "
+            "entry_price, entry_time, sl_price, qty, mode, status, entry_order_id, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
+            (today, _nb["expiry"], leg["side"], leg["instrument_key"], leg["trading_symbol"], leg["strike"], leg["ref"],
+             leg["trigger"], entry, now.strftime("%Y-%m-%d %H:%M:%S"), sl, qty, mode, order_id, note))
+        conn.commit()
+        row = conn.execute("SELECT * FROM nb_trades WHERE status = 'OPEN' AND mode = ? ORDER BY id DESC LIMIT 1", (mode,)).fetchone()
+    _nb["open"].append(dict(row))
+    _nb_log(f"{mode} BUY {leg['side']} {leg['strike']:g} at {entry} (ref {leg['ref']}, trigger {leg['trigger']}), stop {sl}, qty {qty}")
+
+
+def _nb_enter(leg: dict, ltp: float, token: str, today: str, now: datetime) -> None:
+    """The trigger fired. The live order (if this page's Live box is ticked) is sent FIRST, on its own thread, and the
+    paper trade is written to the database while the order is already on its way, so recording the paper trade can
+    never delay the live entry. If the live order fails the paper trade still stands and the live order is not retried
+    (the premium has already moved, so chasing it would break the entry rule)."""
+    qty = _nb["lots"] * int(_nb["lot"])
+    th, res = None, {}
+    if _nb["live"] and not _nb["blocked"]:
+        th = threading.Thread(target=lambda: res.update(_nb_order(leg["instrument_key"], "BUY", qty, token,
+                                                                 f"nbo{today.replace('-', '')}{leg['side']}b")),
+                              daemon=True, name="nifty-bo-entry")
+        th.start()
+    elif _nb["live"]:
+        _nb_log("LIVE entry skipped: live orders are paused (see the red box)")
+    _nb_insert(leg, today, now, qty, "PAPER", ltp, None, "")
+    if th is None:
+        return
+    th.join(timeout=40)
+    r = res or {"ok": False, "unverified": True, "error": "no answer from Upstox within 40 s"}
+    if not r.get("ok"):
+        if r.get("unverified"):
+            _nb["blocked"] = "A live order could not be verified. Check the Upstox order book, then press Clear pause."
+        _nb_log(f"LIVE entry failed ({leg['side']}): {r.get('error')}")
+        return
+    fill = r.get("fill_price")
+    _nb_insert(leg, today, now, qty, "LIVE", float(fill) if fill else ltp, r.get("order_id"),
+               "" if fill else "fill price pending: entry recorded at the last price seen")
+
+
+def _nb_exit(trade: dict, ltp: float, reason: str, token: str, now: datetime) -> bool:
+    price, order_id, note = ltp, None, trade.get("note") or ""
+    if trade["mode"] == "LIVE":
+        if _nb["blocked"]:
+            return False
+        r = _nb_order(trade["instrument_key"], "SELL", int(trade["qty"]), token,
+                      f"nbo{trade['trade_date'].replace('-', '')}{trade['side']}s")
+        if not r.get("ok"):
+            _nb["retry"][trade["id"]] = time.time() + 10
+            _nb["tries"][trade["id"]] = _nb["tries"].get(trade["id"], 0) + 1
+            if r.get("unverified"):
+                _nb["blocked"] = "A live order could not be verified. Check the Upstox order book, then press Clear pause."
+            elif _nb["tries"][trade["id"]] >= 3:
+                _nb["blocked"] = "The live exit failed 3 times, so no more orders are sent. Check Upstox positions and exit by hand, then press Clear pause."
+            _nb_log(f"LIVE exit failed ({trade['side']}, attempt {_nb['tries'][trade['id']]}): {r.get('error')}")
+            return False
+        order_id = r.get("order_id")
+        if r.get("fill_price"):
+            price = float(r["fill_price"])
+        else:
+            note = (note + "; " if note else "") + "exit fill pending: exit recorded at the last price seen"
+    pnl = round((price - float(trade["entry_price"])) * int(trade["qty"]), 2)
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE nb_trades SET status = 'CLOSED', exit_price = ?, exit_time = ?, exit_reason = ?, pnl = ?, "
+            "exit_order_id = ?, note = ? WHERE id = ?",
+            (price, now.strftime("%Y-%m-%d %H:%M:%S"), reason, pnl, order_id, note, trade["id"]))
+        conn.commit()
+    _nb["open"] = [t for t in _nb["open"] if t["id"] != trade["id"]]
+    if reason.startswith("stop-loss"):
+        _nb["stopped_today"], _nb["traded_chk"] = True, ""      # no re-entry today; re-read from the database next pass
+    _nb_log(f"{trade['mode']} EXIT {trade['side']} {trade['strike']:g} at {price} ({reason}), P&L {pnl:+.2f}")
+    return True
+
+
+def _nb_tick_once(token: str, now: datetime) -> float:
+    """One pass of the strategy. Returns how many seconds to sleep before the next pass."""
+    today, hm = now.strftime("%Y-%m-%d"), (now.hour, now.minute)
+    if _nb["date"] != today:
+        _nb.update({"date": today, "legs": {}, "expiry": None, "spot": None, "scan_done": False, "ltp": {},
+                    "msg": "Waiting for 09:20", "force_exit": False})
+        _nb_save_state()
+    opens = list(_nb["open"])
+    legs = _nb["legs"] or {}
+
+    # 1. keep every open position safe (paper and live separately): manual / next-morning exit, then the stop
+    if opens:
+        keys = sorted({t["instrument_key"] for t in opens})
+        try:
+            px = _nb_ltps(keys, token)
+        except Exception as e:
+            _nb_log(f"LTP for open trade failed: {type(e).__name__}")
+            return 3
+        _nb["ltp"].update(px)
+        manual, _nb["force_exit"] = _nb["force_exit"], False
+        for tr in opens:
+            ltp = px.get(tr["instrument_key"])
+            if not ltp or time.time() < _nb["retry"].get(tr["id"], 0):
+                continue
+            if manual:
+                reason = "manual exit"
+            elif tr["trade_date"] < today and hm >= NB_EXIT_AT:
+                reason = "next-morning 09:20 exit"
+            elif ltp <= float(tr["sl_price"]):
+                reason = "stop-loss (gap: first price seen)" if tr["trade_date"] < today else "stop-loss"
+            else:
+                continue
+            if not _nb_exit(tr, ltp, reason, token, now) and manual:
+                _nb["force_exit"] = True              # a live exit that failed is tried again
+        return 2
+
+    # 2. the 09:20 selection
+    if _nb["enabled"] and not _nb["scan_done"]:
+        if hm < NB_SELECT_FROM:
+            return 10
+        if hm >= NB_SELECT_UNTIL:
+            _nb.update({"scan_done": True, "msg": "09:20 scan window missed (the app was not running or no token)"})
+            _nb_save_state()
+            return 20
+        try:
+            res = _nb_scan(token, today)
+        except Exception as e:
+            _nb_log(f"scan failed: {type(e).__name__}: {e}")
+            _nb["msg"] = f"Scan failed ({type(e).__name__}); retrying until 09:25"
+            return 4
+        if res.get("skip"):
+            _nb.update({"scan_done": True, "msg": res["skip"]})
+        else:
+            _nb.update({"scan_done": True, "expiry": res["expiry"], "spot": res["spot"], "lot": res["lot"], "legs": res["legs"]})
+            if not res["legs"]:
+                _nb["msg"] = "No CE/PE with LTP between 50 and 75 at 09:20: no trade today."
+            else:
+                _nb["msg"] = "Watching " + " and ".join(f"{s} {l['strike']:g} (ref {l['ref']}, trigger {l['trigger']})" for s, l in res["legs"].items())
+            _nb_log(_nb["msg"])
+        _nb_save_state()
+        return 2
+
+    # 3. watch the two legs for the +50% trigger (first leg to trigger wins)
+    if _nb["enabled"] and _nb["scan_done"] and legs and hm <= NB_LAST_ENTRY:
+        if _nb.get("traded_chk") != today:
+            _nb["traded_today"], _nb["stopped_today"], _nb["traded_chk"] = _nb_traded_on(today), _nb_stopped_on(today), today
+        if _nb["stopped_today"]:
+            _nb["msg"] = "Stop-loss was hit today: no more entries today."
+            return 30
+        if _nb["traded_today"]:
+            return 30
+        live_legs = dict(legs)
+        try:
+            px = _nb_ltps([l["instrument_key"] for l in live_legs.values()], token)
+        except Exception as e:
+            _nb_log(f"LTP poll failed: {type(e).__name__}")
+            return 3
+        _nb["ltp"].update(px)
+        hits = [(px[l["instrument_key"]] / l["trigger"], s) for s, l in live_legs.items()
+                if px.get(l["instrument_key"]) and px[l["instrument_key"]] >= l["trigger"]]
+        if hits:
+            _, side = max(hits)
+            _nb_enter(live_legs[side], px[live_legs[side]["instrument_key"]], token, today, now)
+            _nb["traded_today"] = True
+            _nb["msg"] = f"Entered {side}; the other leg is cancelled for today."
+            _nb_save_state()
+        return 1
+    return 15
+
+
+def _nb_loop() -> None:
+    try:
+        _nb_init()
+    except Exception as e:
+        print(f"[nifty-bo] init failed: {type(e).__name__}: {e}", flush=True)
+        return
+    while True:
+        wait = 20
+        try:
+            now = datetime.utcnow() + IST_OFFSET
+            if _nb_market_open(now):
+                token = get_setting("upstox_access_token") if (_nb["open"] or _nb["enabled"]) else None
+                if token:
+                    wait = _nb_tick_once(token, now)
+            _nb["loop_at"] = time.time()
+        except Exception as e:
+            print(f"[nifty-bo] loop error: {type(e).__name__}: {e}", flush=True)
+            wait = 10
+        time.sleep(wait)
+
+
+def ensure_nifty_bo_loop_started() -> None:
+    global _nb_thread_started
+    if _nb_thread_started:
+        return
+    _nb_thread_started = True
+    threading.Thread(target=_nb_loop, daemon=True, name="nifty-bo").start()
+
+
+@app.route("/nifty-breakout")
+def nifty_breakout_page():
+    return render_template("nifty_bo.html", active_tab="nifty")
+
+
+@app.route("/api/nifty-bo")
+def api_nifty_bo():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM nb_trades ORDER BY id DESC LIMIT 60").fetchall()
+    trades = [dict(r) for r in rows]
+    closed = [t for t in trades if t["status"] == "CLOSED"]
+    by = lambda m: [t for t in closed if t["mode"] == m]
+    return jsonify({
+        "enabled": _nb["enabled"], "live": _nb["live"], "lots": _nb["lots"],
+        "lot_size": _nb["lot"], "expiry_mode": _nb["mode"], "date": _nb["date"], "expiry": _nb["expiry"], "spot": _nb["spot"],
+        "msg": _nb["msg"], "legs": list((_nb["legs"] or {}).values()), "ltp": _nb["ltp"], "blocked": _nb["blocked"],
+        "open": _nb["open"], "trades": trades, "log": _nb["log"][-15:],
+        "loop_age": round(time.time() - _nb["loop_at"], 1) if _nb["loop_at"] else None,
+        "summary": {m.lower(): {"closed": len(by(m)), "wins": sum(1 for t in by(m) if (t["pnl"] or 0) > 0),
+                                "pnl": round(sum((t["pnl"] or 0) for t in by(m)), 2)} for m in ("PAPER", "LIVE")}})
+
+
+@app.route("/api/nifty-bo/settings", methods=["POST"])
+def api_nifty_bo_settings():
+    b = request.get_json(silent=True) or {}
+    if "enabled" in b:
+        _nb["enabled"] = bool(b["enabled"]); set_setting("nb_enabled", "true" if _nb["enabled"] else "false")
+    if "live" in b:
+        _nb["live"] = bool(b["live"]); set_setting("nb_live", "true" if _nb["live"] else "false")
+    if "lots" in b:
+        _nb["lots"] = max(1, min(50, int(b["lots"]))); set_setting("nb_lots", str(_nb["lots"]))
+    if b.get("expiry_mode") in ("skip", "next"):
+        _nb["mode"] = b["expiry_mode"]; set_setting("nb_expiry_day_mode", _nb["mode"])
+    if b.get("clear_block"):
+        _nb["blocked"] = ""
+        _nb["retry"], _nb["tries"] = {}, {}
+    if b.get("exit_now") and _nb["open"]:
+        _nb["force_exit"] = True
+    return jsonify({"status": "ok"})
 
 
 @app.route("/low-volume")
@@ -15902,6 +16606,24 @@ def paper_trading_check():
     return jsonify(result)
 
 
+@app.route("/api/gamma-setup")
+def api_gamma_setup():
+    """Diagnostic: ?symbol=RELIANCE[&category=Buy|Sell][&force=1]. Shows the nearest expiry, days to expiry and the chain
+    numbers behind the Gamma chip. force=1 fetches even when the expiry is far, so you can check the numbers any day."""
+    sym = (request.args.get("symbol") or "").strip().upper()
+    cat = request.args.get("category", "Buy")
+    token = get_setting("upstox_access_token")
+    if not sym or not token:
+        return jsonify({"error": "need ?symbol= and a saved Upstox token"}), 400
+    try:
+        rec = _gamma_fetch(sym, token, _ist_today_str(), force=request.args.get("force") == "1")
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 502
+    return jsonify({"symbol": sym, "expiry": rec["expiry"], "dte": rec["dte"], "max_dte_for_chip": GAMMA_MAX_DTE,
+                    "chain": rec["chain"], "score": _gamma_score(rec["chain"], rec["dte"], cat) if rec["dte"] is not None else None,
+                    "note": "score is None when dte is above the gate, or when there is no chain data"})
+
+
 @app.route("/api/paper-trading/debug-instruments")
 def debug_instruments():
     """Diagnostic-only: forces a fresh download of Upstox's instrument
@@ -16174,6 +16896,7 @@ ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
 ensure_lowvol_snapshot_loop_started()
+ensure_nifty_bo_loop_started()
 
 # ---------------------------------------------------------------------------
 # Date-wise "what if" reports (read-only, nothing is written to the DB):
