@@ -807,13 +807,36 @@
     // Today's volume vs the average daily volume (10-session average of whole days), with the actual numbers.
     function dvFmt(v) { v = Number(v); if (v >= 1e7) return (v / 1e6).toFixed(1) + "M"; if (v >= 1e6) return (v / 1e6).toFixed(2) + "M"; if (v >= 1e3) return Math.round(v / 1e3) + "K"; return String(Math.round(v)); }
     function dvXOf(a) { return (a && a.day_vol && typeof a.day_vol.x_daily === "number") ? a.day_vol.x_daily : null; }
+    // Session CVD proxy (estimated from where each 5-min candle closed in its range). + = delta agrees with the alert.
+    function cvdSpanHtml(a) {
+      const c = a && a.cvd;
+      if (!c || typeof c.pct !== "number") return "";
+      const cls = c.pct >= 15 ? "strong" : c.pct <= -15 ? "weak" : "moderate";
+      const sg = v => (v > 0 ? "+" : "") + Number(v).toFixed(1);
+      const tip = "Session CVD (estimated, through " + c.through + ", " + c.n + " candles): " + sg(c.pct) + "% of volume went the alert's way (a positive number agrees with the alert). Last 30 min: " + sg(c.recent_pct) + "% while price moved " + sg(c.price_chg) + "%." +
+        (c.div === "against" ? " Divergence: price and recent delta disagree, against this alert." : c.div === "with" ? " Divergence in the alert's favour." : "") +
+        " It is an estimate from candles, not exchange buyer/seller flags.";
+      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">CVD ${sg(c.pct)}%${c.div === "against" ? " &#9888;" : ""}</span>`;
+    }
+    // Gamma setup (display only): how loaded the nearest expiry looks, shown only within ~2 days of that stock's expiry.
+    function gammaSpanHtml(a) {
+      const g = a && a.gamma;
+      if (!g || typeof g.score !== "number") return "";
+      const cls = g.score >= 60 ? "strong" : g.score >= 35 ? "moderate" : "weak";
+      const tip = "Gamma setup " + g.score + "/100 (expiry " + g.expiry + ", " + g.dte + " day" + (g.dte === 1 ? "" : "s") + " away). " +
+        (g.gamma_1pct != null ? "ATM delta moves about " + g.gamma_1pct + " for a 1% stock move. " : "") +
+        (g.wall_strike != null ? "Biggest " + g.wall_side + " OI wall " + g.wall_strike + " (" + g.wall_dist_pct + "% from price, " + g.wall_share_pct + "% of that side's OI). " : "") +
+        (g.pcr != null ? "PCR " + g.pcr + ". " : "") +
+        "Not a direction signal: it says how explosive a move could be, not which way. Default weights, untested on NSE stock options.";
+      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">&gamma; ${g.score}</span>`;
+    }
     function dayVolLineHtml(a) {
       const d = a && a.day_vol;
       if (!d) return "";
       const cls = d.x_daily >= 1 ? "strong" : d.x_daily >= 0.5 ? "moderate" : "weak";
       const tip = "Today's volume so far (" + dvFmt(d.today) + ", through " + d.through + ") vs the average FULL-DAY volume of the last 10 sessions (" + dvFmt(d.avg_daily) + ")." +
         (d.x_same !== null && d.x_same !== undefined ? " Against the same time of day it is " + d.x_same + "x." : "");
-      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}</div>`;
+      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}${cvdSpanHtml(a)}${gammaSpanHtml(a)}</div>`;
     }
     function lotValueOf(a) { return (a && typeof a.lot_value === "number") ? a.lot_value : null; }
 
