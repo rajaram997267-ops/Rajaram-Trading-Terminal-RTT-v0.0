@@ -1385,6 +1385,11 @@ def sector_qualifies(symbol: str, category: str, access_token: str | None) -> bo
     False (skip the alert) if sector performance data isn't available yet
     or ranks aren't computable - never opens a trade blind when the filter
     is on but the data isn't ready."""
+    mode = get_sector_filter_mode()
+    if mode in ("flow", "both") and not _flow_qualifies(symbol, category):
+        return False
+    if mode == "flow":
+        return True
     if not access_token:
         return False
     perf = get_sector_performance_cached(access_token)
@@ -2471,7 +2476,7 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     # a bottom-N one). Off by default; when on, a non-qualifying alert is
     # skipped entirely - no paper trade opens, next alert gets a chance.
     if get_sector_filter_enabled() and not sector_qualifies(symbol, category, access_token):
-        return False, f"Sector filter is on and {symbol}'s sector doesn't currently qualify for a {category} entry"
+        return False, (f"Sector filter is on ({get_sector_filter_mode()}) and {symbol}'s sector doesn't currently qualify for a {category} entry")
 
     # Optional first-candle (09:15) volume gate + exit routing. Both are OFF
     # by default. The 09:15 reading is fetched only when one of them is on
@@ -3714,7 +3719,7 @@ def _fetch_fno_movers(access_token: str) -> dict | None:
         r["rank"] = i
     now_ist = datetime.utcnow() + IST_OFFSET
     return {"status": "ok", "fetched_at": now_ist.strftime("%H:%M:%S"), "count": len(rows), "universe": universe,
-            "gainers": gainers, "losers": losers}
+            "gainers": gainers, "losers": losers, "pcts": {r["symbol"]: r["pct"] for r in rows}}
 
 
 def get_fno_movers_cached(access_token: str | None) -> dict | None:
@@ -3991,6 +3996,126 @@ def _sector_0925_has_flow(date_str: str) -> bool:
 def _sector_0925_load(date_str: str) -> dict:
     """{sector: pct} stored for the day, or {}."""
     return {k: v["pct"] for k, v in _sector_0925_full(date_str).items() if v["pct"] is not None}
+
+
+# ---------------------------------------------------------------------------
+# Sector NET-FLOW LEADERS. The 09:15-09:25 estimated net flow (Market EYE) is turned into a simple signal: the
+# top N sectors with the biggest net BUYING (flow IN) and the top N with the biggest net SELLING (flow OUT).
+# Alerts / Low Volume rows / Market EYE show it as a badge, it can be sorted on, and the sector filter (Settings)
+# can use it as an entry gate (Buy needs a flow-IN sector, Sell needs a flow-OUT sector). Fixed for the day, like
+# the 09:25 sector %. Reads only the already-stored sector_0925 rows - no extra Upstox calls.
+# ---------------------------------------------------------------------------
+FLOW_LEADER_MIN_STOCKS = 3        # a sector needs at least this many F&O stocks to count as a leader
+_flow_cfg_cache: dict = {"t": 0.0, "v": None}
+
+
+def _flow_cfg() -> dict:
+    """{top_n, rank_by} from settings, cached 30 s so dashboard polls do not query the database each time."""
+    c = _flow_cfg_cache
+    if c["v"] is not None and time.time() - c["t"] < 30:
+        return c["v"]
+    try:
+        top_n = max(1, min(5, int(get_setting("flow_leader_top_n", "2") or 2)))
+    except (TypeError, ValueError):
+        top_n = 2
+    rank_by = "pct" if (get_setting("flow_leader_rank_by", "cr") or "cr") == "pct" else "cr"
+    c["t"], c["v"] = time.time(), {"top_n": top_n, "rank_by": rank_by}
+    return c["v"]
+
+
+def get_sector_filter_mode() -> str:
+    """pct = rank by 09:25-style % change (original), flow = net-flow leaders only, both = must pass both."""
+    m = get_setting("sector_filter_mode", "pct") or "pct"
+    return m if m in ("pct", "flow", "both") else "pct"
+
+
+def _flow_leaders_calc(full: dict, top_n: int, rank_by: str) -> dict:
+    """{sector: {cr, pct, n, side: in|out|None, rank, top_n}} from {sector: {n, buy_val, sell_val, ...}}.
+    Ranked by net flow in rupees (rank_by=cr) or by flow % (rank_by=pct). Sectors with too few stocks are listed
+    but never become leaders. Pure function (no database / network)."""
+    rows = []
+    for name, v in (full or {}).items():
+        bv, sv = v.get("buy_val"), v.get("sell_val")
+        if bv is None or sv is None:
+            continue
+        net, tot = bv - sv, bv + sv
+        rows.append({"name": name, "n": v.get("n") or 0, "net": net,
+                     "cr": round(net / 1e7, 1), "pct": round(net / tot * 100, 1) if tot > 0 else None})
+    out = {r["name"]: {"cr": r["cr"], "pct": r["pct"], "n": r["n"], "side": None, "rank": None, "top_n": top_n}
+           for r in rows}
+    key = (lambda r: r["net"]) if rank_by == "cr" else (lambda r: r["pct"] if r["pct"] is not None else 0.0)
+    elig = [r for r in rows if r["n"] >= FLOW_LEADER_MIN_STOCKS]
+    ins = sorted((r for r in elig if r["net"] > 0), key=key, reverse=True)[:top_n]
+    outs = sorted((r for r in elig if r["net"] < 0), key=key)[:top_n]
+    for i, r in enumerate(ins, 1):
+        out[r["name"]].update(side="in", rank=i)
+    for i, r in enumerate(outs, 1):
+        out[r["name"]].update(side="out", rank=i)
+    return out
+
+
+def _sector_flow_for_date(date_str: str) -> dict:
+    full = _sector_0925_full(date_str)
+    if not full or not all(v.get("buy_val") is not None for v in full.values()):
+        return {}
+    cfg = _flow_cfg()
+    return _flow_leaders_calc(full, cfg["top_n"], cfg["rank_by"])
+
+
+def _attach_sector_flow(items: list, date_str: str) -> None:
+    """Adds 'sector_flow' = {cr, pct, side, rank, top_n} to each alert / row whose sector has flow figures.
+    Call AFTER _attach_sector_0925 (that call starts the one-time calculation for a day that is missing)."""
+    try:
+        fl = _sector_flow_for_date(date_str)
+    except Exception:
+        fl = {}
+    for a in items:
+        a["sector_flow"] = fl.get(a.get("sector"))
+
+
+def _flow_qualifies(symbol: str, category: str) -> bool:
+    """Entry gate: Buy needs a flow-IN leader sector, Sell a flow-OUT leader sector (today's figures).
+    False while the flow is not calculated yet (after 09:26 IST) - never opens a trade blind."""
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    fl = _sector_flow_for_date(today).get(get_sector(symbol))
+    return bool(fl) and fl["side"] == ("in" if category == "Buy" else "out")
+
+
+def _flow_history_calc(sec_by_date: dict, pct_by_date: dict, top_n: int, rank_by: str, movers_n: int = 10) -> dict:
+    """Does the net-flow signal work? For every day with both the 09:25 flow and a stored full-day F&O ranking:
+    the leader sectors' stocks, their average day % and how many ended in the day's top-N gainers (flow IN) /
+    losers (flow OUT), against what chance alone would give. Pure function."""
+    days = []
+    for d in sorted(sec_by_date, reverse=True):
+        pcts = pct_by_date.get(d)
+        if not pcts or len(pcts) < 100:
+            continue
+        lead = _flow_leaders_calc(sec_by_date[d], top_n, rank_by)
+        ordered = sorted(pcts.items(), key=lambda kv: kv[1])
+        losers = {s for s, _ in ordered[:movers_n]}
+        gainers = {s for s, _ in ordered[-movers_n:]}
+        mkt = sum(pcts.values()) / len(pcts)
+        day = {"date": d, "universe": len(pcts), "mkt_avg": round(mkt, 2)}
+        for side, top_set in (("in", gainers), ("out", losers)):
+            secs = sorted((n for n, v in lead.items() if v["side"] == side), key=lambda n: lead[n]["rank"])
+            stocks = [sym for sym, sec in SECTOR_MAP.items() if sec in secs and sym in pcts]
+            vals = [pcts[x] for x in stocks]
+            day[side] = {"sectors": secs, "stocks": len(stocks),
+                         "avg_pct": round(sum(vals) / len(vals), 2) if vals else None,
+                         "in_top": sum(1 for x in stocks if x in top_set)}
+        days.append(day)
+    agg = {}
+    for side in ("in", "out"):
+        n_st = sum(x[side]["stocks"] for x in days)
+        hit = sum(x[side]["in_top"] for x in days)
+        exp = sum(x[side]["stocks"] * movers_n / x["universe"] for x in days)
+        w = [(x[side]["avg_pct"] - x["mkt_avg"], x[side]["stocks"]) for x in days if x[side]["avg_pct"] is not None]
+        beat = (sum(1 for e, _ in w if (e > 0 if side == "in" else e < 0)) / len(w) * 100) if w else None
+        agg[side] = {"stocks": n_st, "in_top": hit, "expected": round(exp, 1),
+                     "lift": round(hit / exp, 2) if exp > 0 else None,
+                     "edge_vs_market_pp": round(sum(e for e, _ in w) / len(w), 2) if w else None,
+                     "days_right_pct": round(beat, 0) if beat is not None else None}
+    return {"days": days, "summary": agg, "top_n": top_n, "rank_by": rank_by, "movers_n": movers_n}
 
 
 def _sector_0925_worker(token: str, dates: list) -> None:
@@ -5506,6 +5631,7 @@ def api_market_eye_sectors():
     token = get_setting("upstox_access_token")
     _sector_0925_for_dates([date_str], token)             # starts the one-time calculation if the day is missing
     full = _sector_0925_full(date_str)
+    leaders = _sector_flow_for_date(date_str)
     sectors, tb, ts = [], 0, 0
     for name, v in full.items():
         bv, sv = v.get("buy_val"), v.get("sell_val")
@@ -5515,13 +5641,101 @@ def api_market_eye_sectors():
                         "flow_cr": round((bv - sv) / 1e7, 1) if has else None,
                         "flow_pct": round((bv - sv) / tot * 100, 1) if has and tot > 0 else None,
                         "buy_stocks": int(v["buy_stocks"]) if v.get("buy_stocks") is not None else None,
-                        "sell_stocks": int(v["sell_stocks"]) if v.get("sell_stocks") is not None else None})
+                        "sell_stocks": int(v["sell_stocks"]) if v.get("sell_stocks") is not None else None,
+                        "leader": (leaders.get(name) or {}).get("side"), "leader_rank": (leaders.get(name) or {}).get("rank")})
         tb += int(v["buy_stocks"] or 0)
         ts += int(v["sell_stocks"] or 0)
     st = _sector0925_state
     return jsonify({"state": st["state"], "done": st["done"], "total": st["total"], "last_error": st["last_error"],
                     "ready": _sector_0925_has_flow(date_str), "sectors": sectors,
-                    "breadth": {"buy": tb, "sell": ts}})
+                    "breadth": {"buy": tb, "sell": ts}, "leader_cfg": _flow_cfg()})
+
+
+@app.route("/api/flow-leaders")
+def api_flow_leaders():
+    """?date=YYYY-MM-DD -> the flow-IN / flow-OUT leader sectors and their F&O stocks, each with its % change
+    (live for today, end-of-day for past days), Top-10 gainer / loser rank, and whether it had a Buy / Sell alert."""
+    date_str = (request.args.get("date") or "").strip()
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    token = get_setting("upstox_access_token")
+    _sector_0925_for_dates([date_str], token)
+    lead = _sector_flow_for_date(date_str)
+    cfg = _flow_cfg()
+    if not lead:
+        return jsonify({"ready": False, "groups": [], "leader_cfg": cfg})
+    pcts, as_of, source = {}, None, "none"
+    if date_str == today:
+        data = get_fno_movers_cached(token) if token else None
+        if data and data.get("pcts"):
+            pcts, as_of, source = data["pcts"], data.get("as_of"), "live"
+    if not pcts:
+        try:
+            with get_db() as conn:
+                rows = conn.execute("SELECT symbol, pct FROM fno_daily_change WHERE date = ? AND pct IS NOT NULL",
+                                    (date_str,)).fetchall()
+            pcts = {r["symbol"]: float(r["pct"]) for r in rows}
+            source = "end-of-day" if pcts else "none"
+        except Exception:
+            pcts = {}
+    order = sorted(pcts.items(), key=lambda kv: kv[1])
+    lose_rank = {s: i for i, (s, _p) in enumerate(order[:FNO_MOVERS_TOP_N], 1)}
+    gain_rank = {s: i for i, (s, _p) in enumerate(reversed(order[-FNO_MOVERS_TOP_N:]), 1)}
+    alert_side: dict = {}
+    try:
+        for a in _alerts_for_ist_date(date_str):
+            sym = (a.get("symbol") or "").strip().upper()
+            cat = categorize(a)
+            if sym and cat in ("Buy", "Sell") and sym not in alert_side:
+                alert_side[sym] = cat
+    except Exception:
+        pass
+    groups = []
+    for side in ("in", "out"):
+        for name, v in sorted(((n, x) for n, x in lead.items() if x["side"] == side), key=lambda kv: kv[1]["rank"]):
+            stocks = [{"symbol": sym, "pct": pcts.get(sym), "gain_rank": gain_rank.get(sym),
+                       "lose_rank": lose_rank.get(sym), "alert": alert_side.get(sym)}
+                      for sym, sec in SECTOR_MAP.items() if sec == name]
+            stocks.sort(key=lambda x: (x["pct"] is None, -(x["pct"] or 0) if side == "in" else (x["pct"] or 0)))
+            groups.append({"side": side, "sector": name, "rank": v["rank"], "flow_cr": v["cr"], "flow_pct": v["pct"],
+                           "stocks": stocks})
+    return jsonify({"ready": True, "groups": groups, "as_of": as_of, "source": source, "leader_cfg": cfg,
+                    "movers_n": FNO_MOVERS_TOP_N})
+
+
+@app.route("/api/flow-leaders-history")
+def api_flow_leaders_history():
+    """?days=N (default 20, max 60) -> day by day: did the flow-IN sectors' stocks end up among the day's top
+    gainers and the flow-OUT sectors' among the losers? Only days that have BOTH the stored 09:25 sector flow and
+    a stored full-day F&O ranking (First Candle > Top movers study fills the latter) are included."""
+    try:
+        n = max(1, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        n = 20
+    try:
+        with get_db() as conn:
+            drows = conn.execute("SELECT DISTINCT date FROM sector_0925 WHERE buy_val IS NOT NULL ORDER BY date DESC LIMIT ?", (n,)).fetchall()
+            dates = [r["date"] for r in drows]
+            if not dates:
+                return jsonify({"days": [], "summary": {}, "available": 0})
+            ph = ",".join("?" for _ in dates)
+            srows = conn.execute(f"SELECT date, sector, pct, n, buy_val, sell_val FROM sector_0925 WHERE date IN ({ph})", tuple(dates)).fetchall()
+            prows = conn.execute(f"SELECT date, symbol, pct FROM fno_daily_change WHERE date IN ({ph}) AND pct IS NOT NULL", tuple(dates)).fetchall()
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    sec_by_date: dict = {}
+    for r in srows:
+        sec_by_date.setdefault(r["date"], {})[r["sector"]] = {"n": r["n"], "buy_val": r["buy_val"], "sell_val": r["sell_val"]}
+    pct_by_date: dict = {}
+    for r in prows:
+        pct_by_date.setdefault(r["date"], {})[r["symbol"]] = float(r["pct"])
+    cfg = _flow_cfg()
+    out = _flow_history_calc(sec_by_date, pct_by_date, cfg["top_n"], cfg["rank_by"], FNO_MOVERS_TOP_N)
+    out["available"] = len(dates)
+    return jsonify(out)
 
 
 @app.route("/api/market-oi")
@@ -10257,6 +10471,7 @@ def index():
         for _, _items in grouped:
             _attach_volume_readings(_items, access_token, selected_date == today_str)
             _attach_sector_0925(_items, selected_date, access_token)
+            _attach_sector_flow(_items, selected_date)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
             _attach_fut_spot(_items, selected_date == today_str)
@@ -10347,6 +10562,7 @@ def api_alerts():
     # no per-alert API calls to this request - see _attach_volume_readings.
     _attach_volume_readings(merged_alerts, access_token, selected_date == today_str)
     _attach_sector_0925(merged_alerts, selected_date, access_token)
+    _attach_sector_flow(merged_alerts, selected_date)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
     _attach_fut_spot(merged_alerts, selected_date == today_str)
@@ -11370,6 +11586,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
             raise StopIteration
         _attach_volume_readings(both, token, True)
         _attach_sector_0925(both, today, token)
+        _attach_sector_flow(both, today)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
         _attach_fut_spot(both, True)
@@ -15858,6 +16075,9 @@ def settings_page():
         lab_label=(_lab_rule_by_id(get_exit_strategy()) or {}).get("name", ""),
         sector_filter_enabled=get_sector_filter_enabled(),
         sector_filter_top_n=get_sector_filter_top_n(),
+        sector_filter_mode=get_sector_filter_mode(),
+        flow_top_n=_flow_cfg()["top_n"],
+        flow_rank_by=_flow_cfg()["rank_by"],
         atr_period=get_atr_period(),
         atr_multiplier=get_atr_multiplier(),
         entry_time_filter=get_entry_time_filter() or "",
@@ -16379,6 +16599,16 @@ def paper_trading_sector_filter_toggle():
     enabled = bool(data.get("enabled"))
     top_n = data.get("top_n")
     set_setting("sector_filter_enabled", "true" if enabled else "false")
+    if data.get("mode") in ("pct", "flow", "both"):
+        set_setting("sector_filter_mode", data["mode"])
+    if data.get("flow_top_n") is not None:
+        try:
+            set_setting("flow_leader_top_n", str(max(1, min(5, int(data["flow_top_n"])))))
+        except (TypeError, ValueError):
+            pass
+    if data.get("flow_rank_by") in ("cr", "pct"):
+        set_setting("flow_leader_rank_by", data["flow_rank_by"])
+    _flow_cfg_cache["v"] = None
     if top_n is not None:
         try:
             top_n = max(1, int(top_n))
@@ -16389,6 +16619,9 @@ def paper_trading_sector_filter_toggle():
         "status": "ok",
         "sector_filter_enabled": enabled,
         "sector_filter_top_n": get_sector_filter_top_n(),
+        "sector_filter_mode": get_sector_filter_mode(),
+        "flow_top_n": _flow_cfg()["top_n"],
+        "flow_rank_by": _flow_cfg()["rank_by"],
     })
 
 
