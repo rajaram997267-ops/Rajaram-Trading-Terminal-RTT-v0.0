@@ -221,6 +221,10 @@
     .mv-chip.neg { color: #ff5370; }
     .dp-chip.good { color: var(--green); border-color: var(--green); }
     .sec-chip.pos { color: var(--green); }
+    .flow-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; border: 1px solid transparent; cursor: help; color: #fff; }
+    .flow-chip.in { background: #0a6b3f; border-color: #0a6b3f; }
+    .flow-chip.out { background: #c62839; border-color: #c62839; }
+    .flow-chip.warn { box-shadow: 0 0 0 2px #ffb800; }
     .sec-chip.neg { color: #ff5370; }
     .row-top .sym {
       font-size: 14px;
@@ -571,6 +575,7 @@
         <option value="range">Sort: Range % (IV&divide;16), high first</option>
         <option value="movex">Sort: move vs range, high first</option>
         <option value="dayvol">Sort: today vs avg daily volume, high first</option>
+        <option value="flow">Sort: sector net flow (strongest in direction first)</option>
       </select>
       <button type="button" onclick="saveSnapshot()" title="Save the current top gainers/losers as today's list">Save current as list</button>
     </div>
@@ -648,6 +653,22 @@
       const tip = "Sector " + a.sector + (has ? ": " + (p > 0 ? "+" : "") + Number(p).toFixed(2) + "% at 09:25 IST (fixed for the day)" : ": 09:25 value not available yet");
       return `<span class="sec-chip${cls}" title="${escapeHtml(tip)}">${escapeHtml(a.sector)}${has ? " " + (p > 0 ? "+" : "") + Number(p).toFixed(2) + "%" : ""}</span>`;
     }
+
+    // Sector NET-FLOW leader badge: the sector is one of the top-N net-buying (IN) or net-selling (OUT) sectors of the
+    // first two candles (09:15-09:25). Gold ring = the alert goes AGAINST that flow (Buy in an OUT sector / Sell in an IN sector).
+    function flowChipHtml(a) {
+      const f = a && a.sector_flow;
+      if (!f || !f.side) return "";
+      const inn = f.side === "in";
+      const conflict = (a.category === "Buy" && !inn) || (a.category === "Sell" && inn);
+      const cr = (f.cr > 0 ? "+" : "") + Number(f.cr).toFixed(1);
+      const tip = "Sector " + (a.sector || "") + " is #" + f.rank + " in net " + (inn ? "BUYING" : "SELLING") + " of the 09:15-09:25 candles: " + cr + " Cr" +
+        (f.pct !== null && f.pct !== undefined ? " (flow " + (f.pct > 0 ? "+" : "") + f.pct + "%)" : "") + ". Estimate from price and volume, fixed for the day." +
+        (conflict ? " This alert goes AGAINST the sector's flow." : "");
+      return `<span class="flow-chip ${inn ? "in" : "out"}${conflict ? " warn" : ""}" title="${escapeHtml(tip)}">${inn ? "&#9650; Flow IN" : "&#9660; Flow OUT"} #${f.rank} ${cr} Cr</span>`;
+    }
+    // Sort key: the sector's net flow in the alert's own direction (Buy: biggest inflow first, Sell: biggest outflow first).
+    function flowKey(a) { const f = a && a.sector_flow; return (f && typeof f.cr === "number") ? f.cr * (a.category === "Sell" ? -1 : 1) : null; }
 
     // Direction pressure of the 9:15 candle: buying (Buy alert) or selling (Sell alert) volume vs its 10-session average.
     function dirChipHtml(a) {
@@ -805,6 +826,7 @@
       const arr = items.slice();
       if (SORT_MODE === "range") arr.sort((x, y) => ((y.range16 && y.range16.pct) || -1) - ((x.range16 && x.range16.pct) || -1));
       else if (SORT_MODE === "movex") arr.sort((x, y) => Math.abs((y.range16 && y.range16.move_x) || 0) - Math.abs((x.range16 && x.range16.move_x) || 0));
+      else if (SORT_MODE === "flow") arr.sort((x, y) => { const kx = flowKey(x), ky = flowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "dayvol") arr.sort((x, y) => ((y.day_vol && y.day_vol.x_daily) || -1) - ((x.day_vol && x.day_vol.x_daily) || -1));
       return arr;   // "status": the server already ordered them
     }
@@ -836,7 +858,7 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${flowChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${lvLineHtml(a)}

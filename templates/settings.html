@@ -507,10 +507,21 @@
       <span class="slider"></span>
     </label>
     <span>Sector momentum filter</span>
+    <select id="sectorFilterMode" onchange="toggleSectorFilter()" title="pct = rank sectors by today's % change. flow = use the net-flow leaders of the first two candles (Market EYE). both = the alert must pass both.">
+      <option value="pct" {% if sector_filter_mode == 'pct' %}selected{% endif %}>by % change</option>
+      <option value="flow" {% if sector_filter_mode == 'flow' %}selected{% endif %}>by net flow (09:15-09:25)</option>
+      <option value="both" {% if sector_filter_mode == 'both' %}selected{% endif %}>both</option>
+    </select>
     <span>Top</span>
-    <input type="text" id="sectorFilterTopN" value="{{ sector_filter_top_n }}" style="width: 40px; text-align: center;" onchange="toggleSectorFilter()">
+    <input type="text" id="sectorFilterTopN" value="{{ sector_filter_top_n }}" style="width: 40px; text-align: center;" onchange="toggleSectorFilter()" title="Used by the % change mode">
+    <span>Flow leaders</span>
+    <input type="text" id="flowTopN" value="{{ flow_top_n }}" style="width: 40px; text-align: center;" onchange="toggleSectorFilter()" title="How many sectors count as net-flow IN and as net-flow OUT (1-5). Also drives the Flow IN / Flow OUT badges.">
+    <select id="flowRankBy" onchange="toggleSectorFilter()" title="Rank leaders by net flow in rupees (favours big sectors like Bank) or by flow % of traded value (favours small, one-sided sectors; sectors with fewer than 3 F&O stocks are ignored).">
+      <option value="cr" {% if flow_rank_by == 'cr' %}selected{% endif %}>rank by Rs cr</option>
+      <option value="pct" {% if flow_rank_by == 'pct' %}selected{% endif %}>rank by flow %</option>
+    </select>
     <span class="token-status" id="sectorFilterStatus">
-      {% if sector_filter_enabled %}ON - Buy needs a top-{{ sector_filter_top_n }} sector, Sell needs a bottom-{{ sector_filter_top_n }} sector; everything else is skipped{% else %}OFF - every alert can open a trade, regardless of its sector's performance{% endif %}
+      {% if sector_filter_enabled %}ON - {% if sector_filter_mode == 'flow' %}Buy needs a Flow IN sector, Sell needs a Flow OUT sector (top {{ flow_top_n }} each){% elif sector_filter_mode == 'both' %}Buy needs a top-{{ sector_filter_top_n }} % sector AND a Flow IN sector; Sell the opposite{% else %}Buy needs a top-{{ sector_filter_top_n }} sector, Sell needs a bottom-{{ sector_filter_top_n }} sector{% endif %}; everything else is skipped{% else %}OFF - every alert can open a trade, regardless of its sector's performance{% endif %}
     </span>
   </div>
 
@@ -1142,16 +1153,25 @@
       const statusEl = document.getElementById("sectorFilterStatus");
       const enabled = checkbox.checked;
       const topN = parseInt(topNInput.value, 10) || 5;
+      const mode = document.getElementById("sectorFilterMode").value;
+      const flowN = parseInt(document.getElementById("flowTopN").value, 10) || 2;
+      const flowBy = document.getElementById("flowRankBy").value;
       try {
         const res = await fetch("/api/paper-trading/sector-filter-toggle", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled, top_n: topN }),
+          body: JSON.stringify({ enabled, top_n: topN, mode, flow_top_n: flowN, flow_rank_by: flowBy }),
         });
         const result = await res.json();
         topNInput.value = result.sector_filter_top_n;
+        document.getElementById("flowTopN").value = result.flow_top_n;
+        const rule = result.sector_filter_mode === "flow"
+          ? `Buy needs a Flow IN sector, Sell needs a Flow OUT sector (top ${result.flow_top_n} each)`
+          : result.sector_filter_mode === "both"
+            ? `Buy needs a top-${result.sector_filter_top_n} % sector AND a Flow IN sector; Sell the opposite`
+            : `Buy needs a top-${result.sector_filter_top_n} sector, Sell needs a bottom-${result.sector_filter_top_n} sector`;
         statusEl.textContent = result.sector_filter_enabled
-          ? `ON - Buy needs a top-${result.sector_filter_top_n} sector, Sell needs a bottom-${result.sector_filter_top_n} sector; everything else is skipped`
+          ? `ON - ${rule}; everything else is skipped`
           : "OFF - every alert can open a trade, regardless of its sector's performance";
       } catch (err) {
         statusEl.textContent = "Failed to update - see console";
