@@ -669,7 +669,9 @@
       " &middot; lot size " + s.lot_size + " &middot; " + esc(s.msg) +
       (s.loop_age == null ? " &middot; <span class='nb-neg'>engine has not started yet</span>"
         : s.loop_age > 90 ? " &middot; <span class='nb-neg'>ENGINE STALLED: last ran " + Math.round(s.loop_age) + "s ago, so scans and stops are not running</span>"
-        : " &middot; engine running (" + Math.round(s.loop_age) + "s ago)");
+        : " &middot; engine running (" + Math.round(s.loop_age) + "s ago)") +
+      (s.step !== "idle" && s.step_age > 15 ? " &middot; <span class='nb-neg'>waiting " + Math.round(s.step_age) + "s on: " + esc(s.step) + "</span>" : "") +
+      (s.err ? "<div class='nb-neg' style='margin-top:6px;'>Engine error: " + esc(s.err) + "</div>" : "");
     document.getElementById("nbPairInfo").textContent = s.expiry ? "expiry " + s.expiry + " &middot; Nifty " + f2(s.spot) : "";
     document.getElementById("nbPairInfo").innerHTML = s.expiry ? "expiry " + esc(s.expiry) + " &middot; Nifty " + f2(s.spot) : "";
     const legs = s.legs || [];
