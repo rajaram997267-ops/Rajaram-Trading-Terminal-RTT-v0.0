@@ -10741,7 +10741,8 @@ NB_LAST_ENTRY = (15, 25)                # no new entries after this
 NB_TICK = "0.05"
 _nb = {"date": "", "legs": {}, "expiry": None, "spot": None, "lot": NB_DEFAULT_LOT, "msg": "Waiting for 09:20",
        "scan_done": False, "ltp": {}, "blocked": "", "exit_retry_at": 0.0, "force_exit": False, "loop_at": 0.0,
-       "log": [], "open": [], "retry": {}, "tries": {}, "stopped_today": False, "enabled": False, "live": False, "lots": 1, "mode": "skip", "loaded": False}
+       "log": [], "open": [], "retry": {}, "tries": {}, "stopped_today": False, "tok": None, "tok_at": 0.0,
+       "err": "", "step": ("idle", 0.0), "ok_at": 0.0, "enabled": False, "live": False, "lots": 1, "mode": "skip", "loaded": False}
 _nb_thread_started = False
 
 
@@ -10906,6 +10907,32 @@ def _nb_order(key: str, side: str, qty: int, token: str, tag: str) -> dict:
     return {"ok": True, "order_id": order_id, "fill_price": None, "pending": True}
 
 
+def _nb_token():
+    """The Upstox token, re-read from the database at most once a minute (not on every 1-second pass)."""
+    if not _nb["tok"] or time.time() - _nb["tok_at"] > 60:
+        try:
+            _nb["tok"], _nb["tok_at"] = get_setting("upstox_access_token"), time.time()
+        except Exception:
+            if not _nb["tok"]:
+                raise
+    return _nb["tok"]
+
+
+def _nb_db_retry(fn, tries: int = 3):
+    err = None
+    for _ in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            err = e
+            time.sleep(0.4)
+    raise err
+
+
+def _nb_step(name: str) -> None:
+    _nb["step"] = (name, time.time())
+
+
 def _nb_init() -> None:
     with get_db() as conn:
         conn.execute("""
@@ -10953,16 +10980,28 @@ def _nb_stopped_on(day: str) -> bool:
 
 def _nb_insert(leg: dict, today: str, now: datetime, qty: int, mode: str, entry: float, order_id, note: str) -> None:
     sl = _nb_round(entry * NB_SL_MULT)
-    with get_db() as conn:
-        conn.execute(
-            "INSERT INTO nb_trades (trade_date, expiry, side, instrument_key, trading_symbol, strike, ref_price, trigger_price, "
-            "entry_price, entry_time, sl_price, qty, mode, status, entry_order_id, note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
-            (today, _nb["expiry"], leg["side"], leg["instrument_key"], leg["trading_symbol"], leg["strike"], leg["ref"],
-             leg["trigger"], entry, now.strftime("%Y-%m-%d %H:%M:%S"), sl, qty, mode, order_id, note))
-        conn.commit()
-        row = conn.execute("SELECT * FROM nb_trades WHERE status = 'OPEN' AND mode = ? ORDER BY id DESC LIMIT 1", (mode,)).fetchone()
-    _nb["open"].append(dict(row))
+    params = (today, _nb["expiry"], leg["side"], leg["instrument_key"], leg["trading_symbol"], leg["strike"], leg["ref"],
+              leg["trigger"], entry, now.strftime("%Y-%m-%d %H:%M:%S"), sl, qty, mode, order_id, note)
+
+    def write():
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO nb_trades (trade_date, expiry, side, instrument_key, trading_symbol, strike, ref_price, trigger_price, "
+                "entry_price, entry_time, sl_price, qty, mode, status, entry_order_id, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)", params)
+            conn.commit()
+            return dict(conn.execute("SELECT * FROM nb_trades WHERE status = 'OPEN' AND mode = ? ORDER BY id DESC LIMIT 1", (mode,)).fetchone())
+    try:
+        trade = _nb_db_retry(write)
+    except Exception as e:
+        # The order is already out, so keep watching the stop from memory even though the database save failed.
+        _nb_log(f"DATABASE SAVE FAILED for the {mode} entry ({type(e).__name__}); still tracking it in memory")
+        trade = {"id": -int(time.time() * 1000) - (1 if mode == "LIVE" else 0), "trade_date": today, "expiry": _nb["expiry"],
+                 "side": leg["side"], "instrument_key": leg["instrument_key"], "trading_symbol": leg["trading_symbol"],
+                 "strike": leg["strike"], "ref_price": leg["ref"], "trigger_price": leg["trigger"], "entry_price": entry,
+                 "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"), "sl_price": sl, "qty": qty, "mode": mode, "status": "OPEN",
+                 "entry_order_id": order_id, "note": (note + "; " if note else "") + "not saved to the database yet"}
+    _nb["open"].append(trade)
     _nb_log(f"{mode} BUY {leg['side']} {leg['strike']:g} at {entry} (ref {leg['ref']}, trigger {leg['trigger']}), stop {sl}, qty {qty}")
 
 
@@ -11017,12 +11056,27 @@ def _nb_exit(trade: dict, ltp: float, reason: str, token: str, now: datetime) ->
         else:
             note = (note + "; " if note else "") + "exit fill pending: exit recorded at the last price seen"
     pnl = round((price - float(trade["entry_price"])) * int(trade["qty"]), 2)
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE nb_trades SET status = 'CLOSED', exit_price = ?, exit_time = ?, exit_reason = ?, pnl = ?, "
-            "exit_order_id = ?, note = ? WHERE id = ?",
-            (price, now.strftime("%Y-%m-%d %H:%M:%S"), reason, pnl, order_id, note, trade["id"]))
-        conn.commit()
+    xt = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    def save():
+        with get_db() as conn:
+            if trade["id"] > 0:
+                conn.execute(
+                    "UPDATE nb_trades SET status = 'CLOSED', exit_price = ?, exit_time = ?, exit_reason = ?, pnl = ?, "
+                    "exit_order_id = ?, note = ? WHERE id = ?", (price, xt, reason, pnl, order_id, note, trade["id"]))
+            else:                                           # the entry never reached the database: save the finished trade now
+                conn.execute(
+                    "INSERT INTO nb_trades (trade_date, expiry, side, instrument_key, trading_symbol, strike, ref_price, "
+                    "trigger_price, entry_price, entry_time, sl_price, qty, mode, status, exit_price, exit_time, exit_reason, "
+                    "pnl, entry_order_id, exit_order_id, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?)",
+                    (trade["trade_date"], trade["expiry"], trade["side"], trade["instrument_key"], trade["trading_symbol"],
+                     trade["strike"], trade["ref_price"], trade["trigger_price"], trade["entry_price"], trade["entry_time"],
+                     trade["sl_price"], trade["qty"], trade["mode"], price, xt, reason, pnl, trade.get("entry_order_id"), order_id, note))
+            conn.commit()
+    try:
+        _nb_db_retry(save)
+    except Exception as e:
+        _nb_log(f"DATABASE SAVE FAILED for the {trade['mode']} exit ({type(e).__name__}); the exit order itself was sent")
     _nb["open"] = [t for t in _nb["open"] if t["id"] != trade["id"]]
     if reason.startswith("stop-loss"):
         _nb["stopped_today"], _nb["traded_chk"] = True, ""      # no re-entry today; re-read from the database next pass
@@ -11044,6 +11098,7 @@ def _nb_tick_once(token: str, now: datetime) -> float:
     if opens:
         keys = sorted({t["instrument_key"] for t in opens})
         try:
+            _nb_step("Upstox LTP (open trade)")
             px = _nb_ltps(keys, token)
         except Exception as e:
             _nb_log(f"LTP for open trade failed: {type(e).__name__}")
@@ -11075,6 +11130,7 @@ def _nb_tick_once(token: str, now: datetime) -> float:
             _nb_save_state()
             return 20
         try:
+            _nb_step("09:20 scan (Upstox)")
             res = _nb_scan(token, today)
         except Exception as e:
             _nb_log(f"scan failed: {type(e).__name__}: {e}")
@@ -11095,6 +11151,7 @@ def _nb_tick_once(token: str, now: datetime) -> float:
     # 3. watch the two legs for the +50% trigger (first leg to trigger wins)
     if _nb["enabled"] and _nb["scan_done"] and legs and hm <= NB_LAST_ENTRY:
         if _nb.get("traded_chk") != today:
+            _nb_step("database check")
             _nb["traded_today"], _nb["stopped_today"], _nb["traded_chk"] = _nb_traded_on(today), _nb_stopped_on(today), today
         if _nb["stopped_today"]:
             _nb["msg"] = "Stop-loss was hit today: no more entries today."
@@ -11103,6 +11160,7 @@ def _nb_tick_once(token: str, now: datetime) -> float:
             return 30
         live_legs = dict(legs)
         try:
+            _nb_step("Upstox LTP (watching legs)")
             px = _nb_ltps([l["instrument_key"] for l in live_legs.values()], token)
         except Exception as e:
             _nb_log(f"LTP poll failed: {type(e).__name__}")
@@ -11120,25 +11178,38 @@ def _nb_tick_once(token: str, now: datetime) -> float:
     return 15
 
 
-def _nb_loop() -> None:
+def _nb_loop_once() -> float:
+    _nb["loop_at"] = time.time()                           # heartbeat: proves the engine thread is alive
+    wait = 20.0
     try:
-        _nb_init()
+        now = datetime.utcnow() + IST_OFFSET
+        if _nb_market_open(now):
+            token = _nb_token() if (_nb["open"] or _nb["enabled"]) else None
+            if token:
+                wait = _nb_tick_once(token, now)
+        _nb["ok_at"], _nb["err"] = time.time(), ""
+        _nb_step("idle")
     except Exception as e:
-        print(f"[nifty-bo] init failed: {type(e).__name__}: {e}", flush=True)
-        return
-    while True:
-        wait = 20
+        msg = f"{type(e).__name__}: {e}"
+        if msg != _nb["err"]:
+            _nb_log(f"ENGINE ERROR: {msg[:200]}")
+        _nb["err"] = msg[:300]
+        wait = 10.0
+    return wait
+
+
+def _nb_loop() -> None:
+    while True:                                            # keep trying: a database hiccup at start must not kill the engine
         try:
-            now = datetime.utcnow() + IST_OFFSET
-            if _nb_market_open(now):
-                token = get_setting("upstox_access_token") if (_nb["open"] or _nb["enabled"]) else None
-                if token:
-                    wait = _nb_tick_once(token, now)
-            _nb["loop_at"] = time.time()
+            _nb_init()
+            break
         except Exception as e:
-            print(f"[nifty-bo] loop error: {type(e).__name__}: {e}", flush=True)
-            wait = 10
-        time.sleep(wait)
+            _nb["err"] = f"start-up failed, retrying: {type(e).__name__}: {e}"[:300]
+            _nb["loop_at"] = time.time()
+            print(f"[nifty-bo] init failed: {type(e).__name__}: {e}", flush=True)
+            time.sleep(15)
+    while True:
+        time.sleep(_nb_loop_once())
 
 
 def ensure_nifty_bo_loop_started() -> None:
@@ -11167,6 +11238,7 @@ def api_nifty_bo():
         "msg": _nb["msg"], "legs": list((_nb["legs"] or {}).values()), "ltp": _nb["ltp"], "blocked": _nb["blocked"],
         "open": _nb["open"], "trades": trades, "log": _nb["log"][-15:],
         "loop_age": round(time.time() - _nb["loop_at"], 1) if _nb["loop_at"] else None,
+        "err": _nb["err"], "step": _nb["step"][0], "step_age": round(time.time() - _nb["step"][1], 1) if _nb["step"][1] else 0,
         "summary": {m.lower(): {"closed": len(by(m)), "wins": sum(1 for t in by(m) if (t["pnl"] or 0) > 0),
                                 "pnl": round(sum((t["pnl"] or 0) for t in by(m)), 2)} for m in ("PAPER", "LIVE")}})
 
