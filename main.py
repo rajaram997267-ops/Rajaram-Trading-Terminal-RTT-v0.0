@@ -13439,10 +13439,45 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               # Added in v3: the live SuperTrend exit (#14), and a plain profit-target rule that turns the manual habit
               # of taking a quick profit into a testable rule: exit at +X% on the option or after N minutes, whichever first.
               ("SUPERTREND", "SuperTrend exit"),
-              ("PROFIT_TARGET", "Profit target +3% / 25 min"), ("PROFIT_TARGET_STOP", "Profit target + -2% stop"))
+              ("PROFIT_TARGET", "Profit target +3% / 25 min"), ("PROFIT_TARGET_STOP", "Profit target + -2% stop"),
+              # Added in v4: volume-fade exits. They turn the manual habit "entered on Strong volume, leave when the volume
+              # fades" into testable rules, using the same Strong / Moderate / Weak reading as the dashboard badge.
+              ("VOL_FADE", "Volume leaves Strong"), ("VOL_FADE_STOP", "Volume leaves Strong + -2% stop"),
+              ("VOL_FADE2", "Volume not Strong 2 candles"), ("VOL_FADE2_STOP", "Volume not Strong 2 candles + -2% stop"),
+              ("VOL_WEAK", "Volume turns Weak (live rule)"))
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v3"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v4"   # bump when the replay gains new results, so older rows are recomputed
+
+
+def _ec_vol_labels(spot_1m: list, slots: dict, direction: str) -> list:
+    """[(candle_end_ist, label)] for the day's continuous-session 5-min candles, built from the underlying's 1-minute
+    candles with exactly the dashboard's reading: the candle's directional volume (buy for a Buy, sell for a Sell) vs the
+    average of the same time slot over earlier sessions, labelled Strong / Moderate / Weak (None = no baseline for that
+    slot). Pure function."""
+    agg: dict = {}
+    for r in spot_1m:
+        st = _to_naive_ist(r[0])
+        k = st.replace(minute=(st.minute // 5) * 5, second=0, microsecond=0)
+        a = agg.get(k)
+        if a is None:
+            agg[k] = [r[2], r[3], r[4], float(r[5] or 0)]
+        else:
+            a[0] = max(a[0], r[2]); a[1] = min(a[1], r[3]); a[2] = r[4]; a[3] += float(r[5] or 0)
+    side = "buy" if direction == "Buy" else "sell"
+    out, prev_ratio = [], None
+    for k in sorted(agg):
+        if k.hour * 60 + k.minute >= _VOL_CONTINUOUS_END_MINUTES:
+            continue
+        h, l, c, v = agg[k]
+        base = (slots or {}).get(k.strftime("%H:%M"))
+        ratio = None
+        if base and base["n"] >= _VOL_MIN_HISTORY_SESSIONS and base[side] > 0:
+            buy, sell = _directional_pressure(h, l, c, v)
+            ratio = (buy if side == "buy" else sell) / base[side]
+        out.append((k + timedelta(minutes=5), _volume_strength_label(ratio, prev_ratio)))
+        prev_ratio = ratio
+    return out
 
 
 def _ec_params() -> dict:
@@ -13573,6 +13608,34 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
     out["PROFIT_TARGET"] = profit_target(False)
     out["PROFIT_TARGET_STOP"] = profit_target(True)
 
+    # ---- Volume-fade exits (v4). Checked on every 5-min candle that closes after entry, like the live Volume exit:
+    # leaves Strong = the first candle whose label is not Strong; 2 candles = two in a row; Weak = the live rule.
+    vol_labels = _ec_vol_labels(spot_1m, trade.get("vol_slots") or {}, direction) if trade.get("vol_slots") else []
+    vol_labels = [(e, lab) for e, lab in vol_labels if entry_ist < e <= eod]
+    if any(lab is not None for _e, lab in vol_labels):
+        def vol_fire(need: int, bad):
+            run = 0
+            for e, lab in vol_labels:
+                run = run + 1 if (lab is not None and bad(lab)) else 0
+                if run >= need:
+                    return e
+            return None
+        T1 = vol_fire(1, lambda lab: lab != "Strong")
+        T2 = vol_fire(2, lambda lab: lab != "Strong")
+        TW = vol_fire(1, lambda lab: lab == "Weak")
+        out["VOL_FADE"] = (_ec_book(entry_price, qty, price_at(T1), T1, "volume left Strong") if T1
+                           else hold_to_eod("volume never left Strong - held to end of day"))
+        out["VOL_FADE2"] = (_ec_book(entry_price, qty, price_at(T2), T2, "volume not Strong for 2 candles") if T2
+                            else hold_to_eod("volume stayed Strong - held to end of day"))
+        out["VOL_WEAK"] = (_ec_book(entry_price, qty, price_at(TW), TW, "volume turned Weak") if TW
+                           else hold_to_eod("volume never turned Weak - held to end of day"))
+        out["VOL_FADE_STOP"] = with_stop(out["VOL_FADE"], T1)
+        out["VOL_FADE2_STOP"] = with_stop(out["VOL_FADE2"], T2)
+    else:
+        none = _ec_book(entry_price, qty, None, None, "no volume baseline for this stock/day")
+        for key in ("VOL_FADE", "VOL_FADE_STOP", "VOL_FADE2", "VOL_FADE2_STOP", "VOL_WEAK"):
+            out[key] = dict(none)
+
     # ---- 1st 5 Min FIB
     first = next((b for b in buckets if b[0].strftime("%H:%M") == "09:15"), None)
     if first is None:
@@ -13655,9 +13718,10 @@ def _ec_worker(token: str, trades: list) -> None:
                     continue
                 if (spot_key, day) not in spot_cache:
                     spot_cache[(spot_key, day)] = (_fetch_1min_raw(spot_key, token, day=day),
-                                                   _vt_warmup_before(spot_key, token, day))
+                                                   _vt_warmup_before(spot_key, token, day),
+                                                   _get_volume_history_before(spot_key, token, day))
                     time.sleep(0.15)
-                spot_1m, warm = spot_cache[(spot_key, day)]
+                spot_1m, warm, vol_slots = spot_cache[(spot_key, day)]
                 try:
                     opt_1m = _fetch_1min_raw(opt_key, token, day=day)
                 except Exception as e:
@@ -13670,7 +13734,8 @@ def _ec_worker(token: str, trades: list) -> None:
                     continue
                 res = _ec_replay_trade(
                     {"direction": t["direction"], "entry_ist": entry_ist, "entry_price": t["entry_price"],
-                     "qty": t.get("original_quantity") or t.get("quantity") or 1, "strike": t.get("paper_strike")},
+                     "qty": t.get("original_quantity") or t.get("quantity") or 1, "strike": t.get("paper_strike"),
+                     "vol_slots": vol_slots},
                     spot_1m, warm, opt_1m, params)
                 _ec_save(t["id"], day, "ok", _EC_VERSION, res)
                 job["done_ok"] += 1
@@ -13748,7 +13813,7 @@ def api_exit_compare_data():
             "actual_pct": r["pnl_pct"], "actual_pnl": r["pnl"], "results": json.loads(r["results"]),
             "actual_manual": (r["exit_reason"] or "").startswith("Manual"),
         })
-    outdated = sum(1 for t in trades if "PROFIT_TARGET_STOP" not in t["results"])
+    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"])
     return jsonify({"trades": trades, "outdated": outdated, "coverage": {c["status"]: c["n"] for c in cov},
                     "strategies": [{"id": a, "name": b} for a, b in _EC_STRATS], "bands": band_names})
 
