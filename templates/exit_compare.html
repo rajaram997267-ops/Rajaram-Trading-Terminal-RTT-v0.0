@@ -185,7 +185,7 @@
     sel.value = keep;
     const c = d.coverage || {};
     document.getElementById("cov").textContent = (c.ok || 0) + " trades replayed" + (c.no_data ? ", " + c.no_data + " had no usable data (often an expired option contract)" : "") + "." +
-      (d.outdated ? " " + d.outdated + " older results lack the newer SuperTrend and profit-target rules - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
+      (d.outdated ? " " + d.outdated + " older results lack the newer rules (SuperTrend, profit target, volume fade) - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
     render();
   }
 
