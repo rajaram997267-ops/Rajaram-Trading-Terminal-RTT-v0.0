@@ -513,12 +513,17 @@
       <option value="both" {% if sector_filter_mode == 'both' %}selected{% endif %}>both</option>
     </select>
     <span>Top</span>
-    <input type="text" id="sectorFilterTopN" value="{{ sector_filter_top_n }}" style="width: 40px; text-align: center;" onchange="toggleSectorFilter()" title="Used by the % change mode">
+    <input type="text" id="sectorFilterTopN" value="{{ sector_filter_top_n }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="toggleSectorFilter()" title="Used by the % change mode">
     <span>Flow leaders</span>
-    <input type="text" id="flowTopN" value="{{ flow_top_n }}" style="width: 40px; text-align: center;" onchange="toggleSectorFilter()" title="How many sectors count as net-flow IN and as net-flow OUT (1-5). Also drives the Flow IN / Flow OUT badges.">
+    <input type="text" id="flowTopN" value="{{ flow_top_n }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="toggleSectorFilter()" title="How many sectors count as net-flow IN and as net-flow OUT (1-5). Also drives the Flow IN / Flow OUT badges.">
     <select id="flowRankBy" onchange="toggleSectorFilter()" title="Rank leaders by net flow in rupees (favours big sectors like Bank) or by flow % of traded value (favours small, one-sided sectors; sectors with fewer than 3 F&O stocks are ignored).">
       <option value="cr" {% if flow_rank_by == 'cr' %}selected{% endif %}>rank by Rs cr</option>
       <option value="pct" {% if flow_rank_by == 'pct' %}selected{% endif %}>rank by flow %</option>
+    </select>
+    <select id="flowGateSides" onchange="toggleSectorFilter()" title="Which alerts the net-flow rule applies to. Buy only = a Buy needs a Flow IN sector, Sell is not held back by flow.">
+      <option value="both" {% if flow_gate_sides == 'both' %}selected{% endif %}>flow rule: Buy and Sell</option>
+      <option value="buy" {% if flow_gate_sides == 'buy' %}selected{% endif %}>flow rule: Buy only</option>
+      <option value="sell" {% if flow_gate_sides == 'sell' %}selected{% endif %}>flow rule: Sell only</option>
     </select>
     <span class="token-status" id="sectorFilterStatus">
       {% if sector_filter_enabled %}ON - {% if sector_filter_mode == 'flow' %}Buy needs a Flow IN sector, Sell needs a Flow OUT sector (top {{ flow_top_n }} each){% elif sector_filter_mode == 'both' %}Buy needs a top-{{ sector_filter_top_n }} % sector AND a Flow IN sector; Sell the opposite{% else %}Buy needs a top-{{ sector_filter_top_n }} sector, Sell needs a bottom-{{ sector_filter_top_n }} sector{% endif %}; everything else is skipped{% else %}OFF - every alert can open a trade, regardless of its sector's performance{% endif %}
@@ -1156,11 +1161,12 @@
       const mode = document.getElementById("sectorFilterMode").value;
       const flowN = parseInt(document.getElementById("flowTopN").value, 10) || 2;
       const flowBy = document.getElementById("flowRankBy").value;
+      const flowSides = document.getElementById("flowGateSides").value;
       try {
         const res = await fetch("/api/paper-trading/sector-filter-toggle", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled, top_n: topN, mode, flow_top_n: flowN, flow_rank_by: flowBy }),
+          body: JSON.stringify({ enabled, top_n: topN, mode, flow_top_n: flowN, flow_rank_by: flowBy, flow_gate_sides: flowSides }),
         });
         const result = await res.json();
         topNInput.value = result.sector_filter_top_n;

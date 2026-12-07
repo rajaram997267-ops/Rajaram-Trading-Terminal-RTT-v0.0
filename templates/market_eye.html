@@ -89,6 +89,14 @@
     <span id="flhStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="flhOut"></div>
 
+  <h3>Gate comparison &mdash; what would each sector-filter mode have done? <span class="fam">(backtest)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">Replays every mode on stored history. <b>Alerts</b>: Buy / Sell alerts (one per stock per day) the mode would have kept vs skipped, with the stock's day % in the alert's direction and how often it ended in the day's top 10 movers that way. <b>Trades</b>: your closed paper trades the mode would have kept vs blocked, with their recorded win rate, average P&amp;L % and total P&amp;L. Day % starts from the previous close, so it includes the move before the alert &mdash; read it as a direction check, not as entry-to-exit profit. Blocked trades are real past trades; trades the filter itself stopped from opening are not in the data.</div>
+  <div class="ctl">Last <select id="gbDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> days
+    &nbsp; Show <select id="gbSide" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select>
+    <button id="gbRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
+    <span id="gbStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="gbOut"></div>
+
   <h3>Change in Open Interest (OI)</h3>
   <div class="sub" style="margin-bottom:8px;">Nearest stock future of each stock that had a Buy or Sell alert on the date. Today = live from Upstox; earlier days = the ~09:26 snapshot logged each morning (it cannot be backfilled, so days before logging started stay empty). Same idea as NSE's OI Spurts page, built from Upstox data because NSE blocks cloud servers.</div>
   <div class="wrap"><table><thead><tr>
@@ -227,6 +235,40 @@
       } catch (e) { $("flhStatus").textContent = "Could not load the history."; }
     }
     document.addEventListener("DOMContentLoaded", () => { $("flhRun").onclick = runFlowHistory; });
+
+    // ---------- Gate comparison backtest ----------
+    let gbLast = null;
+    function gbRender() {
+      if (!gbLast) return;
+      const d = gbLast, side = $("gbSide").value;
+      const f = (v, suf) => v == null ? '<span class="mut">-</span>' : v + (suf || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const money = v => v == null ? "-" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString("en-IN");
+      const rows = d.modes.map(m => {
+        const x = m[side], k = x.kept, s = x.skipped, tk = x.trades_kept, ts = x.trades_skipped;
+        return "<tr><td><b>" + esc(m.label) + "</b></td>" +
+          "<td>" + k.n + ' <span class="mut">/ ' + s.n + "</span></td>" +
+          '<td class="' + cls(k.avg_dir_pct) + '">' + f(k.avg_dir_pct, "%") + ' <span class="mut">vs ' + f(s.avg_dir_pct, "%") + "</span></td>" +
+          "<td>" + f(k.hit_pct, "%") + ' <span class="mut">vs ' + f(s.hit_pct, "%") + "</span></td>" +
+          "<td>" + tk.n + ' <span class="mut">/ ' + ts.n + "</span></td>" +
+          "<td>" + f(tk.win_pct, "%") + ' <span class="mut">vs ' + f(ts.win_pct, "%") + "</span></td>" +
+          '<td class="' + cls(tk.avg_pnl_pct) + '">' + f(tk.avg_pnl_pct, "%") + ' <span class="mut">vs ' + f(ts.avg_pnl_pct, "%") + "</span></td>" +
+          '<td class="' + cls(tk.total_pnl) + '">' + money(tk.total_pnl) + ' <span class="mut">vs ' + money(ts.total_pnl) + "</span></td></tr>";
+      }).join("");
+      $("gbOut").innerHTML = '<div class="wrap"><table><thead><tr><th>Sector filter mode</th><th>Alerts kept / skipped</th><th>Avg day % in direction (kept vs skipped)</th><th>Ended in top ' + d.movers_n + ' movers</th><th>Trades kept / blocked</th><th>Win rate</th><th>Avg P&amp;L %</th><th>Total P&amp;L (&#8377;)</th></tr></thead><tbody>' + rows + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:6px;">Settings used: net flow top ' + d.top_n_flow + " each (ranked by " + (d.rank_by === "pct" ? "flow %" : "Rs cr") + "), % change top " + d.top_n_pct + ". A mode is good when its KEPT numbers beat its SKIPPED numbers by a clear margin and the kept group is still big enough to trade.</div>";
+    }
+    async function runGateBacktest() {
+      $("gbStatus").textContent = "Loading...";
+      try {
+        const d = await (await fetch("/api/flow-gate-backtest?days=" + $("gbDays").value)).json();
+        if (d.error) { $("gbStatus").textContent = d.error; return; }
+        if (!d.alerts) { $("gbOut").innerHTML = ""; $("gbStatus").textContent = "No usable days yet (needs stored 09:25 flow, alerts and the full-day F&O ranking)."; return; }
+        gbLast = d; gbRender();
+        $("gbStatus").textContent = d.days + " day(s), " + d.alerts + " alert stock-days, " + d.trades + " closed paper trades.";
+      } catch (e) { $("gbStatus").textContent = "Could not load the backtest."; }
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("gbRun").onclick = runGateBacktest; $("gbSide").onchange = gbRender; });
 
     function loadAll() {
       clearTimeout(timer); token++;
