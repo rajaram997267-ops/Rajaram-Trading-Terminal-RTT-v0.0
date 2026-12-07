@@ -4076,6 +4076,9 @@ def _attach_sector_flow(items: list, date_str: str) -> None:
 def _flow_qualifies(symbol: str, category: str) -> bool:
     """Entry gate: Buy needs a flow-IN leader sector, Sell a flow-OUT leader sector (today's figures).
     False while the flow is not calculated yet (after 09:26 IST) - never opens a trade blind."""
+    sides = get_setting("flow_gate_sides", "both") or "both"       # both | buy | sell: which alerts the flow rule applies to
+    if (sides == "buy" and category != "Buy") or (sides == "sell" and category != "Sell"):
+        return True
     today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
     fl = _sector_flow_for_date(today).get(get_sector(symbol))
     return bool(fl) and fl["side"] == ("in" if category == "Buy" else "out")
@@ -5734,6 +5737,144 @@ def api_flow_leaders_history():
         pct_by_date.setdefault(r["date"], {})[r["symbol"]] = float(r["pct"])
     cfg = _flow_cfg()
     out = _flow_history_calc(sec_by_date, pct_by_date, cfg["top_n"], cfg["rank_by"], FNO_MOVERS_TOP_N)
+    out["available"] = len(dates)
+    return jsonify(out)
+
+
+GATE_MODES = [("none", "No sector filter"), ("pct", "By % change (top N)"), ("flow", "Net flow - Buy and Sell"),
+              ("flow_buy", "Net flow - Buy only"), ("flow_sell", "Net flow - Sell only"), ("both", "% change AND net flow")]
+
+
+def _gate_mode_passes(mode: str, cat: str, sector: str, pct_top: set, pct_bottom: set, flow: dict) -> bool:
+    """Would the sector filter in this mode have let a Buy / Sell on this sector through? Mirrors sector_qualifies."""
+    side = (flow.get(sector) or {}).get("side")
+    flow_ok = side == ("in" if cat == "Buy" else "out")
+    pct_ok = sector in (pct_top if cat == "Buy" else pct_bottom)
+    if mode == "none":
+        return True
+    if mode == "pct":
+        return pct_ok
+    if mode == "flow":
+        return flow_ok
+    if mode == "flow_buy":
+        return flow_ok if cat == "Buy" else True
+    if mode == "flow_sell":
+        return flow_ok if cat == "Sell" else True
+    return pct_ok and flow_ok            # both
+
+
+def _flow_backtest_calc(sec_by_date: dict, alerts_by_date: dict, pcts_by_date: dict, trades: list,
+                        top_n_flow: int, rank_by: str, top_n_pct: int, movers_n: int = 10) -> dict:
+    """Replays the sector filter modes over stored history. For every mode: how many Buy / Sell alerts (stock-days)
+    and closed paper trades it would have KEPT vs SKIPPED, and how those finished (the stock's day % in the alert's
+    direction, whether it ended in the day's top-N movers in that direction, and the trades' recorded P&L).
+    Pure function."""
+    items = []                                # one per alert stock-day: date, cat, sector, dir_pct, hit
+    for d, alerts in alerts_by_date.items():
+        full, pcts = sec_by_date.get(d), pcts_by_date.get(d)
+        if not full or not pcts or len(pcts) < 100:
+            continue
+        flow = _flow_leaders_calc(full, top_n_flow, rank_by)
+        ranked = sorted(((n, v["pct"]) for n, v in full.items() if v.get("pct") is not None), key=lambda kv: kv[1], reverse=True)
+        pct_top = {n for n, _ in ranked[:top_n_pct]}
+        pct_bottom = {n for n, _ in ranked[-top_n_pct:]}
+        order = sorted(pcts.items(), key=lambda kv: kv[1])
+        losers, gainers = {s for s, _ in order[:movers_n]}, {s for s, _ in order[-movers_n:]}
+        seen = set()
+        for sym, cat in alerts:
+            if (sym, cat) in seen or sym not in pcts or cat not in ("Buy", "Sell"):
+                continue
+            seen.add((sym, cat))
+            sec = SECTOR_MAP.get(sym)
+            items.append({"d": d, "cat": cat, "sym": sym, "sec": sec, "ctx": (flow, pct_top, pct_bottom),
+                          "dir_pct": pcts[sym] if cat == "Buy" else -pcts[sym],
+                          "hit": sym in (gainers if cat == "Buy" else losers)})
+    ctx_by_date = {}
+    for it in items:
+        ctx_by_date[it["d"]] = it["ctx"]
+    trade_rows = []
+    for t in trades:
+        ctx = ctx_by_date.get(t["d"])
+        if ctx is None:
+            continue
+        trade_rows.append({**t, "sec": SECTOR_MAP.get(t["sym"]), "ctx": ctx})
+
+    def agg_alerts(rows):
+        n = len(rows)
+        return {"n": n, "avg_dir_pct": round(sum(r["dir_pct"] for r in rows) / n, 2) if n else None,
+                "hit_pct": round(sum(1 for r in rows if r["hit"]) / n * 100, 1) if n else None,
+                "up_pct": round(sum(1 for r in rows if r["dir_pct"] > 0) / n * 100, 1) if n else None}
+
+    def agg_trades(rows):
+        n = len(rows)
+        pc = [r["pnl_pct"] for r in rows if r.get("pnl_pct") is not None]
+        return {"n": n, "win_pct": round(sum(1 for r in rows if (r["pnl"] or 0) > 0) / n * 100, 1) if n else None,
+                "avg_pnl_pct": round(sum(pc) / len(pc), 2) if pc else None,
+                "total_pnl": round(sum((r["pnl"] or 0) for r in rows), 0) if n else 0}
+
+    modes = []
+    for key, label in GATE_MODES:
+        row = {"mode": key, "label": label}
+        for side in ("Buy", "Sell", "All"):
+            sel = (lambda r: True) if side == "All" else (lambda r, s=side: r["cat"] == s)
+            ok_a, no_a, ok_t, no_t = [], [], [], []
+            for r in items:
+                if sel(r):
+                    (ok_a if _gate_mode_passes(key, r["cat"], r["sec"], r["ctx"][1], r["ctx"][2], r["ctx"][0]) else no_a).append(r)
+            for r in trade_rows:
+                if sel(r):
+                    (ok_t if _gate_mode_passes(key, r["cat"], r["sec"], r["ctx"][1], r["ctx"][2], r["ctx"][0]) else no_t).append(r)
+            row[side] = {"kept": agg_alerts(ok_a), "skipped": agg_alerts(no_a),
+                         "trades_kept": agg_trades(ok_t), "trades_skipped": agg_trades(no_t)}
+        modes.append(row)
+    return {"modes": modes, "days": len({it["d"] for it in items}), "alerts": len(items), "trades": len(trade_rows),
+            "top_n_flow": top_n_flow, "top_n_pct": top_n_pct, "rank_by": rank_by, "movers_n": movers_n}
+
+
+@app.route("/api/flow-gate-backtest")
+def api_flow_gate_backtest():
+    """?days=N (default 20, max 60) -> every sector-filter mode replayed on the stored history (see
+    _flow_backtest_calc). Uses only stored data: sector_0925, alerts, fno_daily_change, paper_trades."""
+    try:
+        n = max(1, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        n = 20
+    try:
+        with get_db() as conn:
+            dates = [r["date"] for r in conn.execute(
+                "SELECT DISTINCT date FROM sector_0925 WHERE buy_val IS NOT NULL ORDER BY date DESC LIMIT ?", (n,)).fetchall()]
+            if not dates:
+                return jsonify({"modes": [], "days": 0, "alerts": 0, "trades": 0})
+            ph = ",".join("?" for _ in dates)
+            srows = conn.execute(f"SELECT date, sector, pct, n, buy_val, sell_val FROM sector_0925 WHERE date IN ({ph})", tuple(dates)).fetchall()
+            prows = conn.execute(f"SELECT date, symbol, pct FROM fno_daily_change WHERE date IN ({ph}) AND pct IS NOT NULL", tuple(dates)).fetchall()
+            lo = (datetime.strptime(min(dates), "%Y-%m-%d") - IST_OFFSET).isoformat()
+            hi = (datetime.strptime(max(dates), "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+            trows = conn.execute("SELECT symbol, direction, entry_time, pnl, pnl_pct FROM paper_trades "
+                                 "WHERE pnl IS NOT NULL AND entry_time >= ? AND entry_time < ?", (lo, hi)).fetchall()
+        alerts_by_date = {}
+        for d in dates:
+            alerts_by_date[d] = [((a.get("symbol") or "").strip().upper(), categorize(a)) for a in _alerts_for_ist_date(d)]
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    sec_by_date: dict = {}
+    for r in srows:
+        sec_by_date.setdefault(r["date"], {})[r["sector"]] = {"n": r["n"], "pct": r["pct"], "buy_val": r["buy_val"], "sell_val": r["sell_val"]}
+    pct_by_date: dict = {}
+    for r in prows:
+        pct_by_date.setdefault(r["date"], {})[r["symbol"]] = float(r["pct"])
+    trades = []
+    for r in trows:
+        try:
+            d = (datetime.fromisoformat(r["entry_time"]) + IST_OFFSET).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            continue
+        if r["direction"] in ("Buy", "Sell"):
+            trades.append({"d": d, "sym": (r["symbol"] or "").strip().upper(), "cat": r["direction"],
+                           "pnl": r["pnl"], "pnl_pct": r["pnl_pct"]})
+    cfg = _flow_cfg()
+    out = _flow_backtest_calc(sec_by_date, alerts_by_date, pct_by_date, trades, cfg["top_n"], cfg["rank_by"],
+                              get_sector_filter_top_n(), FNO_MOVERS_TOP_N)
     out["available"] = len(dates)
     return jsonify(out)
 
@@ -16078,6 +16219,7 @@ def settings_page():
         sector_filter_mode=get_sector_filter_mode(),
         flow_top_n=_flow_cfg()["top_n"],
         flow_rank_by=_flow_cfg()["rank_by"],
+        flow_gate_sides=get_setting("flow_gate_sides", "both") or "both",
         atr_period=get_atr_period(),
         atr_multiplier=get_atr_multiplier(),
         entry_time_filter=get_entry_time_filter() or "",
@@ -16608,6 +16750,8 @@ def paper_trading_sector_filter_toggle():
             pass
     if data.get("flow_rank_by") in ("cr", "pct"):
         set_setting("flow_leader_rank_by", data["flow_rank_by"])
+    if data.get("flow_gate_sides") in ("both", "buy", "sell"):
+        set_setting("flow_gate_sides", data["flow_gate_sides"])
     _flow_cfg_cache["v"] = None
     if top_n is not None:
         try:
@@ -16622,6 +16766,7 @@ def paper_trading_sector_filter_toggle():
         "sector_filter_mode": get_sector_filter_mode(),
         "flow_top_n": _flow_cfg()["top_n"],
         "flow_rank_by": _flow_cfg()["rank_by"],
+        "flow_gate_sides": get_setting("flow_gate_sides", "both") or "both",
     })
 
 
