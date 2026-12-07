@@ -671,7 +671,9 @@
         : s.loop_age > 90 ? " &middot; <span class='nb-neg'>ENGINE STALLED: last ran " + Math.round(s.loop_age) + "s ago, so scans and stops are not running</span>"
         : " &middot; engine running (" + Math.round(s.loop_age) + "s ago)") +
       (s.step !== "idle" && s.step_age > 15 ? " &middot; <span class='nb-neg'>waiting " + Math.round(s.step_age) + "s on: " + esc(s.step) + "</span>" : "") +
-      (s.err ? "<div class='nb-neg' style='margin-top:6px;'>Engine error: " + esc(s.err) + "</div>" : "");
+      (s.err ? "<div class='nb-neg' style='margin-top:6px;'>Engine error: " + esc(s.err) + "</div>" : "") +
+      (s.pauses && s.pauses.length ? "<div class='sub' style='margin-top:6px;'>Whole-server pauses seen today (time, seconds): " + s.pauses.map(p => p.at + " (" + p.secs + "s)").join(", ") + "</div>" : "") +
+      (s.stack ? "<div class='nb-neg' style='margin-top:6px;'>Engine thread is stuck here:<pre style='white-space:pre-wrap;font-size:11px;'>" + esc(s.stack) + "</pre></div>" : "");
     document.getElementById("nbPairInfo").textContent = s.expiry ? "expiry " + s.expiry + " &middot; Nifty " + f2(s.spot) : "";
     document.getElementById("nbPairInfo").innerHTML = s.expiry ? "expiry " + esc(s.expiry) + " &middot; Nifty " + f2(s.spot) : "";
     const legs = s.legs || [];
