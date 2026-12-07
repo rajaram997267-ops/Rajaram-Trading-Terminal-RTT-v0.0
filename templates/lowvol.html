@@ -205,7 +205,7 @@
       align-items: baseline;
       gap: 8px;
     }
-    .sym-wrap { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+    .sym-wrap { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; min-width: 0; }
     .sec-chip { font-size: 10px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       max-width: 170px; padding: 1px 6px; border-radius: 8px; background: rgba(127,127,127,0.14); color: var(--muted); }
     .dp-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); cursor: help; }
@@ -230,8 +230,7 @@
       font-size: 14px;
       font-weight: 700;
       white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      flex: 0 0 auto;
     }
     .row-top .price {
       color: var(--gold);
