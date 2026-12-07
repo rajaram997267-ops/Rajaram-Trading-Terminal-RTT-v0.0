@@ -372,6 +372,7 @@
       <option value="RSI_SIMPLE" {% if exit_strategy == "RSI_SIMPLE" %}selected{% endif %}>12) RSI Simple Exit (bare 2-candle rule, no extras)</option>
       <option value="FIRST5MIN_FIB" {% if exit_strategy == "FIRST5MIN_FIB" %}selected{% endif %}>13) 1st 5 Min FIB levels strategy</option>
       <option value="SUPERTREND" {% if exit_strategy == "SUPERTREND" %}selected{% endif %}>14) SuperTrend exit (5-min spot, flips against the trade)</option>
+      <option value="VOL_FADE_STOP" {% if exit_strategy == "VOL_FADE_STOP" %}selected{% endif %}>15) Volume leaves Strong + -2% stop (new - test on paper)</option>
     </select>
     <span class="token-status" id="strategyStatus">{{ strategy_descriptions.get(exit_strategy, "") }}</span>
     <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
