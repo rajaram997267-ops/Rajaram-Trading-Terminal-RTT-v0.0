@@ -10744,6 +10744,7 @@ _nb = {"date": "", "legs": {}, "expiry": None, "spot": None, "lot": NB_DEFAULT_L
        "log": [], "open": [], "retry": {}, "tries": {}, "stopped_today": False, "tok": None, "tok_at": 0.0,
        "err": "", "step": ("idle", 0.0), "ok_at": 0.0, "enabled": False, "live": False, "lots": 1, "mode": "skip", "loaded": False}
 _nb_thread_started = False
+_nb_wd = {"pauses": [], "stack": "", "stack_at": 0.0, "tid": None}
 
 
 def _nb_round(x: float, up: bool = False) -> float:
@@ -11212,12 +11213,47 @@ def _nb_loop() -> None:
         time.sleep(_nb_loop_once())
 
 
+def _nb_wd_check(gap: float, now_ts: float | None = None) -> None:
+    """Watchdog step (called about once a second by its own thread). It tells apart the two ways the engine can look
+    stalled: (1) the WHOLE process paused (the watchdog itself could not run either: a starved or throttled server),
+    (2) only the engine thread is stuck (its call stack is captured so we can see exactly where)."""
+    import sys, traceback
+    now_ts = now_ts or time.time()
+    if gap > 8:
+        _nb_wd["pauses"] = (_nb_wd["pauses"] + [{"at": (datetime.utcfromtimestamp(now_ts) + IST_OFFSET).strftime("%H:%M:%S"), "secs": round(gap)}])[-10:]
+        _nb_log(f"WHOLE PROCESS PAUSED for {gap:.0f}s (every thread, including the websocket, could not run)")
+    age = (now_ts - _nb["loop_at"]) if _nb["loop_at"] else 0
+    if _nb["loop_at"] and age > 20 and gap <= 8 and (_nb["enabled"] or _nb["open"]):
+        if now_ts - _nb_wd["stack_at"] > 30:
+            fr = sys._current_frames().get(_nb_wd["tid"])
+            _nb_wd["stack"] = ("".join(traceback.format_stack(fr))[-1800:]) if fr else "engine thread is no longer alive"
+            _nb_wd["stack_at"] = now_ts
+            _nb_log(f"Engine thread stuck for {age:.0f}s while the rest of the process runs; its call stack is shown on the page")
+    elif age <= 20:
+        _nb_wd["stack"] = ""
+
+
+def _nb_watchdog() -> None:
+    last = time.monotonic()
+    while True:
+        time.sleep(1.0)
+        now = time.monotonic()
+        gap, last = now - last - 1.0, now                 # how much longer than the 1 s sleep this thread was paused
+        try:
+            _nb_wd_check(gap + 1.0 if gap > 7 else 0.0)
+        except Exception as e:
+            print(f"[nifty-bo] watchdog error: {type(e).__name__}: {e}", flush=True)
+
+
 def ensure_nifty_bo_loop_started() -> None:
     global _nb_thread_started
     if _nb_thread_started:
         return
     _nb_thread_started = True
-    threading.Thread(target=_nb_loop, daemon=True, name="nifty-bo").start()
+    t = threading.Thread(target=_nb_loop, daemon=True, name="nifty-bo")
+    t.start()
+    _nb_wd["tid"] = t.ident
+    threading.Thread(target=_nb_watchdog, daemon=True, name="nifty-bo-watchdog").start()
 
 
 @app.route("/nifty-breakout")
@@ -11238,7 +11274,7 @@ def api_nifty_bo():
         "msg": _nb["msg"], "legs": list((_nb["legs"] or {}).values()), "ltp": _nb["ltp"], "blocked": _nb["blocked"],
         "open": _nb["open"], "trades": trades, "log": _nb["log"][-15:],
         "loop_age": round(time.time() - _nb["loop_at"], 1) if _nb["loop_at"] else None,
-        "err": _nb["err"], "step": _nb["step"][0], "step_age": round(time.time() - _nb["step"][1], 1) if _nb["step"][1] else 0,
+        "pauses": _nb_wd["pauses"], "stack": _nb_wd["stack"], "err": _nb["err"], "step": _nb["step"][0], "step_age": round(time.time() - _nb["step"][1], 1) if _nb["step"][1] else 0,
         "summary": {m.lower(): {"closed": len(by(m)), "wins": sum(1 for t in by(m) if (t["pnl"] or 0) > 0),
                                 "pnl": round(sum((t["pnl"] or 0) for t in by(m)), 2)} for m in ("PAPER", "LIVE")}})
 
