@@ -2210,7 +2210,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND"):
+                        if get_live_entry_mode() == "GTT" and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -7062,6 +7062,16 @@ def _volume_exit_reason(symbol: str, direction: str, entry_iso_utc: str) -> str 
     return None
 
 
+def _volume_fade_exit_reason(symbol: str, direction: str, entry_iso_utc: str) -> str | None:
+    """Exit rule of the 'Volume leaves Strong + -2% stop' strategy (VOL_FADE_STOP): reason string once the volume reads
+    anything other than Strong on a candle that closed after entry, else None. Same Strong / Moderate / Weak reading
+    as the dashboard badge and the Exit Compare replay (Strong needs ratio >= 1.0 AND not below the previous candle)."""
+    rd = _volume_reading_after_entry(symbol, direction, entry_iso_utc)
+    if rd and rd["label"] != "Strong":
+        return f"Volume left Strong ({rd['label']}: {rd['ratio']}x usual, as of {rd['asof']})"
+    return None
+
+
 def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: str) -> None:
     """Records the volume reading AS OF ENTRY on the trade row, so Stats can
     later answer whether Strong-volume entries actually do better. Runs on
@@ -7389,6 +7399,7 @@ _FCV_STRATEGY_LABELS = {
     "RSI_SIMPLE": "12) RSI Simple Exit",
     "FIRST5MIN_FIB": "13) 1st 5 Min FIB levels",
     "SUPERTREND": "14) SuperTrend exit",
+    "VOL_FADE_STOP": "15) Volume leaves Strong, -2% stop",
 }
 
 
@@ -9222,6 +9233,13 @@ def _run_paper_trade_check_impl() -> dict:
                     volume_exit_reason = _volume_exit_reason(symbol, trade["direction"], trade["entry_time"])
             except Exception:
                 volume_exit_reason = None
+            # VOL_FADE_STOP carries its own volume exit (leaves Strong); it travels through the same
+            # volume_exit_reason path below, so paper and live close the same way as the Settings volume rule.
+            if volume_exit_reason is None and strategy == "VOL_FADE_STOP":
+                try:
+                    volume_exit_reason = _volume_fade_exit_reason(symbol, trade["direction"], trade["entry_time"])
+                except Exception:
+                    volume_exit_reason = None
 
             # EMA_SPOT_TRAIL is the one strategy that needs a candle
             # series from the UNDERLYING stock, not the option premium -
@@ -9668,6 +9686,12 @@ def _run_paper_trade_check_impl() -> dict:
                         if pct_change <= stop_pct:
                             exited, exit_price = True, last_price
                             exit_reason = f"Trailing stop ({stop_pct:g}%) after ATR phase"
+
+            elif strategy == "VOL_FADE_STOP" and pct_change is not None:
+                # #15: hard -2% stop-loss throughout; the other exit is the volume rule (volume_exit_reason, above).
+                if pct_change <= -2.0:
+                    exited, exit_price = True, last_price
+                    exit_reason = "Stop-loss (-2%)"
 
             elif strategy == "EMA_SPOT_TRAIL" and pct_change is not None:
                 # #7: a hard -2% stop-loss protects the trade throughout.
@@ -12514,7 +12538,7 @@ def attach_running_balance(closed_trades_desc: list[dict], starting_capital: flo
 # proxy below instead of a fabricated fixed R.
 FIXED_RISK_STRATEGIES_PAPER = frozenset({
     "HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4",
-    "ATR_TRAIL", "EMA_SPOT_TRAIL",
+    "ATR_TRAIL", "EMA_SPOT_TRAIL", "VOL_FADE_STOP",
 })
 PAPER_HARD_STOP_PCT = 2.0
 
@@ -16585,9 +16609,10 @@ def paper_trading_live_toggle():
     return jsonify({"status": "ok", "live_trading_enabled": enabled})
 
 
-VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND")
+VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP")
 
 STRATEGY_DESCRIPTIONS = {
+    "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
     "EMA": "1) 5-EMA only, let it run - retired from selection (let losses run too deep waiting for a pattern reversal to confirm). Kept only for trades that already opened under it.",
     "HALF_HALF_HARD4": "2) Hard -2% stop-loss protects until +2% (immediate, not pattern-based). At +2%, half the qty books (Target-1) and the rest is protected at breakeven. At +4%, the remaining half exits in full - a hard target, no trailing beyond it.",
