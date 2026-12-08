@@ -252,6 +252,15 @@
     {% endif %}
   </div>
 
+  <div class="settings-box">
+    <label class="switch">
+      <input type="checkbox" id="liveStopToggle" {% if live_broker_stop_enabled %}checked{% endif %} onchange="toggleLiveStop()">
+      <span class="slider"></span>
+    </label>
+    <span>Live: -2% stop-loss order at entry</span>
+    <span class="token-status" id="liveStopStatus">{% if live_broker_stop_enabled %}ON - every live fill gets a real -2% Stop-Loss Limit order at Upstox (strategies that are designed without one still get none){% else %}OFF - no stop-loss order is placed on live trades. Only the strategy's own exit rules, the trailing exit after +2%, the volume exit (if on) and the end-of-day exit close a live position, and all of them run inside this app. Applies to the next live trade.{% endif %}</span>
+  </div>
+
   <div class="settings-box" style="border-color: {% if live_trading_enabled %}var(--red){% else %}var(--border){% endif %};">
     <label class="switch">
       <input type="checkbox" id="liveToggle" {% if live_trading_enabled %}checked{% endif %} onchange="toggleLiveTrading()">
@@ -259,7 +268,7 @@
     </label>
     <span>Live trading (real Upstox orders)</span>
     <span class="token-status" id="liveStatus" style="{% if live_trading_enabled %}color: var(--red);{% endif %}">
-      {% if live_trading_enabled %}ON - Buy alerts buy the ATM Call, Sell alerts buy the ATM Put (nearest monthly expiry), lots sized off your Upstox available funds. {% if live_entry_mode == "GTT" %}Entry + a trailing stop are combined into one GTT order at entry (GTT mode - see below).{% else %}A real -2% SL (Stop-Loss Limit) order is placed with Upstox at entry, so it protects the position even if this app is down.{% endif %}{% else %}OFF - paper trading only{% endif %}
+      {% if live_trading_enabled %}ON - Buy alerts buy the ATM Call, Sell alerts buy the ATM Put (nearest monthly expiry), lots sized off your Upstox available funds. {% if live_entry_mode == "GTT" and live_broker_stop_enabled %}Entry + a trailing stop are combined into one GTT order at entry (GTT mode - see below).{% elif live_broker_stop_enabled %}A real -2% SL (Stop-Loss Limit) order is placed with Upstox at entry, so it protects the position even if this app is down.{% else %}NO stop-loss order is placed (switched OFF in the box below) - only this app's exit rules close the position.{% endif %}{% else %}OFF - paper trading only{% endif %}
     </span>
   </div>
 
@@ -926,6 +935,26 @@
       const div = document.createElement("div");
       div.textContent = String(str);
       return div.innerHTML;
+    }
+
+    async function toggleLiveStop() {
+      const cb = document.getElementById("liveStopToggle");
+      const statusEl = document.getElementById("liveStopStatus");
+      const enabled = cb.checked;
+      if (!enabled && !confirm("Switch OFF the live stop-loss?\n\nNew live trades will have NO stop order at Upstox. If this app, the server or the network is down, or the exit rule never fires, a losing position stays open with no protection until you close it yourself.")) {
+        cb.checked = true; return;
+      }
+      try {
+        const res = await fetch("/api/paper-trading/live-stop-toggle", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+        });
+        const result = await res.json();
+        statusEl.textContent = result.live_broker_stop_enabled
+          ? "ON - every live fill gets a real -2% Stop-Loss Limit order at Upstox (strategies that are designed without one still get none)"
+          : "OFF - no stop-loss order is placed on live trades. Only the strategy's own exit rules, the trailing exit after +2%, the volume exit (if on) and the end-of-day exit close a live position, and all of them run inside this app. Applies to the next live trade.";
+      } catch (err) {
+        cb.checked = !enabled;
+      }
     }
 
     async function toggleVolumeRule(kind) {
