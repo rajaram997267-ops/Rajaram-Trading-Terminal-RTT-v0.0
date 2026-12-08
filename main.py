@@ -1647,6 +1647,42 @@ def _entry_daypace(sym: str, token: str, upto: str):
     return ratio, None
 
 
+_entry_dva_cache: dict = {}
+
+
+def _entry_day_vs_avg(sym: str, token: str, now_ist: datetime | None = None):
+    """(ratio, error) = the volume the stock has traded TODAY so far (completed 5-minute candles) divided by its average
+    WHOLE-DAY volume over the last ~10 sessions - the dashboard's 'Today / avg day' figure (day_volume.x_daily).
+    Unlike the 09:30 / 10:30 day-volume conditions this is not a fixed snapshot: it keeps growing through the day, so it
+    is read live at entry (cached for 60 s per stock to spare the Upstox quota)."""
+    now_ist = now_ist or (datetime.utcnow() + IST_OFFSET)
+    today = now_ist.strftime("%Y-%m-%d")
+    ck = (sym, today)
+    hit = _entry_dva_cache.get(ck)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1], None
+    key = get_instrument_key(sym)
+    if not key:
+        return None, "no instrument key"
+    try:
+        slots = _get_volume_history(key, token) or {}
+        raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5", token)
+    except Exception as e:
+        return None, f"day volume call failed ({type(e).__name__})"
+    avg_full = sum(sb["vol"] for sb in slots.values())
+    if avg_full <= 0:
+        return None, "average daily volume not available (no volume history)"
+    now_min = now_ist.hour * 60 + now_ist.minute
+    done = [c for c in raw if c[0][:10] == today and int(c[0][11:13]) * 60 + int(c[0][14:16]) + 5 <= now_min]
+    if not done:
+        return None, "no completed 5-minute candle today yet"
+    ratio = round(sum(float(c[5] or 0) for c in done) / avg_full, 2)
+    if len(_entry_dva_cache) > 800:
+        _entry_dva_cache.clear()
+    _entry_dva_cache[ck] = (time.time(), ratio)
+    return ratio, None
+
+
 ENTRY_RULE_DEFAULT = {
     "enabled": False,
     "alerts": [],                                     # alert names, any of; empty = any alert
@@ -1657,13 +1693,14 @@ ENTRY_RULE_DEFAULT = {
     "oi": {"on": False, "min": 0.0},                  # latest OI% > OI% at 09:15 by at least x points
     "dv0930": {"on": False, "min": 1.5},              # day volume at 09:30 vs usual >= x times
     "dv1030": {"on": False, "min": 1.5},              # day volume at 10:30 vs usual >= x times
+    "dvavg": {"on": False, "min": 1.0},               # day volume SO FAR vs the average whole-day volume >= x times
     "opt_volume": {"on": False, "min": 50.0},         # the option to be bought has traded >= x lots today
     "opt_active": {"on": False, "min": 5.0},          # ... and traded in >= x of the last 10 minutes
     "if_missing": "skip",                             # "skip" or "allow" when a reading is not available yet
 }
 _ENTRY_RULE_LIMITS = {"ratio": (0.0, 100.0), "share": (0.0, 100.0), "pressure": (0.0, 100.0),
                       "sector25": (0.0, 20.0), "oi": (0.0, 20.0), "opt_volume": (0.0, 100000.0), "opt_active": (0.0, 10.0),
-                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0)}
+                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0)}
 _entry_rule_log: list = []
 
 
@@ -1833,6 +1870,13 @@ def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: 
             else:
                 ok = v >= cfg[k]["min"]
                 (passed if ok else failed).append(f"day volume at {hhmm} {v}x " + ("meets" if ok else "is below") + f" {cfg[k]['min']:g}x")
+    if cfg["dvavg"]["on"]:
+        v, err = _entry_day_vs_avg(sym, token) if token else (None, "no Upstox token")
+        if err:
+            missing.append(err)
+        else:
+            ok = v >= cfg["dvavg"]["min"]
+            (passed if ok else failed).append(f"day volume so far {v}x the average daily volume " + ("meets" if ok else "is below") + f" {cfg['dvavg']['min']:g}x")
     liq_pair = None
     if cfg["opt_volume"]["on"] or cfg["opt_active"]["on"]:
         lots, active, _lbl, err = (_entry_option_liquidity(sym, category, price_val, token) if token
@@ -7803,6 +7847,7 @@ def _entry_bar_state() -> dict:
         rec("oi", "OI rising", "Latest open-interest % is above its 09:15 value. Known after 09:20."),
         rec("dv0930", f"Day vol 09:30 \u2265 {cfg['dv0930']['min']:g}\u00d7", "Day volume so far vs usual by 09:30. Known after 09:32 - earlier alerts are skipped by default."),
         rec("dv1030", f"Day vol 10:30 \u2265 {cfg['dv1030']['min']:g}\u00d7", "Day volume so far vs usual by 10:30. Known after 10:32 - every alert before then is skipped by default."),
+        rec("dvavg", f"Day vol \u2265 {cfg['dvavg']['min']:g}\u00d7 avg day", "Volume traded so far today vs the stock's average WHOLE-DAY volume (the dashboard's 'Today / avg day'). Read live at entry; it grows through the day, so early alerts rarely pass a high number."),
         rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
         rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),
     ]
