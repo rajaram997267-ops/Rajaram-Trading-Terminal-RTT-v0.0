@@ -7760,6 +7760,71 @@ def api_volume_entry_log():
     })
 
 
+def _entry_bar_state() -> dict:
+    """Everything the Entry recipes bar (top of Dashboard / Low Volume) shows: the real state of the gates in Settings."""
+    cfg = get_entry_rule()
+    sf_on, mode = get_sector_filter_enabled(), get_sector_filter_mode()
+    flow_n = _flow_cfg()["top_n"]
+
+    def rec(key, label, tip):
+        return {"key": key, "group": "recipe", "label": label, "on": bool(cfg[key]["on"]), "tip": tip}
+    items = [
+        {"key": "vol_strong", "group": "gate", "label": "Volume Strong", "on": get_volume_entry_enabled(),
+         "tip": "Volume entry rule: only open a trade when the stock's directional volume reads Strong at that moment."},
+        {"key": "sector_pct", "group": "gate", "label": f"Sector top-{get_sector_filter_top_n()} % change",
+         "on": sf_on and mode in ("pct", "both"),
+         "tip": "Sector filter: a Buy needs a top-performing sector, a Sell a bottom-performing one (by % change)."},
+        {"key": "sector_flow", "group": "gate", "label": f"Sector net flow (top {flow_n})",
+         "on": sf_on and mode in ("flow", "both"),
+         "tip": "Sector filter by net flow of the first two candles: a Buy needs a Flow IN sector, a Sell a Flow OUT sector (which side it applies to: Settings). Waits until 09:26."},
+        rec("ratio", f"9:15 volume \u2265 {cfg['ratio']['min']:g}\u00d7", "9:15 candle volume vs usual. Known after 09:20; earlier alerts are skipped unless Settings says to allow when a reading is missing."),
+        rec("share", f"Buy/Sell share \u2265 {cfg['share']['min']:g}%", "Share of the 9:15 candle's volume that was buying (Buy) / selling (Sell). Known after 09:20."),
+        rec("pressure", f"Pressure \u2265 {cfg['pressure']['min']:g}\u00d7", "9:15 directional pressure vs its average. Known after 09:20."),
+        rec("sector25", f"Sector % with alert \u2265 {cfg['sector25']['min']:g}%", "Sector % at 09:25 moving WITH the alert by at least this much. Known after 09:26."),
+        rec("oi", "OI rising", "Latest open-interest % is above its 09:15 value. Known after 09:20."),
+        rec("dv0930", f"Day vol 09:30 \u2265 {cfg['dv0930']['min']:g}\u00d7", "Day volume so far vs usual by 09:30. Known after 09:32 - earlier alerts are skipped by default."),
+        rec("dv1030", f"Day vol 10:30 \u2265 {cfg['dv1030']['min']:g}\u00d7", "Day volume so far vs usual by 10:30. Known after 10:32 - every alert before then is skipped by default."),
+        rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
+        rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),
+    ]
+    return {"status": "ok", "master": cfg["enabled"], "items": items, "live": get_live_trading_enabled()}
+
+
+@app.route("/api/entry-bar", methods=["GET", "POST"])
+def api_entry_bar():
+    """GET: state of the entry gates for the Entry recipes bar. POST {key, on}: switches one of them. Uses the same
+    stored settings as the Settings page (volume_entry_enabled, entry_rule, sector filter), nothing new is stored."""
+    try:
+        if request.method == "POST":
+            d = request.get_json(silent=True) or {}
+            key, on = d.get("key"), bool(d.get("on"))
+            if key == "vol_strong":
+                set_setting("volume_entry_enabled", "true" if on else "false")
+            elif key == "master" or key in _ENTRY_RULE_LIMITS:
+                cfg = get_entry_rule()
+                if key == "master":
+                    cfg["enabled"] = on
+                else:
+                    cfg[key]["on"] = on
+                    if on:
+                        cfg["enabled"] = True        # ticking a condition makes the recipe active
+                set_setting("entry_rule", json.dumps(cfg, separators=(",", ":")))
+            elif key in ("sector_pct", "sector_flow"):
+                mode = get_sector_filter_mode() if get_sector_filter_enabled() else "none"
+                pct_on = mode in ("pct", "both") if key != "sector_pct" else on
+                flow_on = mode in ("flow", "both") if key != "sector_flow" else on
+                if not pct_on and not flow_on:
+                    set_setting("sector_filter_enabled", "false")
+                else:
+                    set_setting("sector_filter_enabled", "true")
+                    set_setting("sector_filter_mode", "both" if (pct_on and flow_on) else ("pct" if pct_on else "flow"))
+            else:
+                return jsonify({"status": "error", "message": "unknown key"}), 400
+        return jsonify(_entry_bar_state())
+    except (psycopg2.Error, RuntimeError):
+        return jsonify({"status": "error", "message": "database unavailable"}), 503
+
+
 @app.route("/api/paper-trading/volume-entry-toggle", methods=["POST"])
 def paper_trading_volume_entry_toggle():
     enabled = bool((request.get_json(silent=True) or {}).get("enabled"))
