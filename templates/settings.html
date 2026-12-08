@@ -1055,6 +1055,8 @@
         opts: [1, 1.25, 1.5, 2, 3, 5], fmt: v => v + "\u00d7" },
       { key: "dv1030", name: "Day volume at 10:30", hint: "Volume from 09:15 to 10:30 vs its usual by 10:30. Known after 10:32; earlier alerts follow the missing-reading choice", unit: "x",
         opts: [1, 1.25, 1.5, 2, 3, 5], fmt: v => v + "\u00d7" },
+      { key: "dvavg", name: "Day volume above average daily volume", hint: "Volume traded so far today vs the stock's average whole-day volume (the dashboard's Today / avg day). Read live at entry. It grows through the day, so early alerts rarely reach a high number", unit: "x",
+        opts: [0.5, 1, 1.5, 2, 3, 5, 10], fmt: v => v + "\u00d7" },
       { key: "opt_volume", name: "Option liquidity: contracts traded today", hint: "Lots traded today in the option this alert would buy (skips contracts nobody trades)", unit: "lots",
         opts: [10, 25, 50, 100, 250, 500, 1000], fmt: v => v + " lots" },
       { key: "opt_active", name: "Option liquidity: active minutes", hint: "Minutes with trades in that option during the last 10 minutes", unit: "min",
