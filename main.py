@@ -1001,6 +1001,14 @@ def get_paper_closed_summary() -> dict:
     }
 
 
+def get_live_broker_stop_enabled() -> bool:
+    """Whether a live position gets the real -2% Stop-Loss Limit order at the broker when it fills (and when a late fill
+    price is recovered). ON by default - the app never removes that safety net unless this is switched OFF in Settings.
+    OFF = no stop order is placed at all; the position is then closed only by the chosen strategy's own software exits,
+    the volume exit if enabled, the trailing exit after +2%, or the end-of-day auto-exit."""
+    return get_setting("live_broker_stop_enabled", "true") != "false"
+
+
 def get_live_trading_enabled() -> bool:
     """Master safety switch for placing real orders on Upstox. Defaults to
     OFF - live orders only fire once this is explicitly turned on via
@@ -2210,7 +2218,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE"):
+                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -2358,7 +2366,12 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                 live_sl_order_id = None
                                 live_sl_trigger_price = None
                                 sl_note = None
-                                if entry_strategy == "RSI_MOMENTUM":
+                                if not get_live_broker_stop_enabled():
+                                    sl_note = (
+                                        "Live stop-loss switch is OFF (Settings): no broker-side stop placed, by choice. "
+                                        "Only this app's exit rules close this position - no safety net if the app goes down."
+                                    )
+                                elif entry_strategy == "RSI_MOMENTUM":
                                     sl_note = (
                                         "RSI Momentum Exit: no broker-side stop placed by design (matches "
                                         "paper exactly, per your choice) - the RSI/EMA check is the only "
@@ -10140,12 +10153,18 @@ def _run_paper_trade_check_impl() -> dict:
                     retry_sl_trigger_price = round(retry_fill * 0.98, 1)
                     retry_sl_limit_price = round(retry_fill * 0.96, 1)
                     retry_sl_note = None
-                    sl_result = place_live_order(
-                        trade["live_instrument_key"], "SELL", trade["live_quantity"] or 1, access_token,
-                        order_type="SL", trigger_price=retry_sl_trigger_price, price=retry_sl_limit_price,
-                    )
+                    if not get_live_broker_stop_enabled() or strategy == "VOL_FADE":
+                        sl_result = {"ok": False, "skipped": True}
+                    else:
+                        sl_result = place_live_order(
+                            trade["live_instrument_key"], "SELL", trade["live_quantity"] or 1, access_token,
+                            order_type="SL", trigger_price=retry_sl_trigger_price, price=retry_sl_limit_price,
+                        )
                     if sl_result["ok"]:
                         retry_sl_order_id = sl_result["order_id"]
+                    elif sl_result.get("skipped"):
+                        retry_sl_trigger_price = None
+                        retry_sl_note = "Fill price recovered; no broker stop placed (stop-loss switched OFF / strategy has none)."
                     else:
                         retry_sl_note = f"Fill price recovered but broker SL stop failed to place: {sl_result['error']}"
                     with get_db() as conn:
@@ -12650,6 +12669,8 @@ def strategy_live_planned_risk_pct(entry_strategy: str | None) -> float | None:
     real broker-side risk (see NO_BROKER_STOP_STRATEGIES_LIVE) - stored
     separately (live_planned_risk_pct) since live and paper can have
     different real risk under the identical strategy label."""
+    if not get_live_broker_stop_enabled():
+        return None
     return None if entry_strategy in NO_BROKER_STOP_STRATEGIES_LIVE else LIVE_HARD_STOP_PCT
 
 
@@ -16381,6 +16402,7 @@ def settings_page():
         token_saved=token_saved,
         capital=capital,
         live_trading_enabled=get_live_trading_enabled(),
+        live_broker_stop_enabled=get_live_broker_stop_enabled(),
         exit_strategy=get_exit_strategy(),
         strategy_descriptions={**STRATEGY_DESCRIPTIONS, get_exit_strategy(): STRATEGY_DESCRIPTIONS.get(get_exit_strategy()) or _lab_description(get_exit_strategy())},
         lab_label=(_lab_rule_by_id(get_exit_strategy()) or {}).get("name", ""),
@@ -16677,6 +16699,16 @@ def paper_trading_capital_adjust():
         )
         conn.commit()
     return jsonify({"status": "ok", "amount": amount, "current_capital": round(get_current_capital(), 2)})
+
+
+@app.route("/api/paper-trading/live-stop-toggle", methods=["POST"])
+def paper_trading_live_stop_toggle():
+    """ON (default): every live fill gets a real -2% broker stop. OFF: none is placed. Applies to the NEXT live trade;
+    a stop already resting at the broker for an open position is left as it is."""
+    data = request.get_json(silent=True) or {}
+    enabled = bool(data.get("enabled"))
+    set_setting("live_broker_stop_enabled", "true" if enabled else "false")
+    return jsonify({"status": "ok", "live_broker_stop_enabled": enabled})
 
 
 @app.route("/api/paper-trading/live-toggle", methods=["POST"])
