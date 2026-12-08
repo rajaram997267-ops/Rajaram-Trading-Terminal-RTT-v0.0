@@ -1,0 +1,58 @@
+{# Entry recipes bar: one-click ticks for the entry gates, shown at the top of the Dashboard and Low Volume pages.
+   The ticks are the SAME switches as Settings (Volume entry rule, Entry rule recipe, Sector filter) - a tick here
+   changes the real gate for every new trade, paper and live. Values (the numbers) are edited in Settings. #}
+<style>
+  .eb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: -8px 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+  .eb .eb-title { font-weight: 700; margin-right: 2px; }
+  .eb .eb-sep { width: 1px; align-self: stretch; background: var(--border); margin: 0 4px; }
+  .eb .eb-live { font-size: 10px; font-weight: 700; color: #fff; background: #c62839; border-radius: 8px; padding: 1px 7px; }
+  .eb .eb-chip { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; padding: 3px 9px; border-radius: 14px; border: 1px solid var(--border); color: var(--muted); background: transparent; white-space: nowrap; }
+  .eb .eb-chip:hover { border-color: var(--muted); }
+  .eb .eb-chip .eb-box { display: inline-block; width: 12px; height: 12px; border: 1px solid var(--muted); border-radius: 3px; line-height: 10px; text-align: center; font-size: 10px; color: transparent; }
+  .eb .eb-chip.on { color: var(--text); border-color: #0a6b3f; background: rgba(10,107,63,.18); }
+  .eb .eb-chip.on .eb-box { background: #0a6b3f; border-color: #0a6b3f; color: #fff; }
+  .eb .eb-chip.dim { opacity: .55; }
+  .eb .eb-chip.busy { pointer-events: none; opacity: .5; }
+  .eb .eb-master.on { border-color: #ffb800; background: rgba(255,184,0,.14); }
+  .eb .eb-master.on .eb-box { background: #ffb800; border-color: #ffb800; }
+  .eb a.eb-edit { color: var(--muted); font-size: 11px; margin-left: auto; text-decoration: underline; }
+</style>
+<div class="eb" id="entryBar" title="These ticks are the real entry gates from Settings. A tick changes the gate for every new trade (paper and live).">Loading entry recipes...</div>
+<script>
+  (function () {
+    const bar = document.getElementById("entryBar");
+    let state = null, busy = false;
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    function chip(it, extra) {
+      return '<span class="eb-chip ' + (it.on ? "on" : "") + (extra || "") + '" data-key="' + it.key + '" title="' + esc(it.tip || "") + '"><span class="eb-box">&#10003;</span>' + esc(it.label) + "</span>";
+    }
+    function render() {
+      if (!state) return;
+      const gates = state.items.filter(i => i.group === "gate"), recipe = state.items.filter(i => i.group === "recipe");
+      bar.innerHTML = '<span class="eb-title">Entry recipes</span>' + (state.live ? '<span class="eb-live" title="Live trading is ON - these gates apply to real orders">LIVE ON</span>' : "") +
+        gates.map(i => chip(i)).join("") +
+        '<span class="eb-sep"></span>' +
+        chip({ key: "master", label: "Recipe " + (state.master ? "ON" : "OFF"), on: state.master, tip: "Master switch of the Entry rule recipe (the ticks to the right). Ticking one of them switches it ON." }, " eb-master") +
+        recipe.map(i => chip(i, state.master ? "" : " dim")).join("") +
+        '<a class="eb-edit" href="/settings" title="Change the numbers (minimums, alert names, what to do when a reading is missing)">edit values</a>';
+    }
+    async function load() {
+      try { const r = await fetch("/api/entry-bar"); if (r.ok) { state = await r.json(); render(); } } catch (e) { /* keep what is shown */ }
+    }
+    bar.addEventListener("click", async ev => {
+      const el = ev.target.closest(".eb-chip");
+      if (!el || busy || !state) return;
+      const key = el.dataset.key;
+      const cur = key === "master" ? state.master : (state.items.find(i => i.key === key) || {}).on;
+      const lbl = el.textContent.replace("\u2713", "").trim();
+      if (state.live && !confirm("Live trading is ON. " + (cur ? "Switch OFF" : "Switch ON") + " \"" + lbl + "\" for every new trade, including real orders?")) return;
+      busy = true; el.classList.add("busy");
+      try {
+        const r = await fetch("/api/entry-bar", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: key, on: !cur }) });
+        if (r.ok) state = await r.json();
+      } catch (e) { /* state unchanged */ }
+      busy = false; render();
+    });
+    load(); setInterval(load, 30000);
+  })();
+</script>

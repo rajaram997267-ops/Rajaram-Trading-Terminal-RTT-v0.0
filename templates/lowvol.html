@@ -599,6 +599,8 @@
     <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
   </div>
 
+  {% include "_entry_bar.html" %}
+
   <div class="main-content" style="padding-top:12px;">
     <div id="rangeBox" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px; font-size:13px;">
       <div style="font-weight:600;">Nifty range <span style="font-weight:400; color:var(--muted);">(India VIX &divide; 16 = expected one-day move, about 1 standard deviation)</span></div>
