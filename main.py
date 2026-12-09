@@ -5921,6 +5921,179 @@ def export_settings_csv():
     return _csv_response(out, f"RTT-settings-{(datetime.utcnow() + IST_OFFSET).strftime('%Y-%m-%d')}.csv")
 
 
+# ---------------------------------------------------------------------------
+# Previous-day inside-bar BACKTEST (Market EYE). For every Buy / Sell alert stock-day of the last N trading days: was
+# the previous day an inside bar, did the day break its level (high for Buy, low for Sell), was the day's volume at or
+# above the average, and how did the stock close. The control group is the same break of an ORDINARY previous day's
+# high / low - the fair comparison, because "broke the level" is partly just what a rising stock does.
+# Uses one daily-candle download per alerted stock (background thread) plus the stored alerts and paper trades.
+# ---------------------------------------------------------------------------
+IB_BT_GROUPS = [
+    ("all", "All alerts"),
+    ("noib", "No inside bar yesterday"),
+    ("noib_broke", "No inside bar - broke yesterday's high / low (control)"),
+    ("noib_broke_vol", "No inside bar - broke it + day volume \u2265 average (control)"),
+    ("ib", "Inside bar yesterday"),
+    ("ib_nobreak", "Inside bar - its level NOT broken"),
+    ("ib_broke", "Inside bar - broke its high / low"),
+    ("ib_broke_vol", "Inside bar - broke it + day volume \u2265 average"),
+]
+
+
+def _ib_bt_calc(daily_by_sym: dict, alerts_by_date: dict, trades: list, vol_n: int = 10) -> dict:
+    """daily_by_sym: {symbol: raw daily candles}; alerts_by_date: {date: [(symbol, 'Buy'|'Sell')]}; trades: [{d, sym, cat,
+    pnl, pnl_pct}]. Pure function."""
+    prepared = {}
+    for sym, raw in daily_by_sym.items():
+        prepared[sym] = sorted(({"d": c[0][:10], "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)}
+                                for c in raw), key=lambda r: r["d"])
+    items, by_key = [], {}
+    for d, alerts in alerts_by_date.items():
+        seen = set()
+        for sym, cat in alerts:
+            if cat not in ("Buy", "Sell") or (sym, cat) in seen or sym not in prepared:
+                continue
+            seen.add((sym, cat))
+            cs = prepared[sym]
+            info = _daily_ib_calc(daily_by_sym[sym], d)
+            day = next((c for c in cs if c["d"] == d), None)
+            prev = [c for c in cs if c["d"] < d]
+            if not info or not day or not prev or prev[-1]["d"] != info["date"] or prev[-1]["c"] <= 0:
+                continue
+            pc = prev[-1]["c"]
+            buy = cat == "Buy"
+            sign = 1.0 if buy else -1.0
+            level = info["ib_high"] if buy else info["ib_low"]
+            vols = [c["v"] for c in prev[-vol_n:]]
+            avg = sum(vols) / len(vols) if len(vols) >= 5 else None
+            broke = (day["h"] > level) if buy else (day["l"] < level)
+            it = {"d": d, "sym": sym, "cat": cat, "is_ib": info["is_ib"], "broke": broke,
+                  "vol_ok": (avg is not None and avg > 0 and day["v"] >= avg),
+                  "dir_pct": (day["c"] / pc - 1.0) * 100.0 * sign,
+                  "best_pct": ((day["h"] / pc - 1.0) if buy else (1.0 - day["l"] / pc)) * 100.0,
+                  "beyond": (day["c"] - level) / level * 100.0 * sign if level else None}
+            items.append(it)
+            by_key[(d, sym, cat)] = it
+    preds = {
+        "all": lambda r: True,
+        "noib": lambda r: not r["is_ib"],
+        "noib_broke": lambda r: not r["is_ib"] and r["broke"],
+        "noib_broke_vol": lambda r: not r["is_ib"] and r["broke"] and r["vol_ok"],
+        "ib": lambda r: r["is_ib"],
+        "ib_nobreak": lambda r: r["is_ib"] and not r["broke"],
+        "ib_broke": lambda r: r["is_ib"] and r["broke"],
+        "ib_broke_vol": lambda r: r["is_ib"] and r["broke"] and r["vol_ok"],
+    }
+
+    def avg_of(rows, k):
+        v = [r[k] for r in rows if r.get(k) is not None]
+        return round(sum(v) / len(v), 2) if v else None
+
+    def agg(rows, broke_group):
+        n = len(rows)
+        out = {"n": n, "avg_dir_pct": avg_of(rows, "dir_pct"), "avg_best_pct": avg_of(rows, "best_pct"),
+               "up_pct": round(sum(1 for r in rows if r["dir_pct"] > 0) / n * 100, 1) if n else None}
+        if broke_group:
+            held = [r for r in rows if r.get("beyond") is not None]
+            out["hold_pct"] = round(sum(1 for r in held if r["beyond"] > 0) / len(held) * 100, 1) if held else None
+            out["avg_beyond"] = avg_of(rows, "beyond")
+        return out
+
+    def agg_trades(rows):
+        n = len(rows)
+        pc_ = [r["pnl_pct"] for r in rows if r.get("pnl_pct") is not None]
+        return {"n": n, "win_pct": round(sum(1 for r in rows if (r["pnl"] or 0) > 0) / n * 100, 1) if n else None,
+                "avg_pnl_pct": round(sum(pc_) / len(pc_), 2) if pc_ else None,
+                "total_pnl": round(sum((r["pnl"] or 0) for r in rows), 0) if n else 0}
+
+    trade_rows = []
+    for t in trades:
+        it = by_key.get((t["d"], t["sym"], t["cat"]))
+        if it:
+            trade_rows.append({**t, "it": it})
+    groups = []
+    for key, label in IB_BT_GROUPS:
+        g = {"key": key, "label": label}
+        for side in ("All", "Buy", "Sell"):
+            sel = [r for r in items if (side == "All" or r["cat"] == side) and preds[key](r)]
+            tsel = [t for t in trade_rows if (side == "All" or t["cat"] == side) and preds[key](t["it"])]
+            g[side] = {"alerts": agg(sel, key in ("noib_broke", "noib_broke_vol", "ib_broke", "ib_broke_vol")),
+                       "trades": agg_trades(tsel)}
+        groups.append(g)
+    return {"groups": groups, "alerts": len(items), "trades": len(trade_rows), "days": len({r["d"] for r in items})}
+
+
+_ib_bt: dict = {}
+_ib_bt_lock = threading.Lock()
+
+
+def _ib_bt_worker(days: int, token: str) -> None:
+    st = _ib_bt[days]
+    try:
+        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
+        dates = []
+        while len(dates) < days:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+        alerts_by_date = {dd: [((a.get("symbol") or "").strip().upper(), categorize(a)) for a in _alerts_for_ist_date(dd)] for dd in dates}
+        lo_t = (datetime.strptime(min(dates), "%Y-%m-%d") - IST_OFFSET).isoformat()
+        hi_t = (datetime.strptime(max(dates), "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+        with get_db() as conn:
+            trows = conn.execute("SELECT symbol, direction, entry_time, pnl, pnl_pct FROM paper_trades "
+                                 "WHERE pnl IS NOT NULL AND entry_time >= ? AND entry_time < ?", (lo_t, hi_t)).fetchall()
+        trades = []
+        for r in trows:
+            try:
+                td = (datetime.fromisoformat(r["entry_time"]) + IST_OFFSET).strftime("%Y-%m-%d")
+            except (TypeError, ValueError):
+                continue
+            if r["direction"] in ("Buy", "Sell"):
+                trades.append({"d": td, "sym": (r["symbol"] or "").strip().upper(), "cat": r["direction"],
+                               "pnl": r["pnl"], "pnl_pct": r["pnl_pct"]})
+        syms = sorted({s_ for al in alerts_by_date.values() for s_, c_ in al if s_ and c_ in ("Buy", "Sell")})
+        st["total"] = len(syms)
+        frm = (datetime.strptime(min(dates), "%Y-%m-%d") - timedelta(days=25)).strftime("%Y-%m-%d")
+        daily: dict = {}
+        for sym in syms:
+            key = get_instrument_key(sym)
+            if key:
+                try:
+                    daily[sym] = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{max(dates)}/{frm}", token) or []
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            st["done"] += 1
+        st["result"] = _ib_bt_calc(daily, alerts_by_date, trades)
+        st["state"] = "done"
+    except Exception as e:
+        st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
+    finally:
+        st["finished"] = time.time()
+
+
+@app.route("/api/ib-backtest")
+def api_ib_backtest():
+    """?days=N (5-60, default 20) [&refresh=1] -> {state: running|done|error, done, total, result}. The daily candles are
+    downloaded in a background thread (one call per alerted stock), so the page polls this until state is done."""
+    try:
+        days = max(5, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        days = 20
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved"}), 400
+    with _ib_bt_lock:
+        st = _ib_bt.get(days)
+        stale = (st is None or (st["state"] == "running" and time.time() - st["started"] > 900)
+                 or (st["state"] != "running" and (request.args.get("refresh") or time.time() - (st.get("finished") or 0) > 1800)))
+        if stale:
+            st = _ib_bt[days] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
+            threading.Thread(target=_ib_bt_worker, args=(days, token), daemon=True, name="ib-backtest").start()
+        out = {k: v for k, v in st.items() if k not in ("started", "finished")}
+    return jsonify(out)
+
+
 @app.route("/api/flow-leaders")
 def api_flow_leaders():
     """?date=YYYY-MM-DD -> the flow-IN / flow-OUT leader sectors and their F&O stocks, each with its % change
