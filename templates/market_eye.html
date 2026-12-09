@@ -97,6 +97,14 @@
     <span id="gbStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="gbOut"></div>
 
+  <h3>Previous-day inside bar &mdash; did it work? <span class="fam">(backtest)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">For every Buy / Sell alert of the last trading days: was the <b>previous day an inside bar</b>, did the day <b>break its high (Buy) / low (Sell)</b>, was the day's volume at or above the average, and how did the stock finish. The <b>control rows</b> do the same for an ordinary break of yesterday's high / low, so you can see whether the inside bar adds anything beyond a normal breakout. <b>Alerts</b> = every alerted stock-day; <b>Trades</b> = your closed paper trades on those stock-days. Read the numbers with these limits in mind: day % and "closed in direction" start from the previous close, so they include the move before the alert; "day volume" here is the <i>whole day's</i> volume vs the 10-day average (the live badge uses volume so far); and a break is detected from the day's high, so those rows lean positive by construction &mdash; compare them with the control rows, not with zero.</div>
+  <div class="ctl">Last <select id="ibDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
+    &nbsp; Show <select id="ibSide" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select>
+    <button id="ibRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
+    <span id="ibStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="ibOut"></div>
+
   <h3>Change in Open Interest (OI)</h3>
   <div class="sub" style="margin-bottom:8px;">Nearest stock future of each stock that had a Buy or Sell alert on the date. Today = live from Upstox; earlier days = the ~09:26 snapshot logged each morning (it cannot be backfilled, so days before logging started stay empty). Same idea as NSE's OI Spurts page, built from Upstox data because NSE blocks cloud servers.</div>
   <div class="wrap"><table><thead><tr>
@@ -235,6 +243,40 @@
       } catch (e) { $("flhStatus").textContent = "Could not load the history."; }
     }
     document.addEventListener("DOMContentLoaded", () => { $("flhRun").onclick = runFlowHistory; });
+
+    // ---------- Previous-day inside-bar backtest ----------
+    let ibLast = null, ibTimer = null;
+    function ibRender() {
+      if (!ibLast) return;
+      const side = $("ibSide").value;
+      const f = (v, suf) => v == null ? '<span class="mut">-</span>' : v + (suf || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const money = v => v == null ? "-" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString("en-IN");
+      const rows = ibLast.groups.map(g => {
+        const a = g[side].alerts, t = g[side].trades;
+        const ctl = g.key.indexOf("noib_broke") === 0;
+        return '<tr' + (g.key.indexOf("ib_broke") === 0 ? ' style="background:rgba(10,107,63,.10)"' : "") + "><td><b>" + esc(g.label) + "</b></td><td>" + a.n + "</td>" +
+          '<td class="' + cls(a.avg_dir_pct) + '">' + f(a.avg_dir_pct, "%") + "</td><td>" + f(a.up_pct, "%") + "</td><td>" + f(a.avg_best_pct, "%") + "</td>" +
+          "<td>" + (a.hold_pct === undefined ? '<span class="mut">-</span>' : f(a.hold_pct, "%") + ' <span class="mut">(' + f(a.avg_beyond, "%") + ")</span>") + "</td>" +
+          "<td>" + t.n + "</td><td>" + f(t.win_pct, "%") + '</td><td class="' + cls(t.avg_pnl_pct) + '">' + f(t.avg_pnl_pct, "%") + '</td><td class="' + cls(t.total_pnl) + '">' + money(t.total_pnl) + "</td></tr>";
+      }).join("");
+      $("ibOut").innerHTML = '<div class="wrap"><table><thead><tr><th>Group</th><th>Alerts</th><th>Avg day % in direction</th><th>Closed in direction</th><th>Avg best swing %</th><th>Closed beyond the level (avg %)</th><th>Trades</th><th>Win rate</th><th>Avg P&amp;L %</th><th>Total P&amp;L (&#8377;)</th></tr></thead><tbody>' + rows + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:6px;">Green rows = inside bar + break. Compare each with its control row two lines above. Best swing = the day\'s high (Buy) / low (Sell) from the previous close. A row with only a handful of alerts is noise &mdash; wait for more days.</div>';
+    }
+    async function ibPoll() {
+      clearTimeout(ibTimer);
+      try {
+        const d = await (await fetch("/api/ib-backtest?days=" + $("ibDays").value + (ibForce ? "&refresh=1" : ""))).json();
+        ibForce = false;
+        if (d.error) { $("ibStatus").textContent = d.error; return; }
+        if (d.state === "running") { $("ibStatus").textContent = "Downloading daily candles: " + d.done + " of " + (d.total || "?") + " stocks..."; ibTimer = setTimeout(ibPoll, 2000); return; }
+        if (d.state === "error") { $("ibStatus").textContent = "Failed: " + d.error; return; }
+        ibLast = d.result; ibRender();
+        $("ibStatus").textContent = d.result.days + " day(s), " + d.result.alerts + " alert stock-days, " + d.result.trades + " closed paper trades.";
+      } catch (e) { $("ibStatus").textContent = "Could not load the backtest."; }
+    }
+    let ibForce = false;
+    document.addEventListener("DOMContentLoaded", () => { $("ibRun").onclick = () => { ibForce = false; ibPoll(); }; $("ibSide").onchange = ibRender; });
 
     // ---------- Gate comparison backtest ----------
     let gbLast = null;
