@@ -1,0 +1,64 @@
+{# CSV button (top right of every page). Pages with tables: downloads every visible table on the page as sections of one
+   CSV. Dashboard / Low Volume / Settings: downloads the full server-side data file instead (every field, not just what is
+   drawn). Paper Trading / Live Trading / Stats also get a "Trades" button with the complete trade records. #}
+<style>
+  #csvBar { position: fixed; top: 6px; right: 150px; z-index: 50; display: flex; gap: 6px; }
+  #csvBar a, #csvBar button { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border, #2a3140); background: var(--panel, #11161f); color: var(--text, #d8dee9); cursor: pointer; text-decoration: none; }
+  #csvBar a:hover, #csvBar button:hover { border-color: var(--green, #00c896); }
+</style>
+<div id="csvBar"></div>
+<script>
+  (function () {
+    const bar = document.getElementById("csvBar");
+    const path = location.pathname.replace(/\/+$/, "") || "/";
+    const stamp = () => new Date().toISOString().slice(0, 16).replace("T", "-").replace(":", "");
+    const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+    function clean(el) { return el.innerText.replace(/\s+/g, " ").trim(); }
+    function title(t) {
+      let n = t.closest(".wrap, .card, section, div") || t;
+      for (let i = 0; i < 6 && n; i++, n = n.parentElement) {
+        let p = n.previousElementSibling;
+        for (let j = 0; j < 4 && p; j++, p = p.previousElementSibling) {
+          if (/^H[1-4]$/.test(p.tagName)) return clean(p);
+          const h = p.querySelector && p.querySelector("h1,h2,h3,h4");
+          if (h) return clean(h);
+        }
+      }
+      return "";
+    }
+    function tablesCsv() {
+      const parts = [];
+      document.querySelectorAll("table").forEach((t, i) => {
+        if (!t.offsetParent) return;                       // skip tables that are hidden
+        const rows = Array.from(t.querySelectorAll("tr")).filter(r => r.offsetParent);
+        if (rows.length < 2) return;
+        parts.push("# " + (title(t) || "Table " + (i + 1)));
+        rows.forEach(r => parts.push(Array.from(r.children).map(c => q(clean(c))).join(",")));
+        parts.push("");
+      });
+      return parts.join("\r\n");
+    }
+    function download(name, text) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }));
+      a.download = name; document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    }
+    function link(label, href, tip) { const a = document.createElement("a"); a.textContent = label; a.href = href; a.title = tip; bar.appendChild(a); }
+    const dateSel = () => { const d = document.querySelector('input[type="date"]'); return d && d.value ? d.value : ""; };
+    const page = path === "/" ? "dashboard" : path.slice(1).replace(/[^a-z0-9-]/gi, "-");
+    if (path === "/") {
+      const a = document.createElement("a"); a.textContent = "\u2B07 CSV"; a.href = "#"; a.title = "Download every field of today's Dashboard rows (or the date picked)";
+      a.onclick = e => { e.preventDefault(); location.href = "/export/alerts.csv" + (dateSel() ? "?date=" + dateSel() : ""); }; bar.appendChild(a);
+    } else if (path === "/low-volume") {
+      link("\u2B07 CSV", "/export/lowvol.csv", "Download every field of the Low Volume rows");
+    } else if (path === "/settings") {
+      link("\u2B07 CSV", "/export/settings.csv", "Download all Settings values (tokens and secrets are never included)");
+    } else {
+      const b = document.createElement("button"); b.textContent = "\u2B07 CSV"; b.title = "Download every table currently shown on this page";
+      b.onclick = () => { const t = tablesCsv(); if (!t) { alert("No table with data is showing on this page yet."); return; } download("RTT-" + page + "-" + stamp() + ".csv", t); };
+      bar.appendChild(b);
+    }
+    if (["/paper-trading", "/live-trading", "/stats"].includes(path)) link("\u2B07 Trades", "/export/trades.csv", "Download every trade with all recorded columns");
+  })();
+</script>

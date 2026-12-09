@@ -726,5 +726,6 @@
     // trigger exit checks, and it pauses while the tab is hidden.
     setInterval(() => { if (!document.hidden) refreshTrades(); }, 15000);
   </script>
+  {% include "_csv_export.html" %}
 </body>
 </html>
