@@ -225,6 +225,10 @@
     .flow-chip.in { background: #0a6b3f; border-color: #0a6b3f; }
     .flow-chip.out { background: #c62839; border-color: #c62839; }
     .flow-chip.warn { box-shadow: 0 0 0 2px #ffb800; }
+    .ib-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; background: #0d47a1; border: 1px solid #1565c0; }
+    .ib-chip.brk.up { background: #0a6b3f; border-color: #0a6b3f; }
+    .ib-chip.brk.dn { background: #c62839; border-color: #c62839; }
+    .ib-chip.brk.weak { opacity: .65; }
     .sec-chip.neg { color: #ff5370; }
     .row-top .sym {
       font-size: 14px;
@@ -655,6 +659,27 @@
       return `<span class="sec-chip${cls}" title="${escapeHtml(tip)}">${escapeHtml(a.sector)}${has ? " " + (p > 0 ? "+" : "") + Number(p).toFixed(2) + "%" : ""}</span>`;
     }
 
+    // DAILY inside bar of the previous trading day (blue). Turns green (Buy) / red (Sell) when today's price has broken the
+    // inside bar's high (Buy) / low (Sell); "+vol" = day volume is already at or above the average daily volume.
+    function dailyIbChipHtml(a) {
+      const d = a && a.daily_ib;
+      if (!d || !d.is_ib) return "";
+      const buy = a.category === "Buy";
+      const fmt = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+      const lvl = buy ? d.ib_high : d.ib_low;
+      const day = d.date ? d.date.slice(8, 10) + "-" + d.date.slice(5, 7) : "";
+      let tip = "Previous trading day (" + day + ") was a DAILY inside bar: high " + fmt(d.ib_high) + ", low " + fmt(d.ib_low) +
+        ", inside the day before's range " + fmt(d.mother_low) + " - " + fmt(d.mother_high) + ". The setup: a break " + (buy ? "above " : "below ") + fmt(lvl) + " with day volume above the average.";
+      let cls = "ib-chip", txt = "&#9635; Daily IB";
+      if (d.broke) {
+        cls += " brk " + (buy ? "up" : "dn") + (d.vol_ok ? "" : " weak");
+        txt = "&#9635; IB break " + (buy ? "&#9650;" : "&#9660;") + (d.vol_ok ? " +vol" : "");
+        tip += " It HAS broken " + fmt(lvl) + (d.vol_x !== null && d.vol_x !== undefined ? (d.vol_ok ? " with day volume at " : " but day volume is only ") + d.vol_x + "x the average daily volume" : "") +
+          (d.holding === false ? "; price is back inside the bar now" : "") + ".";
+      }
+      return `<span class="${cls}" title="${escapeHtml(tip)}">${txt}</span>`;
+    }
+
     // Sector NET-FLOW leader badge: the sector is one of the top-N net-buying (IN) or net-selling (OUT) sectors of the
     // first two candles (09:15-09:25). Gold ring = the alert goes AGAINST that flow (Buy in an OUT sector / Sell in an IN sector).
     function flowChipHtml(a) {
@@ -859,7 +884,7 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${flowChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${flowChipHtml(a)}${dailyIbChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${lvLineHtml(a)}

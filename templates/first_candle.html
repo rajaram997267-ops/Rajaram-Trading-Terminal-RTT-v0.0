@@ -205,7 +205,7 @@
 
 <script>
   const COLS = [
-    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
+    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["prev_day_ib", "Prev-day inside bar"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
     ["pct_of_avg_day_volume", "9:15 % of day"], ["first_candle_body_pct", "9:15 body %"], ["gap_open_pct", "Gap %"],
     ["day_volume_ratio", "Day vol"], ["below_20d_high_pct", "Below 20d high %"],
     ["day_high_vs_prev_close_pct", "Day high %"], ["last_close_vs_prev_close_pct", "Last %"],
@@ -241,6 +241,19 @@
       const p = r.sector_pct_0925;
       if (p === null || p === undefined) return esc(r.sector) + ' <span class="mut" title="Computed from 5-min candles after 09:26 IST; reload in a minute">(-)</span>';
       return esc(r.sector) + ' <span class="' + (p > 0 ? "pos" : p < 0 ? "neg" : "") + '" title="Sector average at 09:25 IST, fixed for the day">' + (p > 0 ? "+" : "") + p + '%</span>';
+    }
+    if (k === "prev_day_ib") {
+      if (v === 0) return '<span class="mut">no</span>';
+      const buy = r.category !== "Sell", f2 = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+      const lvl = buy ? r.ib_high : r.ib_low;
+      let tip = "Previous trading day (" + esc(r.ib_date || "") + ") was a DAILY inside bar: high " + f2(r.ib_high) + ", low " + f2(r.ib_low) + ". Level to break: " + (buy ? "above " : "below ") + f2(lvl) + ".";
+      let txt = "&#9635; IB", col = "#1565c0";
+      if (r.ib_broke === 1) {
+        txt = "&#9635; IB break " + (buy ? "&#9650;" : "&#9660;") + (r.ib_vol_ok === 1 ? " +vol" : "");
+        col = buy ? "#0a6b3f" : "#c62839";
+        tip += " The day broke it" + (r.ib_vol_ok === 1 ? " with day volume at or above the average daily volume." : " but day volume stayed below the average daily volume.");
+      } else if (r.ib_broke === 0) { tip += " Not broken that day."; }
+      return '<span style="background:' + col + ';color:#fff;font-size:10px;font-weight:700;padding:1px 7px;border-radius:8px;white-space:nowrap;cursor:help;' + (r.ib_broke === 1 && r.ib_vol_ok !== 1 ? "opacity:.65;" : "") + '" title="' + tip + '">' + txt + '</span>';
     }
     if (k === "fno_mover") {
       const m = r.fno_info;
