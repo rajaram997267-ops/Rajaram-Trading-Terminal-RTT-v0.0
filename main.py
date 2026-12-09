@@ -4134,6 +4134,93 @@ def _attach_sector_flow(items: list, date_str: str) -> None:
         a["sector_flow"] = fl.get(a.get("sector"))
 
 
+# ---------------------------------------------------------------------------
+# DAILY INSIDE BAR of the previous trading day. A stock whose previous daily candle sat inside the candle before it
+# (high <= that high AND low >= that low - the same rule the 5-min chart uses) is coiled; a break of the inside bar's
+# high (Buy) / low (Sell) WITH day volume above the average daily volume is the setup. Each alert row gets 'daily_ib'
+# (shown as a badge on the Dashboard / Low Volume pages and as a column in First Candle). The daily candles come from
+# the same Upstox daily endpoint as PDH/PDL; they are fetched in a background thread, once per stock per day.
+# ---------------------------------------------------------------------------
+_daily_ib_cache: dict = {}            # (symbol, date) -> ("ok", info | None) or ("err", time)
+_daily_ib_lock = threading.Lock()
+_daily_ib_busy: set = set()
+
+
+def _daily_ib_calc(candles: list, date_str: str) -> dict | None:
+    """The previous trading day (the newest candle dated before date_str) vs the one before it. Pure function."""
+    rows = sorted(({"d": c[0][:10], "h": float(c[2]), "l": float(c[3])} for c in candles if c[0][:10] < date_str),
+                  key=lambda r: r["d"], reverse=True)
+    if len(rows) < 2:
+        return None
+    ib, mo = rows[0], rows[1]
+    return {"is_ib": ib["h"] <= mo["h"] and ib["l"] >= mo["l"], "date": ib["d"], "ib_high": ib["h"], "ib_low": ib["l"],
+            "mother_date": mo["d"], "mother_high": mo["h"], "mother_low": mo["l"]}
+
+
+def _daily_ib_view(info: dict | None, category: str | None, day_high, day_low, last_px, day_vol_x) -> dict | None:
+    """What one alert row shows: the inside-bar facts plus (when the day's prices are known) whether the inside bar's
+    high (Buy) / low (Sell) has been broken, whether price is still beyond it, and whether day volume is above the
+    average daily volume. Pure function."""
+    if not info:
+        return None
+    out = dict(info)
+    if not info["is_ib"] or category not in ("Buy", "Sell"):
+        return out
+    buy = category == "Buy"
+    level = info["ib_high"] if buy else info["ib_low"]
+    ext = day_high if buy else day_low
+    broke = ext is not None and ((ext > level) if buy else (ext < level))
+    out.update({
+        "level": level, "broke": bool(broke),
+        "holding": (last_px is not None and ((last_px > level) if buy else (last_px < level))) if broke else None,
+        "vol_x": day_vol_x, "vol_ok": day_vol_x is not None and day_vol_x >= 1.0,
+    })
+    return out
+
+
+def _daily_ib_worker(symbols: list, date_str: str, token: str) -> None:
+    try:
+        day = datetime.strptime(date_str, "%Y-%m-%d")
+        to_d, from_d = (day - timedelta(days=1)).strftime("%Y-%m-%d"), (day - timedelta(days=14)).strftime("%Y-%m-%d")
+        for sym in symbols:
+            key = get_instrument_key(sym)
+            if not key:
+                _daily_ib_cache[(sym, date_str)] = ("ok", None)
+                continue
+            try:
+                raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{to_d}/{from_d}", token)
+                _daily_ib_cache[(sym, date_str)] = ("ok", _daily_ib_calc(raw or [], date_str))
+            except Exception:
+                _daily_ib_cache[(sym, date_str)] = ("err", time.time())
+            time.sleep(0.12)
+    finally:
+        with _daily_ib_lock:
+            _daily_ib_busy.difference_update((s, date_str) for s in symbols)
+
+
+def _attach_daily_ib(items: list, date_str: str, token: str | None) -> None:
+    """Adds 'daily_ib' to every alert / row. Call AFTER _attach_volume_readings (it uses the row's fc / day_vol).
+    Missing stocks are fetched in the background, so the badge appears on a following refresh, never blocks a page."""
+    syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol")}
+    if token and syms:
+        with _daily_ib_lock:
+            todo = []
+            for s_ in syms:
+                ent = _daily_ib_cache.get((s_, date_str))
+                if ((ent is None) or (ent[0] == "err" and time.time() - ent[1] > 300)) and (s_, date_str) not in _daily_ib_busy:
+                    todo.append(s_)
+            if todo:
+                _daily_ib_busy.update((s_, date_str) for s_ in todo)
+                threading.Thread(target=_daily_ib_worker, args=(todo, date_str, token), daemon=True, name="daily-ib").start()
+    for a in items:
+        sym = (a.get("symbol") or "").strip().upper()
+        ent = _daily_ib_cache.get((sym, date_str))
+        info = ent[1] if ent and ent[0] == "ok" else None
+        fc = a.get("fc") or {}
+        a["daily_ib"] = _daily_ib_view(info, a.get("category"), fc.get("day_high_px"), fc.get("day_low_px"),
+                                       fc.get("last_px"), (a.get("day_vol") or {}).get("x_daily"))
+
+
 def _flow_qualifies(symbol: str, category: str) -> bool:
     """Entry gate: Buy needs a flow-IN leader sector, Sell a flow-OUT leader sector (today's figures).
     False while the flow is not calculated yet (after 09:26 IST) - never opens a trade blind."""
@@ -10900,6 +10987,7 @@ def index():
             _attach_volume_readings(_items, access_token, selected_date == today_str)
             _attach_sector_0925(_items, selected_date, access_token)
             _attach_sector_flow(_items, selected_date)
+            _attach_daily_ib(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
             _attach_fut_spot(_items, selected_date == today_str)
@@ -10991,6 +11079,7 @@ def api_alerts():
     _attach_volume_readings(merged_alerts, access_token, selected_date == today_str)
     _attach_sector_0925(merged_alerts, selected_date, access_token)
     _attach_sector_flow(merged_alerts, selected_date)
+    _attach_daily_ib(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
     _attach_fut_spot(merged_alerts, selected_date == today_str)
@@ -11436,6 +11525,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_volume_readings(both, token, True)
         _attach_sector_0925(both, today, token)
         _attach_sector_flow(both, today)
+        _attach_daily_ib(both, today, token)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
         _attach_fut_spot(both, True)
@@ -12899,6 +12989,12 @@ def _first_candle_stats(symbol: str, date_str: str, hist: list, raw_day: list, d
                 ctx[f"low_{label}"] = lo
                 ctx[f"prev_close_vs_low_{label}_pct"] = _fc_pct(prev_close, lo)
                 ctx[f"sessions_used_{label}"] = len(win)
+        if len(ds) >= 2:                       # previous-day inside bar (same rule as the Dashboard badge)
+            ib_c, mo_c = ds[-1], ds[-2]
+            ctx["prev_day_ib"] = 1 if (float(ib_c[2]) <= float(mo_c[2]) and float(ib_c[3]) >= float(mo_c[3])) else 0
+            ctx["ib_high"], ctx["ib_low"], ctx["ib_date"] = float(ib_c[2]), float(ib_c[3]), ib_c[0][:10]
+            ctx["day_high_px"] = max(float(c[2]) for c in day_c)
+            ctx["day_low_px"] = min(float(c[3]) for c in day_c)
         if ctx:
             out["context"] = ctx
 
@@ -12974,6 +13070,22 @@ def api_first_candle_report():
     return jsonify({"date": date_str, "details": reports})
 
 
+def _fc_ib_fields(r: dict) -> dict:
+    """Previous-day inside-bar columns of the First Candle table: flag, levels, whether the day broke the level in the
+    alert's direction, and whether the day's volume reached the average daily volume."""
+    ctx = r.get("context") or {}
+    if ctx.get("prev_day_ib") is None:
+        return {"prev_day_ib": None}
+    if not ctx["prev_day_ib"]:
+        return {"prev_day_ib": 0}
+    buy = r.get("alert_category") != "Sell"
+    ext, lvl = (ctx.get("day_high_px"), ctx["ib_high"]) if buy else (ctx.get("day_low_px"), ctx["ib_low"])
+    pct = (r.get("day_volume_so_far") or {}).get("pct_of_avg_full_day_volume")
+    return {"prev_day_ib": 1, "ib_high": ctx["ib_high"], "ib_low": ctx["ib_low"], "ib_date": ctx.get("ib_date"),
+            "ib_broke": None if ext is None else (1 if ((ext > lvl) if buy else (ext < lvl)) else 0),
+            "ib_vol_ok": None if pct is None else (1 if pct >= 100.0 else 0)}
+
+
 def _fc_table_row(r: dict) -> dict:
     vs = r.get("volume_strength") or {}
     pr = r.get("price") or {}
@@ -12993,6 +13105,7 @@ def _fc_table_row(r: dict) -> dict:
         "dv0930": r.get("dv0930"),
         "dv1030": r.get("dv1030"),
         "below_20d_high_pct": (r.get("context") or {}).get("prev_close_vs_high_20d_pct"),
+        **_fc_ib_fields(r),
         "day_high_vs_prev_close_pct": pr.get("day_high_vs_prev_close_pct"),
         "last_close_vs_prev_close_pct": pr.get("last_close_vs_prev_close_pct"),
         "after_first_pct": pr.get("move_after_first_candle_to_last_pct"),
