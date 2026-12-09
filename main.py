@@ -25,7 +25,7 @@ import psycopg2
 import psycopg2.extras
 import psycopg2.pool
 
-from flask import Flask, jsonify, render_template, render_template_string, request, redirect, url_for, make_response
+from flask import Flask, jsonify, render_template, render_template_string, request, redirect, url_for, make_response, Response
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -5714,6 +5714,125 @@ def api_market_eye_sectors():
     return jsonify({"state": st["state"], "done": st["done"], "total": st["total"], "last_error": st["last_error"],
                     "ready": _sector_0925_has_flow(date_str), "sectors": sectors,
                     "breadth": {"buy": tb, "sell": ts}, "leader_cfg": _flow_cfg()})
+
+
+# ---------------------------------------------------------------------------
+# CSV exports for review. Every page with tables gets a "CSV" button (templates/_csv_export.html, built in the browser
+# from what the page shows). The card-based pages and the raw records have server-side exports with EVERY field:
+#   /export/alerts.csv?date=YYYY-MM-DD   the Dashboard rows (alert + all computed readings, flattened)
+#   /export/lowvol.csv?list=snapshot     the Low Volume rows (gainers and losers)
+#   /export/trades.csv?from=&to=         every paper / live trade with all recorded columns
+#   /export/settings.csv                 the Settings values (never tokens, secrets or keys)
+# ---------------------------------------------------------------------------
+_CSV_SECRET_WORDS = ("token", "secret", "password", "passwd", "api_key", "apikey", "client_id", "auth", "cookie", "key_id")
+
+
+def _csv_flatten(obj, prefix: str = "") -> dict:
+    """One row (flat dict) from nested JSON: dicts become dotted columns, lists of plain values are joined with ' ; ',
+    other lists are kept as JSON text."""
+    out: dict = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_csv_flatten(v, key))
+            elif isinstance(v, (list, tuple)):
+                out[key] = " ; ".join(str(x) for x in v) if all(not isinstance(x, (dict, list)) for x in v) \
+                    else json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+            else:
+                out[key] = v
+    else:
+        out[prefix or "value"] = obj
+    return out
+
+
+def _csv_response(rows: list, filename: str):
+    """UTF-8 CSV (with BOM so Excel shows the rupee sign correctly). Columns = every key seen, first-seen order."""
+    import csv, io
+    flat = [_csv_flatten(r) for r in rows]
+    cols: list = []
+    seen: set = set()
+    for r in flat:
+        for k in r:
+            if k not in seen:
+                seen.add(k)
+                cols.append(k)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in flat:
+        w.writerow(["" if r.get(c) is None else r.get(c) for c in cols])
+    resp = Response("\ufeff" + buf.getvalue(), mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/export/alerts.csv")
+def export_alerts_csv():
+    date_str = (request.args.get("date") or (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")).strip()
+    resp = api_alerts()
+    if isinstance(resp, tuple):
+        return resp
+    rows = resp.get_json() or []
+    return _csv_response(rows if isinstance(rows, list) else [rows], f"RTT-dashboard-alerts-{date_str}.csv")
+
+
+@app.route("/export/lowvol.csv")
+def export_lowvol_csv():
+    data = _lowvol_compute(get_setting("upstox_access_token"), request.args.get("list", "snapshot"))
+    rows = [{**r, "list": "gainers"} for r in (data.get("gainers") or [])] + \
+           [{**r, "list": "losers"} for r in (data.get("losers") or [])]
+    if not rows:
+        rows = [{"status": data.get("status"), "reason": data.get("reason")}]
+    stamp = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d-%H%M")
+    return _csv_response(rows, f"RTT-low-volume-{stamp}.csv")
+
+
+@app.route("/export/trades.csv")
+def export_trades_csv():
+    frm, to = (request.args.get("from") or "").strip(), (request.args.get("to") or "").strip()
+    sql, args = "SELECT * FROM paper_trades", []
+    conds = []
+    try:
+        if frm:
+            conds.append("entry_time >= ?")
+            args.append((datetime.strptime(frm, "%Y-%m-%d") - IST_OFFSET).isoformat())
+        if to:
+            conds.append("entry_time < ?")
+            args.append((datetime.strptime(to, "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat())
+    except ValueError:
+        return jsonify({"error": "from / to must be YYYY-MM-DD"}), 400
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    sql += " ORDER BY id"
+    try:
+        with get_db() as conn:
+            rows = [dict(r) for r in conn.execute(sql, tuple(args)).fetchall()]
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    for r in rows:
+        # entry / exit times are stored in UTC; add IST copies so a reviewer need not convert
+        for col in ("entry_time", "exit_time"):
+            v = r.get(col)
+            if v:
+                try:
+                    r[col + "_ist"] = (datetime.fromisoformat(str(v)) + IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    pass
+    return _csv_response(rows, f"RTT-trades-{(datetime.utcnow() + IST_OFFSET).strftime('%Y-%m-%d')}.csv")
+
+
+@app.route("/export/settings.csv")
+def export_settings_csv():
+    try:
+        with get_db() as conn:
+            rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    out = [{"key": r["key"], "value": r["value"]} for r in rows
+           if not any(w in (r["key"] or "").lower() for w in _CSV_SECRET_WORDS)]
+    return _csv_response(out, f"RTT-settings-{(datetime.utcnow() + IST_OFFSET).strftime('%Y-%m-%d')}.csv")
 
 
 @app.route("/api/flow-leaders")
