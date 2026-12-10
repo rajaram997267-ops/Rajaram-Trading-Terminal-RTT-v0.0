@@ -974,6 +974,7 @@ def init_db():
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_stop DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_level DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_candle_time TEXT",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_target DOUBLE PRECISION",
         ):
             conn.execute(stmt)
         conn.commit()
@@ -2725,7 +2726,7 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     spot_entry_candles = None
     spot_instrument_key = get_instrument_key(symbol) if access_token else None
     if spot_instrument_key:
-        if entry_strategy in ("JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C"):
+        if entry_strategy in ("JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C") or (entry_strategy == "LV_STOP" and _lv_target_cfg()["r"] > 0):
             spot_entry_price = get_ltp(spot_instrument_key, access_token)
         try:
             spot_entry_candles = get_5min_candles_with_warmup(spot_instrument_key, access_token)
@@ -2801,8 +2802,9 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
         conn.commit()
     if entry_strategy == "LV_STOP" and lv_info:
         with get_db() as conn:
-            conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ? WHERE id = ?",
-                         (float(lv_info["stop"]), lv_info.get("level"), lv_info.get("time"), row["id"]))
+            conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ?, lv_target = ? WHERE id = ?",
+                         (float(lv_info["stop"]), lv_info.get("level"), lv_info.get("time"),
+                          _lv_target_price(category, spot_entry_price, float(lv_info["stop"])), row["id"]))
             conn.commit()
     if auto_info:
         with get_db() as conn:
@@ -6339,6 +6341,25 @@ def _lv_replay(candles: list, side: str) -> dict | None:
     return None
 
 
+def _lv_r_stats(rows: list) -> dict:
+    """Risk:reward view. R = the stop distance of each breakout. A target of k R is reached when the best move before
+    the stop was at least k x the stop distance; the trade then makes +k R, otherwise it ends as it did with no target
+    (stop = about -1 R, or the 15:15 close). Break-even hit rate for k R is 1 / (1 + k). Pure function."""
+    n = len(rows)
+    if not n:
+        return {"n": 0}
+    ratios = sorted(r["best_pct"] / r["risk_pct"] for r in rows)
+    out = {"n": n, "median_mfe_r": round(ratios[n // 2] if n % 2 else (ratios[n // 2 - 1] + ratios[n // 2]) / 2, 2),
+           "avg_r_no_target": round(sum(r["result_pct"] / r["risk_pct"] for r in rows) / n, 2), "rows": []}
+    for k in LV_R_TARGETS:
+        hit = sum(1 for r in rows if r["best_pct"] >= k * r["risk_pct"])
+        avg_r = sum(k if r["best_pct"] >= k * r["risk_pct"] else r["result_pct"] / r["risk_pct"] for r in rows) / n
+        avg_pct = sum(k * r["risk_pct"] if r["best_pct"] >= k * r["risk_pct"] else r["result_pct"] for r in rows) / n
+        out["rows"].append({"r": k, "hit_pct": round(hit / n * 100, 1), "avg_r": round(avg_r, 2), "avg_pct": round(avg_pct, 3),
+                            "breakeven_pct": round(100 / (1 + k), 1)})
+    return out
+
+
 def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
     """setups: [{date, symbol, ...result of _lv_replay}], trades: real Low Volume trades [{d, sym, pnl, pnl_pct}]."""
     traded = {(t["d"], t["sym"]) for t in trades}
@@ -6359,6 +6380,10 @@ def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
                "reach": [round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1) for t in LV_TARGETS],   # same order as LV_TARGETS
                "targets": []}
         out["rr"] = round(out["avg_best"] / out["avg_risk"], 2) if out["avg_risk"] else None
+        rr_rows = [r for r in rows if r["risk_pct"] and r["risk_pct"] > 0]
+        out["r_targets"] = _lv_r_stats(rr_rows)
+        out["r_bands"] = [{"label": ("under %g%%" % hi) if lo == 0 else (("over %g%%" % lo) if hi >= 999 else "%g-%g%%" % (lo, hi)),
+                           **_lv_r_stats([r for r in rr_rows if lo <= r["risk_pct"] < hi])} for lo, hi in LV_R_BANDS]
         for t in LV_TARGETS:
             res = [t if r["best_pct"] >= t else r["result_pct"] for r in rows]
             out["targets"].append({"target": t, "hit_pct": round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1),
@@ -6373,7 +6398,7 @@ def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
             "trades": {"n": tn, "win_pct": round(sum(1 for t in trades if (t["pnl"] or 0) > 0) / tn * 100, 1) if tn else None,
                        "avg_pnl_pct": round(sum(pcts) / len(pcts), 2) if pcts else None,
                        "total_pnl": round(sum((t["pnl"] or 0) for t in trades), 0) if tn else 0},
-            "cfg": cfg, "targets": LV_TARGETS}
+            "cfg": cfg, "targets": LV_TARGETS, "r_targets": LV_R_TARGETS}
 
 
 _lv_res: dict = {}
@@ -10123,6 +10148,13 @@ def _run_paper_trade_check_impl() -> dict:
                                                          datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET)
                 except Exception:
                     lv_stop_reason = None
+            # Optional Low Volume target (a multiple of the stop distance, fixed at entry; Settings). The stop wins a tie.
+            lv_target_reason = None
+            if strategy == "LV_STOP" and trade["lv_target"] and not lv_stop_reason:
+                try:
+                    lv_target_reason = _lv_target_hit_reason(symbol, trade["direction"], float(trade["lv_target"]), access_token)
+                except Exception:
+                    lv_target_reason = None
 
             # EMA_SPOT_TRAIL is the one strategy that needs a candle
             # series from the UNDERLYING stock, not the option premium -
@@ -10577,6 +10609,9 @@ def _run_paper_trade_check_impl() -> dict:
                 if lv_stop_reason:
                     exited, exit_price = True, last_price
                     exit_reason = lv_stop_reason
+                elif lv_target_reason:
+                    exited, exit_price = True, last_price
+                    exit_reason = lv_target_reason
 
             elif strategy == "VOL_FADE":
                 # #16: no stop-loss and no price rule - the only exits are the volume rule (volume_exit_reason, handled
@@ -11196,6 +11231,9 @@ def _run_paper_trade_check_impl() -> dict:
                 if lv_stop_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
                     live_exit_reason_val = lv_stop_reason + " (live)"
+                elif lv_target_reason and not live_exited and trade["live_status"] == "OPEN":
+                    live_exited = True
+                    live_exit_reason_val = lv_target_reason + " (live)"
             elif strategy in ("VOL_FADE_STOP", "VOL_FADE"):
                 # The volume exit (volume_exit_reason) and the end-of-day exit are handled below; no default +2% / 0.5%
                 # trail is applied on top, so live closes the same way the rule was tested. VOL_FADE_STOP's -2% floor
@@ -12042,6 +12080,67 @@ def _lv_closed_5m(symbol: str, token: str) -> list:
     return out
 
 
+LV_R_TARGETS = [0.5, 1.0, 1.5, 2.0, 3.0]           # research: targets as multiples of the stop distance (R)
+LV_R_BANDS = [(0.0, 0.3), (0.3, 0.5), (0.5, 0.8), (0.8, 999.0)]   # research: stop distance bands (% of the stock's price)
+
+
+def _lv_target_cfg() -> dict:
+    """Low Volume target (Settings). r = target as a multiple of the stop distance (0 = OFF, the default), sides = which
+    side gets it (sell / buy / both), min_stop / max_stop = only attach it when the stop distance (% of the stock's
+    price) is inside this band (0 = no limit). Read when a trade opens, so changing it never touches open trades."""
+    def num(key: str) -> float:
+        try:
+            return max(0.0, float(get_setting(key, "0") or 0))
+        except (TypeError, ValueError):
+            return 0.0
+    sides = get_setting("lv_target_sides", "sell") or "sell"
+    return {"r": min(10.0, num("lv_target_r")), "sides": sides if sides in ("both", "buy", "sell") else "sell",
+            "min_stop": num("lv_target_min_stop"), "max_stop": num("lv_target_max_stop")}
+
+
+def _lv_target_price(side: str, entry: float | None, stop: float | None) -> float | None:
+    """Target price on the STOCK = entry +/- R x (distance to the stop). None when the target is OFF, the side is not
+    covered, the stop distance is outside the band, or the stop is on the wrong side of the entry. Pure apart from settings."""
+    cfg = _lv_target_cfg()
+    if cfg["r"] <= 0 or not entry or entry <= 0 or stop is None:
+        return None
+    buy = side == "Buy"
+    if (cfg["sides"] == "sell" and buy) or (cfg["sides"] == "buy" and not buy):
+        return None
+    risk = (entry - stop) if buy else (stop - entry)
+    if risk <= 0:
+        return None
+    risk_pct = risk / entry * 100.0
+    if (cfg["min_stop"] and risk_pct < cfg["min_stop"]) or (cfg["max_stop"] and risk_pct > cfg["max_stop"]):
+        return None
+    return round(entry + cfg["r"] * risk if buy else entry - cfg["r"] * risk, 2)
+
+
+_lv_tgt_px_cache: dict = {}
+
+
+def _lv_target_hit_reason(symbol: str, direction: str, target: float, token: str | None) -> str | None:
+    """Exit reason when the STOCK's live price has reached the Low Volume target (at or above it for a Buy, at or below
+    it for a Sell). Uses the WebSocket price, else an LTP call cached for 4 s. None otherwise."""
+    key = get_instrument_key(symbol)
+    if not key:
+        return None
+    price = get_ws_price(key)
+    if price is None and token:
+        hit = _lv_tgt_px_cache.get(key)
+        if hit and time.time() - hit[0] < 4:
+            price = hit[1]
+        else:
+            price = get_ltp(key, token)
+            _lv_tgt_px_cache[key] = (time.time(), price)
+    if price is None:
+        return None
+    buy = direction == "Buy"
+    if (buy and price >= target) or ((not buy) and price <= target):
+        return f"Low Volume target: stock {price:g} reached {target:g}"
+    return None
+
+
 def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None,
                         entry_ist: datetime | None = None) -> str | None:
     """Exit reason when a 5-minute candle of the STOCK has CLOSED beyond the Low Volume stop - below it for a Buy, above it
@@ -12458,7 +12557,8 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
                 t["stop_info"] = (f"LV stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
-                                  f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)")
+                                  f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)"
+                                  + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
             else:
                 t["stop_info"] = None
             t["atr_value"] = None
@@ -16407,7 +16507,8 @@ def _rule_note(t: dict) -> str:
         buy = t.get("direction") == "Buy"
         if t.get("lv_stop") is not None:
             parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if buy else 'above'} it "
-                            f"({'low' if buy else 'high'} of the {t.get('lv_candle_time') or '?'} low-volume candle)")
+                            f"({'low' if buy else 'high'} of the {t.get('lv_candle_time') or '?'} low-volume candle)"
+                            + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
         else:
             parts.insert(0, "LOW VOLUME TRADE")
     try:
@@ -16752,6 +16853,7 @@ def settings_page():
         flow_top_n=_flow_cfg()["top_n"],
         flow_rank_by=_flow_cfg()["rank_by"],
         flow_gate_sides=get_setting("flow_gate_sides", "both") or "both",
+        lv_target=_lv_target_cfg(),
         atr_period=get_atr_period(),
         atr_multiplier=get_atr_multiplier(),
         entry_time_filter=get_entry_time_filter() or "",
@@ -17065,7 +17167,7 @@ def paper_trading_live_toggle():
 VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE")
 
 STRATEGY_DESCRIPTIONS = {
-    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. In live trading nothing rests at the broker; this app sells at market. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
+    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
@@ -17313,6 +17415,24 @@ def paper_trading_sector_filter_toggle():
         "flow_rank_by": _flow_cfg()["rank_by"],
         "flow_gate_sides": get_setting("flow_gate_sides", "both") or "both",
     })
+
+
+@app.route("/api/paper-trading/lv-target", methods=["POST"])
+def paper_trading_lv_target():
+    """Saves the optional Low Volume target: r (multiple of the stop distance, 0 = OFF), sides, and the stop-distance band
+    (% of the stock's price, 0 = no limit) it applies to. Only trades opened afterwards get it."""
+    data = request.get_json(silent=True) or {}
+    def num(key: str, hi: float) -> str:
+        try:
+            return f"{max(0.0, min(hi, float(data.get(key) or 0))):g}"
+        except (TypeError, ValueError):
+            return "0"
+    set_setting("lv_target_r", num("r", 10.0))
+    if data.get("sides") in ("both", "buy", "sell"):
+        set_setting("lv_target_sides", data["sides"])
+    set_setting("lv_target_min_stop", num("min_stop", 5.0))
+    set_setting("lv_target_max_stop", num("max_stop", 5.0))
+    return jsonify({"status": "ok", **_lv_target_cfg()})
 
 
 @app.route("/api/paper-trading/theta-switch-toggle", methods=["POST"])
