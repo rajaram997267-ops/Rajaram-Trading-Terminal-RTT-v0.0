@@ -97,6 +97,13 @@
     <span id="gbStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="gbOut"></div>
 
+  <h3>Low Volume setups &mdash; how far did they run? <span class="fam">(target research)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">Replays every Low Volume breakout of past days from the stored 09:30 gainers / losers lists and that day's 5-minute candles, the way the Low Volume tab reads them. Entry = the close of the candle on which the breakout is first seen (about where the tab would enter); stop = a 5-min candle <b>closing</b> below the low-volume candle's low (Buy) / above its high (Sell); open positions end at 15:15; no entries after 14:45. All numbers are <b>% of the stock's price</b>, not the option's (the option moves roughly 3&ndash;6 times as much, and slippage is not included). &ldquo;Best move before the stop&rdquo; is the highest favourable price reached while the trade would still have been open &mdash; that is what a target could have caught. Only days with a saved 09:30 list are used.</div>
+  <div class="ctl">Last <select id="lvrDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
+    <button id="lvrRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run research</button>
+    <span id="lvrStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="lvrOut"></div>
+
   <h3>Inside-bar break notes &mdash; what happened after the break <span class="fam">(live log)</span></h3>
   <div class="sub" style="margin-bottom:8px;">Every time the app sees a stock <b>break the previous day's inside-bar high (Buy) / low (Sell)</b> it writes a note: the time, the price and the day volume (vs average) at that moment, when volume first reached the average, and then the best and last price after it. It keeps noting while the market is open even with no page open. The time is when the app <i>noticed</i> the break, up to a few minutes after it happened (it reads 5-minute candles). Results are measured <b>from the noted price</b>, so they show what you could have captured, not the whole day's move. It starts from the day this version is deployed, so give it a few weeks.</div>
   <div class="ctl">Last <select id="ibnDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>90</option></select> days
@@ -251,6 +258,45 @@
       } catch (e) { $("flhStatus").textContent = "Could not load the history."; }
     }
     document.addEventListener("DOMContentLoaded", () => { $("flhRun").onclick = runFlowHistory; });
+
+    // ---------- Low Volume target research ----------
+    let lvrTimer = null;
+    async function lvrPoll() {
+      clearTimeout(lvrTimer);
+      try {
+        const d = await (await fetch("/api/lv-research?days=" + $("lvrDays").value)).json();
+        if (d.error) { $("lvrStatus").textContent = d.error; return; }
+        if (d.state === "running") { $("lvrStatus").textContent = "Downloading candles: " + d.done + " of " + (d.total || "?") + " stock-days..."; lvrTimer = setTimeout(lvrPoll, 2500); return; }
+        if (d.state === "error") { $("lvrStatus").textContent = "Failed: " + d.error; return; }
+        lvrRender(d.result, d.days_with_list);
+      } catch (e) { $("lvrStatus").textContent = "Could not load the research."; }
+    }
+    function lvrRender(r, nDays) {
+      const f = (v, s) => v == null ? '<span class="mut">-</span>' : v + (s || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const all = r.groups[0];
+      if (!all.n) { $("lvrOut").innerHTML = ""; $("lvrStatus").textContent = "No Low Volume breakouts found in " + (nDays || 0) + " day(s) with a saved 09:30 list."; return; }
+      $("lvrStatus").textContent = all.n + " breakouts over " + nDays + " day(s) with a saved list.";
+      const trw = r.trades;
+      const head = '<div class="cards"><div class="card">Your real Low Volume trades<b>' + trw.n + '</b><small>' + (trw.n ? "Win rate " + f(trw.win_pct, "%") + ", avg P&amp;L " + f(trw.avg_pnl_pct, "%") + " per trade, total " + (trw.total_pnl > 0 ? "+" : "") + Math.round(trw.total_pnl).toLocaleString("en-IN") + " (&#8377;)" : "none in this period") + "</small></div>" +
+        '<div class="card">Typical stop distance<b>' + f(all.avg_risk, "%") + '</b><small>average gap between entry and the low-volume candle\'s low / high</small></div>' +
+        '<div class="card">Best move before the stop<b>' + f(all.avg_best, "%") + '</b><small>average; median ' + f(all.median_best, "%") + ". Stop hit on " + f(all.stop_hit_pct, "%") + " of breakouts.</small></div></div>";
+      const rows = r.groups.map(g => g.n ? "<tr><td><b>" + g.label + "</b></td><td>" + g.n + "</td><td>" + f(g.stop_hit_pct, "%") + "</td><td>" + f(g.avg_risk, "%") + '</td><td class="pos">' + f(g.avg_best, "%") + "</td><td>" + f(g.median_best, "%") + "</td><td>" + f(g.rr, "") + "</td>" +
+        r.targets.map(t => "<td>" + f(g.reach[String(t)], "%") + "</td>").join("") + '<td class="' + cls(g.avg_result) + '">' + f(g.avg_result, "%") + "</td></tr>" : "<tr><td><b>" + g.label + '</b></td><td colspan="' + (7 + r.targets.length) + '"><span class="mut">no breakouts</span></td></tr>').join("");
+      const t1 = '<div class="wrap"><table><thead><tr><th>Group</th><th>Breakouts</th><th>Stop hit</th><th>Avg stop distance</th><th>Avg best move before stop</th><th>Median</th><th>Best move &divide; stop distance</th>' +
+        r.targets.map(t => "<th>Reached +" + t + "%</th>").join("") + "<th>Avg result, no target</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+      const tt = all.targets.map((x, i) => {
+        const b = r.groups[1].targets && r.groups[1].targets[i], s = r.groups[2].targets && r.groups[2].targets[i], a = r.groups[3].targets && r.groups[3].targets[i];
+        const cell = z => z ? f(z.hit_pct, "%") + ' <span class="mut">/</span> <span class="' + cls(z.avg_result) + '">' + f(z.avg_result, "%") + "</span>" : '<span class="mut">-</span>';
+        return "<tr><td><b>+" + x.target + "%</b></td><td>" + cell(x) + "</td><td>" + cell(b) + "</td><td>" + cell(s) + "</td><td>" + cell(a) + "</td></tr>";
+      }).join("");
+      const t2 = '<h4 style="margin:14px 0 4px;">If you add a target (exit at the target, the stop, or 15:15 &mdash; whichever comes first)</h4><div class="wrap"><table><thead><tr><th>Target (stock %)</th><th>All: reached / avg result</th><th>Buy</th><th>Sell</th><th>Passing auto filters</th></tr></thead><tbody>' + tt + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:4px;">Avg result = the average % per breakout on the stock, with the stop as defined above. Compare it with &ldquo;Avg result, no target&rdquo; in the first table: a target only helps where this number is higher. A target high up looks good on the hit rate but loses its edge, because most of the time the stop or the close comes first.</div>';
+      const srows = r.setups.slice(0, 300).map(x => "<tr><td>" + x.date + "</td><td><b>" + esc(x.symbol) + "</b>" + (x.traded ? ' <span class="fam" title="You took a trade on this stock that day">traded</span>' : "") + "</td><td>" + x.side + "</td><td>" + x.lv_time + "</td><td>" + x.signal + "</td><td>" + x.entry + "</td><td>" + x.stop + "</td><td>" + f(x.risk_pct, "%") + "</td><td>" + f(x.chase_pct, "%") + "</td><td>" + f(x.bo_vol_x, "\u00d7") + '</td><td class="pos">' + f(x.best_pct, "%") + "</td><td>" + (x.stop_hm || '<span class="mut">no</span>') + '</td><td class="' + cls(x.result_pct) + '">' + f(x.result_pct, "%") + "</td></tr>").join("");
+      const t3 = '<h4 style="margin:14px 0 4px;">Every breakout (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Low-vol candle</th><th>Signal</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Past the level</th><th>Breakout vol &times; LV candle</th><th>Best move before stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
+      $("lvrOut").innerHTML = head + t1 + t2 + t3;
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = lvrPoll; });
 
     // ---------- Inside-bar break notes ----------
     async function loadIbNotes() {
