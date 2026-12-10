@@ -970,6 +970,10 @@ def init_db():
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_fib_stage INTEGER DEFAULT 0",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS fib_stage_at TEXT",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_fib_stage_at TEXT",
+            # Low Volume trades: the stop (on the STOCK) = low of the low-volume candle for a Buy / its high for a Sell
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_stop DOUBLE PRECISION",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_level DOUBLE PRECISION",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lv_candle_time TEXT",
         ):
             conn.execute(stmt)
         conn.commit()
@@ -2285,7 +2289,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE"):
+                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "LV_STOP"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -2449,6 +2453,12 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                         "SuperTrend exit: no broker-side stop placed by design - the SuperTrend "
                                         "flip on a closed 5-min candle is the stop-loss. No safety net if this app goes down."
                                     )
+                                elif entry_strategy == "LV_STOP":
+                                    sl_note = (
+                                        "Low Volume trade: no broker-side stop placed - the stop is the low-volume candle's "
+                                        "low (Buy) / high (Sell) on the stock, watched by this app, which then sells at market. "
+                                        "No safety net if this app goes down."
+                                    )
                                 elif entry_strategy == "VOL_FADE":
                                     sl_note = (
                                         "Volume leaves Strong (no stop): no broker-side stop placed by design - only the volume "
@@ -2527,7 +2537,8 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                     conn.commit()
 
 
-def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_name: str = "", scan_name: str = "") -> tuple[bool, str | None]:
+def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_name: str = "", scan_name: str = "",
+                          lv_info: dict | None = None) -> tuple[bool, str | None]:
     """Opens exactly one paper trade (and, if live trading is on, a
     matching live order) for a single already-resolved symbol/category/
     price. This is the shared core used by both the normal webhook
@@ -2691,6 +2702,13 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
         entry_strategy, auto_info = _auto_resolve_entry(symbol, category)
         auto_paper_only = get_setting("auto_vol_live_ok", "false") != "true"
 
+    # LOW VOLUME trades (Enter button / auto entry of the Low Volume tab) always run the LV_STOP rule: the stop is the
+    # low (Buy) / high (Sell) of the low-volume candle, on the stock. It replaces the default strategy, routing, rotation
+    # and Auto for this trade, so the stop is the one that was decided before entry.
+    if lv_info and lv_info.get("stop"):
+        entry_strategy = "LV_STOP"
+        auto_info, auto_paper_only, fcv_route_info, fcv_rotate_pick = None, False, None, None
+
     # spot_entry_price is ONLY ever read by the JOAT-inspired spot-based
     # strategies (#9, Test-B, Test-C) - every read of it elsewhere in the
     # codebase is already inside a "strategy in (JOAT_HYBRID, JOAT_TEST_B,
@@ -2781,6 +2799,11 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
              planned_risk_pct_val, live_planned_risk_pct_val),
         ).fetchone()
         conn.commit()
+    if entry_strategy == "LV_STOP" and lv_info:
+        with get_db() as conn:
+            conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ? WHERE id = ?",
+                         (float(lv_info["stop"]), lv_info.get("level"), lv_info.get("time"), row["id"]))
+            conn.commit()
     if auto_info:
         with get_db() as conn:
             conn.execute("UPDATE paper_trades SET lab_state = ? WHERE id = ?",
@@ -7886,7 +7909,7 @@ def api_alert_decisions():
 
 
 def _open_trade_if_free(symbol: str, category: str, price_val: float,
-                        alert_name: str = "", scan_name: str = "") -> tuple[bool, str | None]:
+                        alert_name: str = "", scan_name: str = "", lv_info: dict | None = None) -> tuple[bool, str | None]:
     """The single-position check AND the open, together under one lock, so
     two entry paths can never both decide 'nothing is open' and both open."""
     with _entry_lock:
@@ -7897,7 +7920,8 @@ def _open_trade_if_free(symbol: str, category: str, price_val: float,
         if already_open:
             _record_alert_decision(symbol, category, "SKIPPED", "A trade is already open", price_val)
             return False, "A trade is already open"
-        created, why = open_trade_for_symbol(symbol, category, price_val, alert_name=alert_name, scan_name=scan_name)
+        created, why = open_trade_for_symbol(symbol, category, price_val, alert_name=alert_name, scan_name=scan_name,
+                                             lv_info=lv_info)
         _record_alert_decision(symbol, category, "TRADED" if created else "SKIPPED",
                                "Trade opened" if created else (why or "Entry was skipped"), price_val)
         return created, why
@@ -8013,6 +8037,7 @@ _FCV_STRATEGY_LABELS = {
     "SUPERTREND": "14) SuperTrend exit",
     "VOL_FADE_STOP": "15) Volume leaves Strong, -2% stop",
     "VOL_FADE": "16) Volume leaves Strong (no stop)",
+    "LV_STOP": "Low Volume candle stop",
 }
 
 
@@ -9920,6 +9945,16 @@ def _run_paper_trade_check_impl() -> dict:
                 except Exception:
                     volume_exit_reason = None
 
+            # LV_STOP (Low Volume trades): the stop is a price on the STOCK, the low of the low-volume candle (Buy) / its
+            # high (Sell), fixed at entry. Computed once here so the paper and the live branches below agree.
+            lv_stop_reason = None
+            if strategy == "LV_STOP" and trade["lv_stop"]:
+                try:
+                    lv_stop_reason = _lv_stop_hit_reason(symbol, trade["direction"], float(trade["lv_stop"]),
+                                                         trade["lv_candle_time"], access_token)
+                except Exception:
+                    lv_stop_reason = None
+
             # EMA_SPOT_TRAIL is the one strategy that needs a candle
             # series from the UNDERLYING stock, not the option premium -
             # the whole point of it is trailing the same clean 5-EMA
@@ -10366,6 +10401,13 @@ def _run_paper_trade_check_impl() -> dict:
                             exited, exit_price = True, last_price
                             exit_reason = f"Trailing stop ({stop_pct:g}%) after ATR phase"
 
+            elif strategy == "LV_STOP":
+                # Low Volume trade: the only price stop is the low-volume candle's low (Buy) / high (Sell) on the STOCK.
+                # Other exits: the Settings volume exit if it is on, the end-of-day exit, or you closing it by hand.
+                if lv_stop_reason:
+                    exited, exit_price = True, last_price
+                    exit_reason = lv_stop_reason
+
             elif strategy == "VOL_FADE":
                 # #16: no stop-loss and no price rule - the only exits are the volume rule (volume_exit_reason, handled
                 # above) and the end-of-day auto-exit. Explicit so it never falls into the 5-EMA fallback at the end.
@@ -10748,7 +10790,7 @@ def _run_paper_trade_check_impl() -> dict:
                     retry_sl_trigger_price = round(retry_fill * 0.98, 1)
                     retry_sl_limit_price = round(retry_fill * 0.96, 1)
                     retry_sl_note = None
-                    if not get_live_broker_stop_enabled() or strategy == "VOL_FADE":
+                    if not get_live_broker_stop_enabled() or strategy in ("VOL_FADE", "LV_STOP"):
                         sl_result = {"ok": False, "skipped": True}
                     else:
                         sl_result = place_live_order(
@@ -10978,6 +11020,12 @@ def _run_paper_trade_check_impl() -> dict:
                 if lab_live_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
                     live_exit_reason_val = f"{lab_live_reason} (live)"
+            elif strategy == "LV_STOP":
+                # Low Volume trade, live side: the same stock-price stop closes the real position (market sell). No broker
+                # stop order is placed for it and no default +2% trail is applied.
+                if lv_stop_reason and not live_exited and trade["live_status"] == "OPEN":
+                    live_exited = True
+                    live_exit_reason_val = lv_stop_reason + " (live)"
             elif strategy in ("VOL_FADE_STOP", "VOL_FADE"):
                 # The volume exit (volume_exit_reason) and the end-of-day exit are handled below; no default +2% / 0.5%
                 # trail is applied on top, so live closes the same way the rule was tested. VOL_FADE_STOP's -2% floor
@@ -11785,6 +11833,44 @@ def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
     return out
 
 
+def _lowvol_trade_info(symbol: str, side: str, token: str | None):
+    """(info, why) for the Enter button: the stock's low-volume candle right now -> {stop, level, time}. The stop is the
+    candle's low for a Buy and its high for a Sell (the same 'Stop level' the Low Volume badge shows)."""
+    if not token:
+        return None, "no Upstox token"
+    now_ist = datetime.utcnow() + IST_OFFSET
+    eff = now_ist - timedelta(seconds=3)
+    closed = _lowvol_closed_candles(symbol, token, _fno_movers_slot(now_ist), eff.hour * 60 + eff.minute, now_ist.strftime("%Y-%m-%d"))
+    a = _lowvol_analyze(closed, side, None)
+    if a.get("stop") is None:
+        return None, a.get("note") or "none found"
+    return {"stop": a["stop"], "level": a["level"], "time": a.get("lv_time")}, None
+
+
+_lv_ltp_cache: dict = {}
+
+
+def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None) -> str | None:
+    """Exit reason when the STOCK's last price has reached the Low Volume stop (<= the candle's low for a Buy, >= its high
+    for a Sell), else None. One LTP call, cached 2 s (only one trade is ever open)."""
+    key = get_instrument_key(symbol)
+    if not key or not token:
+        return None
+    hit = _lv_ltp_cache.get(symbol)
+    if hit and time.time() - hit[0] < 2:
+        ltp = hit[1]
+    else:
+        ltp = get_ltp(key, token)
+        _lv_ltp_cache[symbol] = (time.time(), ltp)
+    if not ltp:
+        return None
+    buy = direction == "Buy"
+    if (buy and ltp <= stop) or ((not buy) and ltp >= stop):
+        return (f"Low Volume stop: {symbol} {float(ltp):g} {'<=' if buy else '>='} {stop:g} "
+                f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle)")
+    return None
+
+
 def _lowvol_sort_key(a: dict) -> tuple:
     lv = a.get("lowvol") or {}
     st = lv.get("state")
@@ -11996,7 +12082,8 @@ def _lowvol_auto_tick() -> None:
                 why = "No price available"
             else:
                 taken, why = _open_trade_if_free(sym, side, price, alert_name="Low Volume breakout",
-                                                 scan_name="Low Volume Scanner")
+                                                 scan_name="Low Volume Scanner",
+                                                 lv_info={"stop": lv.get("stop"), "level": lv.get("level"), "time": lv.get("lv_time")})
                 why = why or "Trade opened"
                 if vol_ctx:
                     _log_volume_alert(sym, side, price, vol_ctx[0], vol_ctx[1], vol_ctx[2],
@@ -12137,8 +12224,12 @@ def api_lowvol_enter():
             price_val = 0.0
     if price_val <= 0:
         return jsonify({"status": "error", "message": "Could not get a price for this stock"}), 400
-    created, skip_reason = _open_trade_if_free(symbol, category, price_val,
-                                               alert_name="Low Volume breakout", scan_name="Low Volume Scanner")
+    lv_info, lv_why = _lowvol_trade_info(symbol, category, token)
+    if not lv_info:
+        return jsonify({"status": "error",
+                        "message": f"No low-volume candle yet ({lv_why}) - its low is the stop of a Low Volume trade, so there is nothing to set it from."}), 422
+    created, skip_reason = _open_trade_if_free(symbol, category, price_val, alert_name="Low Volume breakout",
+                                               scan_name="Low Volume Scanner", lv_info=lv_info)
     if not created:
         return jsonify({"status": "error", "message": skip_reason or "Entry was skipped"}), 422
     return jsonify({"status": "ok", "symbol": symbol, "category": category})
@@ -12172,6 +12263,16 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
 
         if isinstance(strategy, str) and strategy.startswith("LAB:"):
             t["stop_info"] = _lab_stop_info(t)
+            t["atr_value"] = None
+            continue
+
+        if strategy == "LV_STOP":
+            if t.get("lv_stop") is not None:
+                buy = t.get("direction") == "Buy"
+                t["stop_info"] = (f"LV stop: stock {'<=' if buy else '>='} {t['lv_stop']:g} "
+                                  f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)")
+            else:
+                t["stop_info"] = None
             t["atr_value"] = None
             continue
 
@@ -12669,7 +12770,7 @@ PAPER_HARD_STOP_PCT = 2.0
 # of that strategy's own PAPER-side logic - so the real contractual risk
 # on the live side is simpler and more uniform than the paper side.
 NO_BROKER_STOP_STRATEGIES_LIVE = frozenset({
-    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE",
+    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE", "LV_STOP",
 })
 LIVE_HARD_STOP_PCT = 2.0
 
@@ -16112,6 +16213,15 @@ def _rule_note(t: dict) -> str:
     """Exit-rule note plus, when known, how the 9:15 volume looked at entry (and
     whether it picked the exit rule). Shown as the small line under the symbol."""
     parts = [_rule_note_core(t)]
+    if t.get("strategy") == "LV_STOP":
+        parts[0] = ""                     # the Low Volume tag below already says which rule runs
+    if t.get("scan_name") == "Low Volume Scanner":
+        buy = t.get("direction") == "Buy"
+        if t.get("lv_stop") is not None:
+            parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g} on the stock ({'low' if buy else 'high'} of the "
+                            f"{t.get('lv_candle_time') or '?'} low-volume candle)")
+        else:
+            parts.insert(0, "LOW VOLUME TRADE")
     try:
         st = json.loads(t.get("lab_state") or "{}")
     except Exception:
@@ -16767,6 +16877,7 @@ def paper_trading_live_toggle():
 VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE")
 
 STRATEGY_DESCRIPTIONS = {
+    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. When the stock's price reaches it the option is sold. In live trading nothing rests at the broker; this app sells at market. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
