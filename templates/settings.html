@@ -541,6 +541,24 @@
     </span>
   </div>
 
+  <div class="settings-box">
+    <span style="font-weight: 600;">Low Volume target</span>
+    <span>Target</span>
+    <input type="text" id="lvTargetR" value="{{ '%g' % lv_target.r }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveLvTarget()" title="Target as a multiple of the stop distance (R) on the STOCK. 2 = reward is 2x the risk. 0 = OFF.">
+    <span>x stop distance</span>
+    <select id="lvTargetSides" onchange="saveLvTarget()" title="Which Low Volume trades get the target. The research so far favours Sell only.">
+      <option value="sell" {% if lv_target.sides == 'sell' %}selected{% endif %}>Sell only</option>
+      <option value="buy" {% if lv_target.sides == 'buy' %}selected{% endif %}>Buy only</option>
+      <option value="both" {% if lv_target.sides == 'both' %}selected{% endif %}>Buy and Sell</option>
+    </select>
+    <span>only if stop distance %</span>
+    <input type="text" id="lvTargetMin" value="{{ '%g' % lv_target.min_stop }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveLvTarget()" title="Minimum stop distance (% of the stock's price). 0 = no minimum.">
+    <span>to</span>
+    <input type="text" id="lvTargetMax" value="{{ '%g' % lv_target.max_stop }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveLvTarget()" title="Maximum stop distance (% of the stock's price). 0 = no maximum.">
+    <span class="token-status" id="lvTargetStatus">{% if lv_target.r > 0 %}ON - {{ lv_target.sides }}: the option is sold when the stock moves {{ '%g' % lv_target.r }} x the stop distance in your favour{% else %}OFF - Low Volume trades exit only on the candle-close stop, the volume exit or end of day{% endif %}</span>
+    <span class="token-status">Fixed when the trade opens (new trades only). The stop is unchanged. Use the Low Volume research on Market EYE to pick the multiple; leave the band at 0 to 0 for no limit.</span>
+  </div>
+
   <div class="settings-box er-card" id="erCard">
     <div class="er-head">
       <label class="switch"><input type="checkbox" id="erEnabled" onchange="saveEntryRule()"><span class="slider"></span></label>
@@ -1212,6 +1230,29 @@
         statusEl.textContent = result.sector_filter_enabled
           ? `ON - ${rule}; everything else is skipped`
           : "OFF - every alert can open a trade, regardless of its sector's performance";
+      } catch (err) {
+        statusEl.textContent = "Failed to update - see console";
+        console.error(err);
+      }
+    }
+
+    async function saveLvTarget() {
+      const statusEl = document.getElementById("lvTargetStatus");
+      const body = {
+        r: parseFloat(document.getElementById("lvTargetR").value) || 0,
+        sides: document.getElementById("lvTargetSides").value,
+        min_stop: parseFloat(document.getElementById("lvTargetMin").value) || 0,
+        max_stop: parseFloat(document.getElementById("lvTargetMax").value) || 0,
+      };
+      try {
+        const res = await fetch("/api/paper-trading/lv-target", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        const d = await res.json();
+        document.getElementById("lvTargetR").value = d.r;
+        document.getElementById("lvTargetMin").value = d.min_stop;
+        document.getElementById("lvTargetMax").value = d.max_stop;
+        statusEl.textContent = d.r > 0
+          ? `ON - ${d.sides}: the option is sold when the stock moves ${d.r} x the stop distance in your favour`
+          : "OFF - Low Volume trades exit only on the candle-close stop, the volume exit or end of day";
       } catch (err) {
         statusEl.textContent = "Failed to update - see console";
         console.error(err);

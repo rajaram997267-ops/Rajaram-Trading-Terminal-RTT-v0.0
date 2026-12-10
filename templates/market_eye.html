@@ -292,9 +292,27 @@
       }).join("");
       const t2 = '<h4 style="margin:14px 0 4px;">If you add a target (exit at the target, the stop, or 15:15 &mdash; whichever comes first)</h4><div class="wrap"><table><thead><tr><th>Target (stock %)</th><th>All: reached / avg result</th><th>Buy</th><th>Sell</th><th>Passing auto filters</th></tr></thead><tbody>' + tt + "</tbody></table></div>" +
         '<div class="sub" style="margin-top:4px;">Avg result = the average % per breakout on the stock, with the stop as defined above. Compare it with &ldquo;Avg result, no target&rdquo; in the first table: a target only helps where this number is higher. A target high up looks good on the hit rate but loses its edge, because most of the time the stop or the close comes first.</div>';
+      // ---- Risk : reward view: the target is a multiple of each breakout's own stop distance (R) ----
+      const rc = z => z ? f(z.hit_pct, "%") + ' <span class="mut">/</span> <span class="' + cls(z.avg_r) + '">' + (z.avg_r > 0 ? "+" : "") + z.avg_r + "R</span>" : '<span class="mut">-</span>';
+      const rg = r.groups.slice(0, 3);
+      const rt = (r.r_targets || []).map((k, i) => "<tr><td><b>" + k + "R</b> <span class=\"mut\">(break-even " + (rg[0].r_targets && rg[0].r_targets.rows[i] ? rg[0].r_targets.rows[i].breakeven_pct : "-") + "%)</span></td>" +
+        rg.map(g => "<td>" + rc(g.r_targets && g.r_targets.rows && g.r_targets.rows[i]) + "</td>").join("") + "</tr>").join("");
+      const medRow = "<tr><td><b>Median best move &divide; stop</b></td>" + rg.map(g => "<td>" + (g.r_targets && g.r_targets.n ? g.r_targets.median_mfe_r + "R" : '<span class="mut">-</span>') + "</td>").join("") + "</tr>" +
+        "<tr><td><b>Avg result, no target</b></td>" + rg.map(g => '<td class="' + (g.r_targets && g.r_targets.n ? cls(g.r_targets.avg_r_no_target) : "") + '">' + (g.r_targets && g.r_targets.n ? (g.r_targets.avg_r_no_target > 0 ? "+" : "") + g.r_targets.avg_r_no_target + "R" : "-") + "</td>").join("") + "</tr>";
+      const r1 = '<h4 style="margin:14px 0 4px;">Risk : reward &mdash; target as a multiple of the stop distance (R)</h4><div class="wrap"><table><thead><tr><th>Target (R = your stop distance)</th>' +
+        rg.map(g => "<th>" + g.label + "<br><span class=\"mut\">reached / avg result per trade</span></th>").join("") + "</tr></thead><tbody>" + rt + medRow + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:4px;">R = the distance from entry to the low-volume candle\'s stop. A target of 2R means reward = 2 &times; risk. A target pays only when the reached % is above its break-even (1 &divide; (1 + R)): 1R needs 50%, 2R needs 33%, 3R needs 25%. Avg result is in R per trade (stop &asymp; &minus;1R or a bit worse, because the stop is a candle <i>close</i>).</div>';
+      const bandRows = ["Sell", "Buy", "All"].map(side => {
+        const g = side === "All" ? r.groups[0] : (side === "Buy" ? r.groups[1] : r.groups[2]);
+        return (g.r_bands || []).map((b, bi) => "<tr><td>" + (bi === 0 ? "<b>" + side + "</b>" : "") + "</td><td>" + b.label + "</td><td>" + (b.n || 0) + "</td>" +
+          (r.r_targets || []).map((k, i) => "<td>" + rc(b.n ? b.rows[i] : null) + "</td>").join("") + "</tr>").join("");
+      }).join("");
+      const r2 = '<h4 style="margin:14px 0 4px;">Same, split by stop distance (% of the stock\'s price)</h4><div class="wrap"><table><thead><tr><th>Side</th><th>Stop distance</th><th>Breakouts</th>' +
+        (r.r_targets || []).map(k => "<th>" + k + "R</th>").join("") + "</tr></thead><tbody>" + bandRows + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:4px;">Small groups (under ~20 breakouts) swing a lot &mdash; treat a band as a hint, not a rule. The target can be switched on in Settings &rarr; Low Volume target.</div>';
       const srows = r.setups.slice(0, 300).map(x => "<tr><td>" + x.date + "</td><td><b>" + esc(x.symbol) + "</b>" + (x.traded ? ' <span class="fam" title="You took a trade on this stock that day">traded</span>' : "") + "</td><td>" + x.side + "</td><td>" + x.lv_time + "</td><td>" + x.signal + "</td><td>" + x.entry + "</td><td>" + x.stop + "</td><td>" + f(x.risk_pct, "%") + "</td><td>" + f(x.chase_pct, "%") + "</td><td>" + f(x.bo_vol_x, "\u00d7") + '</td><td class="pos">' + f(x.best_pct, "%") + "</td><td>" + (x.stop_hm || '<span class="mut">no</span>') + '</td><td class="' + cls(x.result_pct) + '">' + f(x.result_pct, "%") + "</td></tr>").join("");
       const t3 = '<h4 style="margin:14px 0 4px;">Every breakout (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Low-vol candle</th><th>Signal</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Past the level</th><th>Breakout vol &times; LV candle</th><th>Best move before stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
-      $("lvrOut").innerHTML = head + t1 + t2 + t3;
+      $("lvrOut").innerHTML = head + r1 + r2 + t1 + t2 + t3;
     }
     document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = lvrPoll; });
 
