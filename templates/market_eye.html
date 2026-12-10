@@ -97,6 +97,14 @@
     <span id="gbStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="gbOut"></div>
 
+  <h3>Inside-bar break notes &mdash; what happened after the break <span class="fam">(live log)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">Every time the app sees a stock <b>break the previous day's inside-bar high (Buy) / low (Sell)</b> it writes a note: the time, the price and the day volume (vs average) at that moment, when volume first reached the average, and then the best and last price after it. It keeps noting while the market is open even with no page open. The time is when the app <i>noticed</i> the break, up to a few minutes after it happened (it reads 5-minute candles). Results are measured <b>from the noted price</b>, so they show what you could have captured, not the whole day's move. It starts from the day this version is deployed, so give it a few weeks.</div>
+  <div class="ctl">Last <select id="ibnDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>90</option></select> days
+    <button id="ibnRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Load notes</button>
+    <a href="/export/ib-breaks.csv" style="margin-left:10px;font-size:12px;">download all notes (CSV)</a>
+    <span id="ibnStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="ibnOut"></div>
+
   <h3>Previous-day inside bar &mdash; did it work? <span class="fam">(backtest)</span></h3>
   <div class="sub" style="margin-bottom:8px;">For every Buy / Sell alert of the last trading days: was the <b>previous day an inside bar</b>, did the day <b>break its high (Buy) / low (Sell)</b>, was the day's volume at or above the average, and how did the stock finish. The <b>control rows</b> do the same for an ordinary break of yesterday's high / low, so you can see whether the inside bar adds anything beyond a normal breakout. <b>Alerts</b> = every alerted stock-day; <b>Trades</b> = your closed paper trades on those stock-days. Read the numbers with these limits in mind: day % and "closed in direction" start from the previous close, so they include the move before the alert; "day volume" here is the <i>whole day's</i> volume vs the 10-day average (the live badge uses volume so far); and a break is detected from the day's high, so those rows lean positive by construction &mdash; compare them with the control rows, not with zero.</div>
   <div class="ctl">Last <select id="ibDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
@@ -243,6 +251,27 @@
       } catch (e) { $("flhStatus").textContent = "Could not load the history."; }
     }
     document.addEventListener("DOMContentLoaded", () => { $("flhRun").onclick = runFlowHistory; });
+
+    // ---------- Inside-bar break notes ----------
+    async function loadIbNotes() {
+      $("ibnStatus").textContent = "Loading...";
+      try {
+        const d = await (await fetch("/api/ib-break-log?days=" + $("ibnDays").value)).json();
+        if (d.error) { $("ibnStatus").textContent = d.error; return; }
+        const rows = d.rows || [];
+        if (!rows.length) { $("ibnOut").innerHTML = ""; $("ibnStatus").textContent = "No breaks noted yet. Notes start when a stock with yesterday's inside bar breaks its level during market hours."; return; }
+        const f = (v, s) => v == null ? '<span class="mut">-</span>' : v + (s || "");
+        const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+        const sm = d.summary;
+        const card = (title, x) => '<div class="card">' + title + "<b>" + (x.n ? x.n + " breaks" : "none yet") + "</b><small>" + (x.n ? "Last price " + (x.avg_last > 0 ? "+" : "") + x.avg_last + "% from the note on average; best swing +" + x.avg_best + "%; " + x.up_pct + "% ended up in the break's direction." : "") + "</small></div>";
+        $("ibnOut").innerHTML = '<div class="cards">' + card("Volume already \u2265 average when noticed", sm.vol_ok_when_seen) + card("Volume still below average when noticed", sm.vol_below_when_seen) + card("From the moment volume reached the average", sm.from_vol_ok_moment) + "</div>" +
+          '<div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Noticed</th><th>Level broken</th><th>Price then</th><th>Day vol \u00d7 avg</th><th>Volume \u2265 avg at</th><th>After: last %</th><th>After: best %</th><th>Last price at</th></tr></thead><tbody>' +
+          rows.map(r => "<tr><td>" + r.date + "</td><td><b>" + esc(r.symbol) + "</b></td><td>" + r.category + "</td><td>" + (r.first_seen || "-") + "</td><td>" + f(r.level) + "</td><td>" + f(r.price_seen) + "</td><td>" + f(r.vol_x_seen, "\u00d7") + "</td><td>" + (r.vol_ok_time ? r.vol_ok_time + " @ " + f(r.vol_ok_price) : '<span class="mut">not yet</span>') +
+            '</td><td class="' + cls(r.last_after_pct) + '">' + f(r.last_after_pct, "%") + '</td><td class="' + cls(r.best_after_pct) + '">' + f(r.best_after_pct, "%") + "</td><td>" + (r.last_time || "-") + "</td></tr>").join("") + "</tbody></table></div>";
+        $("ibnStatus").textContent = rows.length + " break(s) noted over " + d.days + " day(s).";
+      } catch (e) { $("ibnStatus").textContent = "Could not load the notes."; }
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("ibnRun").onclick = loadIbNotes; });
 
     // ---------- Previous-day inside-bar backtest ----------
     let ibLast = null, ibTimer = null;
