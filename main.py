@@ -6289,6 +6289,173 @@ def api_ib_backtest():
     return jsonify(out)
 
 
+# ---------------------------------------------------------------------------
+# LOW VOLUME RESEARCH (Market EYE): replays every Low Volume setup of past days from the stored 09:30 lists + that day's
+# 5-minute candles, exactly as the Low Volume tab reads them (_lowvol_analyze), and measures what the stock did after
+# the breakout: how far it ran before the stop (a 5-min close beyond the low-volume candle's low / high) and where a
+# target would have worked. All numbers are on the STOCK in %, not on the option.
+# ---------------------------------------------------------------------------
+LV_TARGETS = [0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+LV_SIGNAL_CUTOFF = "14:45"        # no entries after this (the breakout candle must close by then)
+LV_EOD_HM = "15:15"               # a position still open is closed at the close of the last candle starting before this
+
+
+def _lv_replay(candles: list, side: str) -> dict | None:
+    """candles: one day's 5-min candles [{hm, o, h, l, c, v}] oldest first. Finds the first Low Volume breakout of the
+    day for this side, enters at the close of the candle on which it is first seen, and walks the rest of the day.
+    Returns None when there was no breakout (or it came after the cutoff). Pure function."""
+    buy = side == "Buy"
+    for k in range(4, len(candles) + 1):
+        a = _lowvol_analyze(candles[:k], side, None)
+        if a.get("state") != "breakout":
+            continue
+        sig = candles[k - 1]
+        end_h, end_m = divmod(int(sig["hm"][:2]) * 60 + int(sig["hm"][3:]) + 5, 60)
+        sig_hm = f"{end_h:02d}:{end_m:02d}"
+        if sig_hm > LV_SIGNAL_CUTOFF:
+            return None
+        entry, stop, level = sig["c"], a["stop"], a["level"]
+        if not entry or entry <= 0:
+            return None
+        risk = ((entry - stop) if buy else (stop - entry)) / entry * 100.0
+        chase = ((entry - level) / level * 100.0) * (1 if buy else -1) if level else None
+        best, stop_hit = 0.0, None
+        last_close = entry
+        for c in candles[k:]:
+            if c["hm"] >= LV_EOD_HM:
+                break
+            fav = ((c["h"] - entry) if buy else (entry - c["l"])) / entry * 100.0
+            best = max(best, fav)
+            last_close = c["c"]
+            if (buy and c["c"] < stop) or ((not buy) and c["c"] > stop):
+                stop_hit = {"hm": c["hm"], "pct": round(((c["c"] - entry) if buy else (entry - c["c"])) / entry * 100.0, 2)}
+                break
+        eod_pct = round(((last_close - entry) if buy else (entry - last_close)) / entry * 100.0, 2)
+        return {"side": side, "signal": sig_hm, "lv_time": a.get("lv_time"), "entry": round(entry, 2), "stop": stop,
+                "risk_pct": round(risk, 2), "chase_pct": None if chase is None else round(chase, 2),
+                "bo_vol_x": a.get("bo_vol_x"), "bo_ago": a.get("bo_ago", 0), "best_pct": round(best, 2),
+                "stop_hm": stop_hit["hm"] if stop_hit else None,
+                "result_pct": stop_hit["pct"] if stop_hit else eod_pct, "eod_pct": eod_pct}
+    return None
+
+
+def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
+    """setups: [{date, symbol, ...result of _lv_replay}], trades: real Low Volume trades [{d, sym, pnl, pnl_pct}]."""
+    traded = {(t["d"], t["sym"]) for t in trades}
+    for r in setups:
+        r["traded"] = (r["date"], r["symbol"]) in traded
+        r["auto_ok"] = (r["bo_ago"] <= cfg["max_age"] and (r["bo_vol_x"] or 0) >= cfg["min_bo_vol_x"]
+                        and (r["chase_pct"] is None or r["chase_pct"] <= cfg["max_chase_pct"]))
+
+    def stats(rows: list) -> dict:
+        n = len(rows)
+        if not n:
+            return {"n": 0}
+        best = sorted(r["best_pct"] for r in rows)
+        out = {"n": n, "stop_hit_pct": round(sum(1 for r in rows if r["stop_hm"]) / n * 100, 1),
+               "avg_risk": round(sum(r["risk_pct"] for r in rows) / n, 2),
+               "avg_best": round(sum(best) / n, 2), "median_best": round(best[n // 2] if n % 2 else (best[n // 2 - 1] + best[n // 2]) / 2, 2),
+               "avg_result": round(sum(r["result_pct"] for r in rows) / n, 2),
+               "reach": {str(t): round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1) for t in LV_TARGETS},
+               "targets": []}
+        out["rr"] = round(out["avg_best"] / out["avg_risk"], 2) if out["avg_risk"] else None
+        for t in LV_TARGETS:
+            res = [t if r["best_pct"] >= t else r["result_pct"] for r in rows]
+            out["targets"].append({"target": t, "hit_pct": round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1),
+                                   "avg_result": round(sum(res) / n, 2)})
+        return out
+    groups = [("All breakouts", setups), ("Buy (top gainers)", [r for r in setups if r["side"] == "Buy"]),
+              ("Sell (top losers)", [r for r in setups if r["side"] == "Sell"]),
+              ("Passing your auto-entry filters", [r for r in setups if r["auto_ok"]])]
+    tn = len(trades)
+    pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
+    return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
+            "trades": {"n": tn, "win_pct": round(sum(1 for t in trades if (t["pnl"] or 0) > 0) / tn * 100, 1) if tn else None,
+                       "avg_pnl_pct": round(sum(pcts) / len(pcts), 2) if pcts else None,
+                       "total_pnl": round(sum((t["pnl"] or 0) for t in trades), 0) if tn else 0},
+            "cfg": cfg, "targets": LV_TARGETS}
+
+
+_lv_res: dict = {}
+_lv_res_lock = threading.Lock()
+
+
+def _lv_research_worker(days: int, token: str) -> None:
+    st = _lv_res[days]
+    try:
+        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
+        dates = []
+        while len(dates) < days:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+        jobs = []
+        for dd in dates:
+            snap = _lowvol_load_snapshot(dd)
+            if not snap:
+                continue
+            for r in snap.get("gainers", []):
+                jobs.append((dd, r["symbol"], "Buy"))
+            for r in snap.get("losers", []):
+                jobs.append((dd, r["symbol"], "Sell"))
+        st["total"], st["days_with_list"] = len(jobs), len({j[0] for j in jobs})
+        setups = []
+        for dd, sym, side in jobs:
+            key = get_instrument_key(sym)
+            if key:
+                try:
+                    raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/minutes/5/{dd}/{dd}", token)
+                    candles = [{"hm": str(c[0])[11:16], "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)}
+                               for c in raw if str(c[0])[:10] == dd]
+                    res = _lv_replay(candles, side) if len(candles) >= 5 else None
+                    if res:
+                        setups.append({"date": dd, "symbol": sym, **res})
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            st["done"] += 1
+        trades = []
+        lo_t = (datetime.strptime(min(dates), "%Y-%m-%d") - IST_OFFSET).isoformat()
+        hi_t = (datetime.strptime(max(dates), "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+        with get_db() as conn:
+            for r in conn.execute("SELECT symbol, entry_time, pnl, pnl_pct FROM paper_trades WHERE scan_name = 'Low Volume Scanner' "
+                                  "AND pnl IS NOT NULL AND entry_time >= ? AND entry_time < ?", (lo_t, hi_t)).fetchall():
+                try:
+                    trades.append({"d": (datetime.fromisoformat(r["entry_time"]) + IST_OFFSET).strftime("%Y-%m-%d"),
+                                   "sym": (r["symbol"] or "").strip().upper(), "pnl": r["pnl"], "pnl_pct": r["pnl_pct"]})
+                except (TypeError, ValueError):
+                    pass
+        setups.sort(key=lambda r: (r["date"], r["signal"]), reverse=True)
+        st["result"] = _lv_research_calc(setups, trades, _lowvol_auto_cfg())
+        st["state"] = "done"
+    except Exception as e:
+        st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
+    finally:
+        st["finished"] = time.time()
+
+
+@app.route("/api/lv-research")
+def api_lv_research():
+    """?days=N (5-60, default 20) [&refresh=1] -> {state: running|done|error, done, total, result}. Candles are downloaded
+    in a background thread (one call per stock-day of the stored 09:30 lists); the page polls until state is done."""
+    try:
+        days = max(5, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        days = 20
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved"}), 400
+    with _lv_res_lock:
+        st = _lv_res.get(days)
+        stale = (st is None or (st["state"] == "running" and time.time() - st["started"] > 1200)
+                 or (st["state"] != "running" and (request.args.get("refresh") or time.time() - (st.get("finished") or 0) > 1800)))
+        if stale:
+            st = _lv_res[days] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
+            threading.Thread(target=_lv_research_worker, args=(days, token), daemon=True, name="lv-research").start()
+        out = {k: v for k, v in st.items() if k not in ("started", "finished")}
+    return jsonify(out)
+
+
 @app.route("/api/flow-leaders")
 def api_flow_leaders():
     """?date=YYYY-MM-DD -> the flow-IN / flow-OUT leader sectors and their F&O stocks, each with its % change
