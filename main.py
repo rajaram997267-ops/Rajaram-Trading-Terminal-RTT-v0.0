@@ -6356,7 +6356,7 @@ def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
                "avg_risk": round(sum(r["risk_pct"] for r in rows) / n, 2),
                "avg_best": round(sum(best) / n, 2), "median_best": round(best[n // 2] if n % 2 else (best[n // 2 - 1] + best[n // 2]) / 2, 2),
                "avg_result": round(sum(r["result_pct"] for r in rows) / n, 2),
-               "reach": {str(t): round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1) for t in LV_TARGETS},
+               "reach": [round(sum(1 for r in rows if r["best_pct"] >= t) / n * 100, 1) for t in LV_TARGETS],   # same order as LV_TARGETS
                "targets": []}
         out["rr"] = round(out["avg_best"] / out["avg_risk"], 2) if out["avg_risk"] else None
         for t in LV_TARGETS:
