@@ -2456,7 +2456,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                 elif entry_strategy == "LV_STOP":
                                     sl_note = (
                                         "Low Volume trade: no broker-side stop placed - the stop is the low-volume candle's "
-                                        "low (Buy) / high (Sell) on the stock, watched by this app, which then sells at market. "
+                                        "low (Buy) / high (Sell) on the stock; this app sells at market when a 5-min candle CLOSES beyond it. "
                                         "No safety net if this app goes down."
                                     )
                                 elif entry_strategy == "VOL_FADE":
@@ -9946,12 +9946,14 @@ def _run_paper_trade_check_impl() -> dict:
                     volume_exit_reason = None
 
             # LV_STOP (Low Volume trades): the stop is a price on the STOCK, the low of the low-volume candle (Buy) / its
-            # high (Sell), fixed at entry. Computed once here so the paper and the live branches below agree.
+            # high (Sell), fixed at entry; it triggers when a 5-min candle CLOSES beyond it. Computed once here so the
+            # paper and the live branches below agree.
             lv_stop_reason = None
             if strategy == "LV_STOP" and trade["lv_stop"]:
                 try:
                     lv_stop_reason = _lv_stop_hit_reason(symbol, trade["direction"], float(trade["lv_stop"]),
-                                                         trade["lv_candle_time"], access_token)
+                                                         trade["lv_candle_time"], access_token,
+                                                         datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET)
                 except Exception:
                     lv_stop_reason = None
 
@@ -10402,7 +10404,8 @@ def _run_paper_trade_check_impl() -> dict:
                             exit_reason = f"Trailing stop ({stop_pct:g}%) after ATR phase"
 
             elif strategy == "LV_STOP":
-                # Low Volume trade: the only price stop is the low-volume candle's low (Buy) / high (Sell) on the STOCK.
+                # Low Volume trade: the only price stop is the low-volume candle's low (Buy) / high (Sell) on the STOCK,
+                # hit when a 5-min candle closes beyond it.
                 # Other exits: the Settings volume exit if it is on, the end-of-day exit, or you closing it by hand.
                 if lv_stop_reason:
                     exited, exit_price = True, last_price
@@ -11021,7 +11024,7 @@ def _run_paper_trade_check_impl() -> dict:
                     live_exited = True
                     live_exit_reason_val = f"{lab_live_reason} (live)"
             elif strategy == "LV_STOP":
-                # Low Volume trade, live side: the same stock-price stop closes the real position (market sell). No broker
+                # Low Volume trade, live side: the same 5-min-close stop closes the real position (market sell). No broker
                 # stop order is placed for it and no default +2% trail is applied.
                 if lv_stop_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
@@ -11847,27 +11850,45 @@ def _lowvol_trade_info(symbol: str, side: str, token: str | None):
     return {"stop": a["stop"], "level": a["level"], "time": a.get("lv_time")}, None
 
 
-_lv_ltp_cache: dict = {}
+_lv_candle_cache: dict = {}
 
 
-def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None) -> str | None:
-    """Exit reason when the STOCK's last price has reached the Low Volume stop (<= the candle's low for a Buy, >= its high
-    for a Sell), else None. One LTP call, cached 2 s (only one trade is ever open)."""
+def _lv_closed_5m(symbol: str, token: str) -> list:
+    """[(candle start IST, close)] of today's COMPLETED 5-minute candles of the stock. Cached 10 s (not per 5-minute
+    slot), so a candle that has just closed is picked up on the next pass even if Upstox published it a little late."""
+    hit = _lv_candle_cache.get(symbol)
+    if hit and time.time() - hit[0] < 10:
+        return hit[1]
     key = get_instrument_key(symbol)
-    if not key or not token:
-        return None
-    hit = _lv_ltp_cache.get(symbol)
-    if hit and time.time() - hit[0] < 2:
-        ltp = hit[1]
-    else:
-        ltp = get_ltp(key, token)
-        _lv_ltp_cache[symbol] = (time.time(), ltp)
-    if not ltp:
+    if not key:
+        return []
+    raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5", token)
+    now_ist = datetime.utcnow() + IST_OFFSET
+    today = now_ist.strftime("%Y-%m-%d")
+    out = []
+    for c in raw:
+        st = _to_naive_ist(str(c[0]))
+        if st.strftime("%Y-%m-%d") != today or st + timedelta(minutes=5) > now_ist:     # other day / still forming
+            continue
+        out.append((st, float(c[4])))
+    _lv_candle_cache[symbol] = (time.time(), out)
+    return out
+
+
+def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None,
+                        entry_ist: datetime | None = None) -> str | None:
+    """Exit reason when a 5-minute candle of the STOCK has CLOSED beyond the Low Volume stop - below it for a Buy, above it
+    for a Sell - among the candles that closed after the trade opened. A price that only touches the level inside a
+    candle does not exit. None otherwise."""
+    if not token:
         return None
     buy = direction == "Buy"
-    if (buy and ltp <= stop) or ((not buy) and ltp >= stop):
-        return (f"Low Volume stop: {symbol} {float(ltp):g} {'<=' if buy else '>='} {stop:g} "
-                f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle)")
+    for st, close in _lv_closed_5m(symbol, token):
+        if entry_ist is not None and st + timedelta(minutes=5) <= entry_ist:
+            continue                                      # that candle closed before this trade opened
+        if (buy and close < stop) or ((not buy) and close > stop):
+            return (f"Low Volume stop: {st.strftime('%H:%M')} 5-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
+                    f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle)")
     return None
 
 
@@ -12269,7 +12290,7 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
         if strategy == "LV_STOP":
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
-                t["stop_info"] = (f"LV stop: stock {'<=' if buy else '>='} {t['lv_stop']:g} "
+                t["stop_info"] = (f"LV stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
                                   f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)")
             else:
                 t["stop_info"] = None
@@ -16218,8 +16239,8 @@ def _rule_note(t: dict) -> str:
     if t.get("scan_name") == "Low Volume Scanner":
         buy = t.get("direction") == "Buy"
         if t.get("lv_stop") is not None:
-            parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g} on the stock ({'low' if buy else 'high'} of the "
-                            f"{t.get('lv_candle_time') or '?'} low-volume candle)")
+            parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if buy else 'above'} it "
+                            f"({'low' if buy else 'high'} of the {t.get('lv_candle_time') or '?'} low-volume candle)")
         else:
             parts.insert(0, "LOW VOLUME TRADE")
     try:
@@ -16877,7 +16898,7 @@ def paper_trading_live_toggle():
 VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE")
 
 STRATEGY_DESCRIPTIONS = {
-    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. When the stock's price reaches it the option is sold. In live trading nothing rests at the broker; this app sells at market. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
+    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. In live trading nothing rests at the broker; this app sells at market. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
