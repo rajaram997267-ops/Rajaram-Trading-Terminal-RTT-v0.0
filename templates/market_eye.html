@@ -282,7 +282,7 @@
         '<div class="card">Typical stop distance<b>' + f(all.avg_risk, "%") + '</b><small>average gap between entry and the low-volume candle\'s low / high</small></div>' +
         '<div class="card">Best move before the stop<b>' + f(all.avg_best, "%") + '</b><small>average; median ' + f(all.median_best, "%") + ". Stop hit on " + f(all.stop_hit_pct, "%") + " of breakouts.</small></div></div>";
       const rows = r.groups.map(g => g.n ? "<tr><td><b>" + g.label + "</b></td><td>" + g.n + "</td><td>" + f(g.stop_hit_pct, "%") + "</td><td>" + f(g.avg_risk, "%") + '</td><td class="pos">' + f(g.avg_best, "%") + "</td><td>" + f(g.median_best, "%") + "</td><td>" + f(g.rr, "") + "</td>" +
-        r.targets.map(t => "<td>" + f(g.reach[String(t)], "%") + "</td>").join("") + '<td class="' + cls(g.avg_result) + '">' + f(g.avg_result, "%") + "</td></tr>" : "<tr><td><b>" + g.label + '</b></td><td colspan="' + (7 + r.targets.length) + '"><span class="mut">no breakouts</span></td></tr>').join("");
+        r.targets.map((t, i) => "<td>" + f(g.reach[i], "%") + "</td>").join("") + '<td class="' + cls(g.avg_result) + '">' + f(g.avg_result, "%") + "</td></tr>" : "<tr><td><b>" + g.label + '</b></td><td colspan="' + (7 + r.targets.length) + '"><span class="mut">no breakouts</span></td></tr>').join("");
       const t1 = '<div class="wrap"><table><thead><tr><th>Group</th><th>Breakouts</th><th>Stop hit</th><th>Avg stop distance</th><th>Avg best move before stop</th><th>Median</th><th>Best move &divide; stop distance</th>' +
         r.targets.map(t => "<th>Reached +" + t + "%</th>").join("") + "<th>Avg result, no target</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
       const tt = all.targets.map((x, i) => {
