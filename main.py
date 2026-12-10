@@ -829,6 +829,30 @@ def init_db():
             )
             """
         )
+        # Notes of previous-day inside-bar BREAKS, written the first time the app sees one (see _ib_log_note).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ib_break_log (
+                date TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                category TEXT NOT NULL,
+                ib_date TEXT,
+                level DOUBLE PRECISION,
+                first_seen TEXT,
+                price_seen DOUBLE PRECISION,
+                vol_x_seen DOUBLE PRECISION,
+                vol_ok_seen INTEGER,
+                vol_ok_time TEXT,
+                vol_ok_price DOUBLE PRECISION,
+                vol_ok_x DOUBLE PRECISION,
+                max_px DOUBLE PRECISION,
+                min_px DOUBLE PRECISION,
+                last_px DOUBLE PRECISION,
+                last_time TEXT,
+                PRIMARY KEY (date, symbol, category)
+            )
+            """
+        )
         # Funds added to / removed from the PAPER account, kept apart from the
         # trades themselves so topping up never touches (or re-bases) the
         # trade history - see get_current_capital / attach_running_balance.
@@ -4201,6 +4225,7 @@ def _daily_ib_worker(symbols: list, date_str: str, token: str) -> None:
 def _attach_daily_ib(items: list, date_str: str, token: str | None) -> None:
     """Adds 'daily_ib' to every alert / row. Call AFTER _attach_volume_readings (it uses the row's fc / day_vol).
     Missing stocks are fetched in the background, so the badge appears on a following refresh, never blocks a page."""
+    now_ist_ib = datetime.utcnow() + IST_OFFSET
     syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol")}
     if token and syms:
         with _daily_ib_lock:
@@ -4219,6 +4244,97 @@ def _attach_daily_ib(items: list, date_str: str, token: str | None) -> None:
         fc = a.get("fc") or {}
         a["daily_ib"] = _daily_ib_view(info, a.get("category"), fc.get("day_high_px"), fc.get("day_low_px"),
                                        fc.get("last_px"), (a.get("day_vol") or {}).get("x_daily"))
+        if a["daily_ib"] and a["daily_ib"].get("broke") and date_str == now_ist_ib.strftime("%Y-%m-%d") and fc:
+            try:
+                _ib_log_note(date_str, sym, a.get("category"), a["daily_ib"], fc, (a.get("day_vol") or {}).get("x_daily"), now_ist_ib)
+            except Exception as e:
+                print(f"[ib-log] note failed: {type(e).__name__}: {e}", flush=True)
+
+
+_ib_log_state: dict = {}              # (date, symbol, category) -> live state of one noted break
+_ib_log_lock = threading.Lock()
+
+
+def _ib_log_note(date_str: str, sym: str, cat: str, view: dict, fc: dict, vol_x, now_ist: datetime) -> None:
+    """Writes down a previous-day inside-bar break the first time it is seen today: the time, the price and the day volume
+    (vs average) at that moment, and later the time / price when volume first reaches the average, plus the high, low and
+    last price after the break. Called from _attach_daily_ib for today's rows (Dashboard, Low Volume, background loop).
+    The time is when the APP noticed it, so it can be a few minutes after the actual break (it reads 5-min candles)."""
+    px = fc.get("last_px")
+    if px is None:
+        return
+    key = (date_str, sym, cat)
+    hhmmss = now_ist.strftime("%H:%M:%S")
+    vol_ok = bool(view.get("vol_ok"))
+    with _ib_log_lock:
+        st = _ib_log_state.get(key)
+        if st is None:
+            st = _ib_log_state[key] = {"new": True, "dirty": True, "flushed": 0.0, "first_seen": hhmmss, "price_seen": px,
+                                       "vol_x_seen": vol_x, "vol_ok_seen": 1 if vol_ok else 0,
+                                       "vol_ok_time": hhmmss if vol_ok else None, "vol_ok_price": px if vol_ok else None,
+                                       "vol_ok_x": vol_x if vol_ok else None, "max_px": px, "min_px": px, "last_px": px,
+                                       "last_time": hhmmss, "level": view.get("level"), "ib_date": view.get("date")}
+        else:
+            if vol_ok and st["vol_ok_time"] is None:
+                st.update(vol_ok_time=hhmmss, vol_ok_price=px, vol_ok_x=vol_x, dirty=True)
+            if px != st["last_px"] or px > st["max_px"] or px < st["min_px"]:
+                st.update(max_px=max(st["max_px"], px), min_px=min(st["min_px"], px), last_px=px, last_time=hhmmss, dirty=True)
+        if not st["dirty"] or time.time() - st["flushed"] < 60:
+            return
+        row = dict(st)
+        st["dirty"], st["flushed"], was_new = False, time.time(), st["new"]
+        st["new"] = False
+    try:
+        with get_db() as conn:
+            if was_new:
+                conn.execute("INSERT INTO ib_break_log (date, symbol, category, ib_date, level, first_seen, price_seen, vol_x_seen, "
+                             "vol_ok_seen, vol_ok_time, vol_ok_price, vol_ok_x, max_px, min_px, last_px, last_time) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (date, symbol, category) DO NOTHING",
+                             (date_str, sym, cat, row["ib_date"], row["level"], row["first_seen"], row["price_seen"], row["vol_x_seen"],
+                              row["vol_ok_seen"], row["vol_ok_time"], row["vol_ok_price"], row["vol_ok_x"], row["max_px"],
+                              row["min_px"], row["last_px"], row["last_time"]))
+            # the first note may already exist from before a restart: keep ITS first-seen fields, only move the live ones
+            conn.execute("UPDATE ib_break_log SET max_px = GREATEST(COALESCE(max_px, ?), ?), min_px = LEAST(COALESCE(min_px, ?), ?), "
+                         "last_px = ?, last_time = ?, "
+                         "vol_ok_time = COALESCE(vol_ok_time, ?), vol_ok_price = COALESCE(vol_ok_price, ?), vol_ok_x = COALESCE(vol_ok_x, ?) "
+                         "WHERE date = ? AND symbol = ? AND category = ?",
+                         (row["max_px"], row["max_px"], row["min_px"], row["min_px"], row["last_px"], row["last_time"],
+                          row["vol_ok_time"], row["vol_ok_price"], row["vol_ok_x"], date_str, sym, cat))
+    except Exception as e:
+        print(f"[ib-log] write failed: {type(e).__name__}: {e}", flush=True)
+        with _ib_log_lock:
+            st["dirty"], st["new"] = True, was_new
+
+
+def _ib_log_loop() -> None:
+    """Keeps the notes going while the market is open even if no page is open: every minute it runs today's Buy / Sell
+    alerts through the same readings the Dashboard uses (which also notes any previous-day inside-bar break)."""
+    while True:
+        try:
+            if _is_market_hours_ist() and (datetime.utcnow() + IST_OFFSET).strftime("%H:%M") >= "09:20":
+                token = get_setting("upstox_access_token")
+                today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+                if token:
+                    items = [{"symbol": (a.get("symbol") or "").strip().upper(), "category": categorize(a)}
+                             for a in _alerts_for_ist_date(today)]
+                    items = [i for i in items if i["symbol"] and i["category"] in ("Buy", "Sell")]
+                    if items:
+                        _attach_volume_readings(items, token, True)
+                        _attach_daily_ib(items, today, token)
+        except Exception as e:
+            print(f"[ib-log] loop: {type(e).__name__}: {e}", flush=True)
+        time.sleep(60)
+
+
+_ib_log_thread_started = False
+
+
+def ensure_ib_log_loop_started() -> None:
+    global _ib_log_thread_started
+    if _ib_log_thread_started:
+        return
+    _ib_log_thread_started = True
+    threading.Thread(target=_ib_log_loop, daemon=True, name="ib-log").start()
 
 
 def _flow_qualifies(symbol: str, category: str) -> bool:
@@ -6070,6 +6186,62 @@ def _ib_bt_worker(days: int, token: str) -> None:
         st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
     finally:
         st["finished"] = time.time()
+
+
+@app.route("/api/ib-break-log")
+def api_ib_break_log():
+    """?days=N (default 20) -> the noted previous-day inside-bar breaks with what the stock did after the note, and a
+    summary split by whether day volume was already at or above the average when the break was noticed."""
+    try:
+        n = max(1, min(90, int(request.args.get("days", "20"))))
+    except ValueError:
+        n = 20
+    frm = (datetime.utcnow() + IST_OFFSET - timedelta(days=n * 7 // 5 + 3)).strftime("%Y-%m-%d")
+    try:
+        with get_db() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM ib_break_log WHERE date >= ? ORDER BY date DESC, first_seen DESC", (frm,)).fetchall()]
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    return jsonify(_ib_log_summary(rows[:2000]))
+
+
+def _ib_log_summary(rows: list) -> dict:
+    """Pure: adds direction-aware outcomes to each noted break and the two summaries. 'after' = from the price when the
+    break was noticed (or, for the +vol view, when volume first reached the average)."""
+    out_rows = []
+    for r in rows:
+        buy = r["category"] == "Buy"
+        sg = 1.0 if buy else -1.0
+
+        def pct(base, px):
+            return None if (not base or px is None) else round((px - base) / base * 100.0 * sg, 2)
+        best_px = r["max_px"] if buy else r["min_px"]
+        out_rows.append({**r,
+                         "last_after_pct": pct(r["price_seen"], r["last_px"]), "best_after_pct": pct(r["price_seen"], best_px),
+                         "vol_last_after_pct": pct(r["vol_ok_price"], r["last_px"]), "vol_best_after_pct": pct(r["vol_ok_price"], best_px)})
+
+    def agg(sel, k_last, k_best):
+        v = [x[k_last] for x in sel if x[k_last] is not None]
+        b = [x[k_best] for x in sel if x[k_best] is not None]
+        return {"n": len(v), "avg_last": round(sum(v) / len(v), 2) if v else None,
+                "avg_best": round(sum(b) / len(b), 2) if b else None,
+                "up_pct": round(sum(1 for x in v if x > 0) / len(v) * 100, 1) if v else None}
+    summary = {
+        "vol_ok_when_seen": agg([x for x in out_rows if x["vol_ok_seen"]], "last_after_pct", "best_after_pct"),
+        "vol_below_when_seen": agg([x for x in out_rows if not x["vol_ok_seen"]], "last_after_pct", "best_after_pct"),
+        "from_vol_ok_moment": agg([x for x in out_rows if x["vol_ok_price"] is not None], "vol_last_after_pct", "vol_best_after_pct"),
+    }
+    return {"rows": out_rows, "summary": summary, "days": len({x["date"] for x in out_rows})}
+
+
+@app.route("/export/ib-breaks.csv")
+def export_ib_breaks_csv():
+    try:
+        with get_db() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM ib_break_log ORDER BY date DESC, first_seen DESC").fetchall()]
+    except Exception:
+        return jsonify({"error": "database unavailable"}), 503
+    return _csv_response(_ib_log_summary(rows)["rows"], f"RTT-ib-breaks-{(datetime.utcnow() + IST_OFFSET).strftime('%Y-%m-%d')}.csv")
 
 
 @app.route("/api/ib-backtest")
@@ -17456,6 +17628,7 @@ ensure_shadow_loop_started()
 ensure_oi_loop_started()
 ensure_preopen_loop_started()
 ensure_lowvol_snapshot_loop_started()
+ensure_ib_log_loop_started()
 
 # ---------------------------------------------------------------------------
 # Date-wise "what if" reports (read-only, nothing is written to the DB):
