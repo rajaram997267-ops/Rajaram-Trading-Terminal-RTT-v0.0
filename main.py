@@ -2290,7 +2290,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "LV_STOP"):
+                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "LV_STOP", "IB_STOP"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -2454,10 +2454,10 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                         "SuperTrend exit: no broker-side stop placed by design - the SuperTrend "
                                         "flip on a closed 5-min candle is the stop-loss. No safety net if this app goes down."
                                     )
-                                elif entry_strategy == "LV_STOP":
+                                elif entry_strategy in ("LV_STOP", "IB_STOP"):
                                     sl_note = (
-                                        "Low Volume trade: no broker-side stop placed - the stop is the low-volume candle's "
-                                        "low (Buy) / high (Sell) on the stock; this app sells at market when a 5-min candle CLOSES beyond it. "
+                                        "Low Volume / inside-bar trade: no broker-side stop placed - the stop is the signal candle's "
+                                        "(low-volume or inside-bar) low (Buy) / high (Sell) on the stock; this app sells at market when a 5-min candle CLOSES beyond it. "
                                         "No safety net if this app goes down."
                                     )
                                 elif entry_strategy == "VOL_FADE":
@@ -2608,6 +2608,17 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
         if _er_cfg["enabled"] and _er_cfg["if_missing"] == "skip":
             return False, f"Entry rule: could not be evaluated ({type(e).__name__}) - entry skipped"
 
+    # Index page alert trades: the stop is the low (Buy) / high (Sell) of the 5-min inside bar just before the breakout
+    # candle (Settings; ON by default). Worked out BEFORE the option price is read, so paper and live both enter after it.
+    # Low Volume trades have their own stop and never come here. None = no inside bar found -> the normal exit strategy.
+    ib_info = None
+    if not (lv_info and lv_info.get("stop")) and scan_name != "Low Volume Scanner":
+        try:
+            ib_info = _ib_trade_info(symbol, category, access_token)
+        except Exception as e:
+            print(f"[ib-stop] {symbol}: {type(e).__name__}: {e}", flush=True)
+            ib_info = None
+
     option = get_atm_option(symbol, opt_type, price_val) if access_token else None
     premium = get_ltp_with_retry(option["instrument_key"], access_token) if option else None
 
@@ -2709,6 +2720,9 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     if lv_info and lv_info.get("stop"):
         entry_strategy = "LV_STOP"
         auto_info, auto_paper_only, fcv_route_info, fcv_rotate_pick = None, False, None, None
+    elif ib_info:
+        entry_strategy = "IB_STOP"          # same rule as LV_STOP, with the inside bar's low / high as the stop
+        auto_info, auto_paper_only, fcv_route_info, fcv_rotate_pick = None, False, None, None
 
     # spot_entry_price is ONLY ever read by the JOAT-inspired spot-based
     # strategies (#9, Test-B, Test-C) - every read of it elsewhere in the
@@ -2800,6 +2814,12 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
              planned_risk_pct_val, live_planned_risk_pct_val),
         ).fetchone()
         conn.commit()
+    if entry_strategy == "IB_STOP" and ib_info:
+        with get_db() as conn:
+            conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ?, lv_target = ? WHERE id = ?",
+                         (float(ib_info["stop"]), ib_info.get("level"), ib_info.get("time"),
+                          _ib_target_price(category, ib_info["entry_px"], float(ib_info["stop"])), row["id"]))
+            conn.commit()
     if entry_strategy == "LV_STOP" and lv_info:
         with get_db() as conn:
             conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ?, lv_target = ? WHERE id = ?",
@@ -8230,6 +8250,7 @@ _FCV_STRATEGY_LABELS = {
     "VOL_FADE_STOP": "15) Volume leaves Strong, -2% stop",
     "VOL_FADE": "16) Volume leaves Strong (no stop)",
     "LV_STOP": "Low Volume candle stop",
+    "IB_STOP": "Inside-bar candle stop",
 }
 
 
@@ -10141,18 +10162,22 @@ def _run_paper_trade_check_impl() -> dict:
             # high (Sell), fixed at entry; it triggers when a 5-min candle CLOSES beyond it. Computed once here so the
             # paper and the live branches below agree.
             lv_stop_reason = None
-            if strategy == "LV_STOP" and trade["lv_stop"]:
+            if strategy in ("LV_STOP", "IB_STOP") and trade["lv_stop"]:
                 try:
+                    _ib_trade = strategy == "IB_STOP"
                     lv_stop_reason = _lv_stop_hit_reason(symbol, trade["direction"], float(trade["lv_stop"]),
                                                          trade["lv_candle_time"], access_token,
-                                                         datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET)
+                                                         datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET,
+                                                         what="inside-bar candle" if _ib_trade else "low-volume candle",
+                                                         tag="Inside-bar stop" if _ib_trade else "Low Volume stop")
                 except Exception:
                     lv_stop_reason = None
             # Optional Low Volume target (a multiple of the stop distance, fixed at entry; Settings). The stop wins a tie.
             lv_target_reason = None
-            if strategy == "LV_STOP" and trade["lv_target"] and not lv_stop_reason:
+            if strategy in ("LV_STOP", "IB_STOP") and trade["lv_target"] and not lv_stop_reason:
                 try:
-                    lv_target_reason = _lv_target_hit_reason(symbol, trade["direction"], float(trade["lv_target"]), access_token)
+                    lv_target_reason = _lv_target_hit_reason(symbol, trade["direction"], float(trade["lv_target"]), access_token,
+                                                             tag="Inside-bar target" if strategy == "IB_STOP" else "Low Volume target")
                 except Exception:
                     lv_target_reason = None
 
@@ -10602,8 +10627,8 @@ def _run_paper_trade_check_impl() -> dict:
                             exited, exit_price = True, last_price
                             exit_reason = f"Trailing stop ({stop_pct:g}%) after ATR phase"
 
-            elif strategy == "LV_STOP":
-                # Low Volume trade: the only price stop is the low-volume candle's low (Buy) / high (Sell) on the STOCK,
+            elif strategy in ("LV_STOP", "IB_STOP"):
+                # Low Volume / inside-bar trade: the only price stop is the low-volume candle's low (Buy) / high (Sell) on the STOCK,
                 # hit when a 5-min candle closes beyond it.
                 # Other exits: the Settings volume exit if it is on, the end-of-day exit, or you closing it by hand.
                 if lv_stop_reason:
@@ -10995,7 +11020,7 @@ def _run_paper_trade_check_impl() -> dict:
                     retry_sl_trigger_price = round(retry_fill * 0.98, 1)
                     retry_sl_limit_price = round(retry_fill * 0.96, 1)
                     retry_sl_note = None
-                    if not get_live_broker_stop_enabled() or strategy in ("VOL_FADE", "LV_STOP"):
+                    if not get_live_broker_stop_enabled() or strategy in ("VOL_FADE", "LV_STOP", "IB_STOP"):
                         sl_result = {"ok": False, "skipped": True}
                     else:
                         sl_result = place_live_order(
@@ -11225,8 +11250,8 @@ def _run_paper_trade_check_impl() -> dict:
                 if lab_live_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
                     live_exit_reason_val = f"{lab_live_reason} (live)"
-            elif strategy == "LV_STOP":
-                # Low Volume trade, live side: the same 5-min-close stop closes the real position (market sell). No broker
+            elif strategy in ("LV_STOP", "IB_STOP"):
+                # Low Volume / inside-bar trade, live side: the same 5-min-close stop closes the real position (market sell). No broker
                 # stop order is placed for it and no default +2% trail is applied.
                 if lv_stop_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
@@ -12123,7 +12148,7 @@ def _lv_target_price(side: str, entry: float | None, stop: float | None) -> floa
 _lv_tgt_px_cache: dict = {}
 
 
-def _lv_target_hit_reason(symbol: str, direction: str, target: float, token: str | None) -> str | None:
+def _lv_target_hit_reason(symbol: str, direction: str, target: float, token: str | None, tag: str = "Low Volume target") -> str | None:
     """Exit reason when the STOCK's live price has reached the Low Volume target (at or above it for a Buy, at or below
     it for a Sell). Uses the WebSocket price, else an LTP call cached for 4 s. None otherwise."""
     key = get_instrument_key(symbol)
@@ -12141,12 +12166,110 @@ def _lv_target_hit_reason(symbol: str, direction: str, target: float, token: str
         return None
     buy = direction == "Buy"
     if (buy and price >= target) or ((not buy) and price <= target):
-        return f"Low Volume target: stock {price:g} reached {target:g}"
+        return f"{tag}: stock {price:g} reached {target:g}"
     return None
 
 
+IB_LOOKBACK = 3          # an inside-bar break counts if its breakout candle is one of the last this many closed candles
+
+
+def _ib_cfg() -> dict:
+    """Inside-bar stop for Index page alert trades (Settings). enabled = the rule is used (default ON); r = target as a
+    multiple of the stop distance (default 2 = risk:reward 1:2, 0 = no target); max_stop = skip the rule when the stop
+    is farther than this % of the stock's price (0 = no limit). Read when a trade opens."""
+    def num(key: str, d: str) -> float:
+        try:
+            return max(0.0, float(get_setting(key, d) or d))
+        except (TypeError, ValueError):
+            return float(d)
+    return {"enabled": (get_setting("ib_stop_enabled", "true") or "true") == "true", "r": min(10.0, num("ib_target_r", "2")),
+            "max_stop": num("ib_max_stop", "0")}
+
+
+def _ib_find_levels(candles: list, side: str, lookback: int = IB_LOOKBACK) -> dict | None:
+    """candles: today's CLOSED 5-min candles [{hm, o, h, l, c, v}] oldest first. Finds the most recent inside bar whose
+    NEXT candle (the breakout candle, one of the last `lookback` closed candles) closed beyond it - above its high for a
+    Buy, below its low for a Sell. An inside bar = high <= the previous candle's high AND low >= its low (the same rule as
+    the 5-min chart). Returns {stop, level, time, bo_time}: stop = the inside bar's low (Buy) / high (Sell). Pure function."""
+    buy = side == "Buy"
+    n = len(candles)
+    for j in range(n - 1, max(1, n - lookback) - 1, -1):
+        if j < 2:
+            break
+        bo, ib, mother = candles[j], candles[j - 1], candles[j - 2]
+        if not (ib["h"] <= mother["h"] and ib["l"] >= mother["l"]):
+            continue
+        if (buy and bo["c"] > ib["h"]) or ((not buy) and bo["c"] < ib["l"]):
+            return {"stop": ib["l"] if buy else ib["h"], "level": ib["h"] if buy else ib["l"], "time": ib["hm"], "bo_time": bo["hm"]}
+    return None
+
+
+def _ib_trade_info(symbol: str, side: str, token: str | None) -> dict | None:
+    """The inside-bar stop for an Index page alert trade, or None (then the trade runs the normal exit strategy).
+    Fetches the stock's 5-min candles (retrying briefly when the alert arrives within seconds of the candle close and
+    the breakout candle is not published yet), checks the stop is on the right side of the live price and inside the
+    optional max-distance limit, and returns {stop, level, time, bo_time, entry_px, risk_pct}."""
+    cfg = _ib_cfg()
+    if not cfg["enabled"] or not token:
+        return None
+    key = get_instrument_key(symbol)
+    if not key:
+        return None
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    found = None
+    for attempt in range(3):
+        try:
+            raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5", token)
+        except Exception as e:
+            print(f"[ib-stop] {symbol}: candles failed: {type(e).__name__}: {e}", flush=True)
+            return None
+        now_ist = datetime.utcnow() + IST_OFFSET
+        eff = now_ist - timedelta(seconds=3)
+        closed = []
+        for c in raw:
+            ts = str(c[0])
+            if ts[:10] != today:
+                continue
+            hm = ts[11:16]
+            if int(hm[:2]) * 60 + int(hm[3:]) + 5 > eff.hour * 60 + eff.minute:     # still forming
+                continue
+            closed.append({"hm": hm, "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)})
+        found = _ib_find_levels(closed, side)
+        since_boundary = (now_ist.minute % 5) * 60 + now_ist.second
+        if found or since_boundary > 45 or attempt == 2:
+            break
+        time.sleep(2.5)                                  # just after a candle boundary: the breakout candle may not be published yet
+    if not found:
+        return None
+    px = get_ltp(key, token)
+    if not px or px <= 0:
+        return None
+    buy = side == "Buy"
+    risk = (px - found["stop"]) if buy else (found["stop"] - px)
+    if risk <= 0:
+        print(f"[ib-stop] {symbol} {side}: stop {found['stop']:g} is on the wrong side of {px:g} - normal exit strategy used", flush=True)
+        return None
+    risk_pct = risk / px * 100.0
+    if cfg["max_stop"] and risk_pct > cfg["max_stop"]:
+        print(f"[ib-stop] {symbol} {side}: stop distance {risk_pct:.2f}% > max {cfg['max_stop']:g}% - normal exit strategy used", flush=True)
+        return None
+    return {**found, "entry_px": px, "risk_pct": round(risk_pct, 2)}
+
+
+def _ib_target_price(side: str, entry: float | None, stop: float | None) -> float | None:
+    """Target on the STOCK = entry +/- R x (distance to the stop), R from Settings (0 = no target)."""
+    r = _ib_cfg()["r"]
+    if r <= 0 or not entry or entry <= 0 or stop is None:
+        return None
+    risk = (entry - stop) if side == "Buy" else (stop - entry)
+    if risk <= 0:
+        return None
+    return round(entry + r * risk if side == "Buy" else entry - r * risk, 2)
+
+
 def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None,
-                        entry_ist: datetime | None = None) -> str | None:
+                        entry_ist: datetime | None = None, what: str = "low-volume candle",
+                        tag: str = "Low Volume stop") -> str | None:
     """Exit reason when a 5-minute candle of the STOCK has CLOSED beyond the Low Volume stop - below it for a Buy, above it
     for a Sell - among the candles that closed after the trade opened. A price that only touches the level inside a
     candle does not exit. None otherwise."""
@@ -12166,8 +12289,8 @@ def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str |
                 return None
             if time.time() - seen[0] < LV_STOP_CONFIRM_SEC:
                 return None
-            return (f"Low Volume stop: {st.strftime('%H:%M')} 5-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
-                    f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle), confirmed on a second read")
+            return (f"{tag}: {st.strftime('%H:%M')} 5-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
+                    f"({'low' if buy else 'high'} of the {lv_time or '?'} {what}), confirmed on a second read")
         else:
             _lv_stop_confirm.pop((symbol, st.strftime("%Y-%m-%d %H:%M"), round(stop, 4)), None)   # the close was revised back inside the stop
     return None
@@ -12568,10 +12691,10 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
             t["atr_value"] = None
             continue
 
-        if strategy == "LV_STOP":
+        if strategy in ("LV_STOP", "IB_STOP"):
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
-                t["stop_info"] = (f"LV stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
+                t["stop_info"] = (f"{'IB' if strategy == 'IB_STOP' else 'LV'} stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
                                   f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)"
                                   + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
             else:
@@ -13073,7 +13196,7 @@ PAPER_HARD_STOP_PCT = 2.0
 # of that strategy's own PAPER-side logic - so the real contractual risk
 # on the live side is simpler and more uniform than the paper side.
 NO_BROKER_STOP_STRATEGIES_LIVE = frozenset({
-    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE", "LV_STOP",
+    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE", "LV_STOP", "IB_STOP",
 })
 LIVE_HARD_STOP_PCT = 2.0
 
@@ -16516,8 +16639,13 @@ def _rule_note(t: dict) -> str:
     """Exit-rule note plus, when known, how the 9:15 volume looked at entry (and
     whether it picked the exit rule). Shown as the small line under the symbol."""
     parts = [_rule_note_core(t)]
-    if t.get("strategy") == "LV_STOP":
-        parts[0] = ""                     # the Low Volume tag below already says which rule runs
+    if t.get("strategy") in ("LV_STOP", "IB_STOP"):
+        parts[0] = ""                     # the Low Volume / inside-bar line below already says which rule runs
+    if t.get("strategy") == "IB_STOP" and t.get("lv_stop") is not None:
+        _buy = t.get("direction") == "Buy"
+        parts.insert(0, f"INSIDE-BAR TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if _buy else 'above'} it "
+                        f"({'low' if _buy else 'high'} of the {t.get('lv_candle_time') or '?'} inside bar)"
+                        + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
     if t.get("scan_name") == "Low Volume Scanner":
         buy = t.get("direction") == "Buy"
         if t.get("lv_stop") is not None:
@@ -16869,6 +16997,7 @@ def settings_page():
         flow_rank_by=_flow_cfg()["rank_by"],
         flow_gate_sides=get_setting("flow_gate_sides", "both") or "both",
         lv_target=_lv_target_cfg(),
+        ib_cfg=_ib_cfg(),
         atr_period=get_atr_period(),
         atr_multiplier=get_atr_multiplier(),
         entry_time_filter=get_entry_time_filter() or "",
@@ -17182,6 +17311,7 @@ def paper_trading_live_toggle():
 VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE")
 
 STRATEGY_DESCRIPTIONS = {
+    "IB_STOP": "Inside-bar trade (assigned automatically to Index page alert trades when a 5-minute inside bar sits just before the breakout candle; switch it on/off and set the target in Settings): the stop is the inside bar's low for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell), read 20 s after the candle ends and confirmed on a second read. Target = the stop distance x the multiple in Settings (default 2, i.e. risk:reward 1:2), also on the stock. If no inside bar is found the normal exit strategy runs. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. The close is used only 20 s after the candle ends and must be read again 11+ s later with the same value (guards against a provisional close). In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
@@ -17448,6 +17578,22 @@ def paper_trading_lv_target():
     set_setting("lv_target_min_stop", num("min_stop", 5.0))
     set_setting("lv_target_max_stop", num("max_stop", 5.0))
     return jsonify({"status": "ok", **_lv_target_cfg()})
+
+
+@app.route("/api/paper-trading/ib-stop", methods=["POST"])
+def paper_trading_ib_stop():
+    """Saves the inside-bar stop settings for Index page alert trades: enabled, r (target as a multiple of the stop
+    distance, 0 = no target) and max_stop (% of the stock's price, 0 = no limit). Only trades opened afterwards use them."""
+    data = request.get_json(silent=True) or {}
+    def num(key: str, hi: float) -> str:
+        try:
+            return f"{max(0.0, min(hi, float(data.get(key) or 0))):g}"
+        except (TypeError, ValueError):
+            return "0"
+    set_setting("ib_stop_enabled", "true" if data.get("enabled") else "false")
+    set_setting("ib_target_r", num("r", 10.0))
+    set_setting("ib_max_stop", num("max_stop", 5.0))
+    return jsonify({"status": "ok", **_ib_cfg()})
 
 
 @app.route("/api/paper-trading/theta-switch-toggle", methods=["POST"])
