@@ -6674,6 +6674,30 @@ def api_ib_research():
     return jsonify(out)
 
 
+@app.route("/api/ib-research.csv")
+def api_ib_research_csv():
+    """?days=N -> every inside-bar setup of the last finished research run for that N (the page itself lists only the
+    latest 300), one row each with the R figures, ready for a spreadsheet. Run the research on Market EYE first."""
+    try:
+        days = max(5, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        days = 20
+    st = _ib_res.get(days)
+    if not st or st.get("state") != "done":
+        return Response("Run the inside-bar research on Market EYE for this number of days first.", status=409, mimetype="text/plain")
+    cols = ["date", "symbol", "side", "ib_time", "bo_time", "signal", "entry", "stop", "risk_pct", "best_pct", "best_r",
+            "stop_hm", "result_pct", "result_r", "eod_pct"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in st["result"]["setups"]:
+        row = dict(r)
+        row["result_r"] = round(r["result_pct"] / r["risk_pct"], 2) if r.get("risk_pct") else ""
+        w.writerow([row.get(c, "") if row.get(c) is not None else "" for c in cols])
+    return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=RTT-inside-bar-setups-{days}d.csv"})
+
+
 @app.route("/api/flow-leaders")
 def api_flow_leaders():
     """?date=YYYY-MM-DD -> the flow-IN / flow-OUT leader sectors and their F&O stocks, each with its % change
