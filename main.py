@@ -12204,6 +12204,27 @@ def _ib_find_levels(candles: list, side: str, lookback: int = IB_LOOKBACK) -> di
     return None
 
 
+_ib_decisions: deque = deque(maxlen=200)     # newest last: why each alert trade did / did not get the inside-bar stop
+
+
+def _ib_note(symbol: str, side: str, outcome: str, detail: str = "", candles: list | None = None) -> None:
+    """Records one inside-bar decision (shown at /api/ib-stop-log and printed to the app log). Never raises."""
+    try:
+        last = [f"{c['hm']} O{c['o']:g} H{c['h']:g} L{c['l']:g} C{c['c']:g}" for c in (candles or [])[-5:]]
+        _ib_decisions.append({"time": (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S"), "symbol": symbol, "side": side,
+                              "outcome": outcome, "detail": detail, "last_closed_candles": last})
+        print(f"[ib-stop] {symbol} {side}: {outcome} {detail}", flush=True)
+    except Exception:
+        pass
+
+
+@app.route("/api/ib-stop-log")
+def api_ib_stop_log():
+    """The last 200 inside-bar stop decisions since the app started (newest first): which alerts got the stop and, when
+    one did not, why - with the last closed 5-min candles the app saw."""
+    return jsonify({"count": len(_ib_decisions), "decisions": list(_ib_decisions)[::-1]})
+
+
 def _ib_trade_info(symbol: str, side: str, token: str | None) -> dict | None:
     """The inside-bar stop for an Index page alert trade, or None (then the trade runs the normal exit strategy).
     Fetches the stock's 5-min candles (retrying briefly when the alert arrives within seconds of the candle close and
@@ -12214,14 +12235,16 @@ def _ib_trade_info(symbol: str, side: str, token: str | None) -> dict | None:
         return None
     key = get_instrument_key(symbol)
     if not key:
+        _ib_note(symbol, side, "NOT USED", "no instrument key for this symbol")
         return None
+    closed = []
     today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
     found = None
     for attempt in range(3):
         try:
             raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='|')}/minutes/5", token)
         except Exception as e:
-            print(f"[ib-stop] {symbol}: candles failed: {type(e).__name__}: {e}", flush=True)
+            _ib_note(symbol, side, "NOT USED", f"candles could not be fetched ({type(e).__name__}: {e})")
             return None
         now_ist = datetime.utcnow() + IST_OFFSET
         eff = now_ist - timedelta(seconds=3)
@@ -12240,19 +12263,23 @@ def _ib_trade_info(symbol: str, side: str, token: str | None) -> dict | None:
             break
         time.sleep(2.5)                                  # just after a candle boundary: the breakout candle may not be published yet
     if not found:
+        _ib_note(symbol, side, "NOT USED", "no inside bar followed by a breakout candle that closed beyond it, in the last "
+                 f"{IB_LOOKBACK} closed candles - normal exit strategy used", closed)
         return None
     px = get_ltp(key, token)
     if not px or px <= 0:
+        _ib_note(symbol, side, "NOT USED", "stock price could not be read", closed)
         return None
     buy = side == "Buy"
     risk = (px - found["stop"]) if buy else (found["stop"] - px)
     if risk <= 0:
-        print(f"[ib-stop] {symbol} {side}: stop {found['stop']:g} is on the wrong side of {px:g} - normal exit strategy used", flush=True)
+        _ib_note(symbol, side, "NOT USED", f"stop {found['stop']:g} is on the wrong side of the price {px:g} - normal exit strategy used", closed)
         return None
     risk_pct = risk / px * 100.0
     if cfg["max_stop"] and risk_pct > cfg["max_stop"]:
-        print(f"[ib-stop] {symbol} {side}: stop distance {risk_pct:.2f}% > max {cfg['max_stop']:g}% - normal exit strategy used", flush=True)
+        _ib_note(symbol, side, "NOT USED", f"stop distance {risk_pct:.2f}% is above the max {cfg['max_stop']:g}% - normal exit strategy used", closed)
         return None
+    _ib_note(symbol, side, "USED", f"stop {found['stop']:g} (inside bar {found['time']}, breakout {found['bo_time']}), price {px:g}, stop distance {risk_pct:.2f}%", closed)
     return {**found, "entry_px": px, "risk_pct": round(risk_pct, 2)}
 
 
@@ -13163,6 +13190,18 @@ def attach_running_balance(closed_trades_desc: list[dict], starting_capital: flo
     steps up. (Editing the starting capital instead would re-base all of
     history, which is the thing this ledger exists to avoid.)"""
     running = starting_capital
+    # The pages list only the latest 200 closed trades. The P&L of every OLDER closed trade is part of the balance the
+    # listed ones start from, so it is added first - otherwise "Balance after" restarts from the seed capital at the
+    # oldest listed trade and no longer matches the current capital once there are more than 200 closed trades.
+    try:
+        listed_ids = [t["id"] for t in closed_trades_desc if t.get("id") is not None]
+        if listed_ids:
+            with get_db() as conn:
+                row = conn.execute("SELECT COALESCE(SUM(pnl), 0) AS s FROM paper_trades WHERE status = 'CLOSED' AND id < ?",
+                                   (min(listed_ids),)).fetchone()
+            running += float(row["s"] or 0)
+    except Exception as e:
+        print(f"[balance] could not add the older trades' P&L: {type(e).__name__}: {e}", flush=True)
     pending = sorted(adjustments or [], key=lambda a: (a["created_at"], a.get("id") or 0))
     i = 0
     for t in reversed(closed_trades_desc):  # oldest first for the running sum
