@@ -12056,11 +12056,15 @@ def _lowvol_trade_info(symbol: str, side: str, token: str | None):
 
 
 _lv_candle_cache: dict = {}
+LV_STOP_SETTLE_SEC = 20      # a 5-min candle counts as closed only this long after it ends (Upstox can still revise the close just after)
+LV_STOP_CONFIRM_SEC = 11     # a stop-breaching close must be read again at least this long after the first read (> the 10 s fetch cache) and match
+_lv_stop_confirm: dict = {}  # (symbol, candle start) -> (first seen epoch, close seen)
 
 
 def _lv_closed_5m(symbol: str, token: str) -> list:
-    """[(candle start IST, close)] of today's COMPLETED 5-minute candles of the stock. Cached 10 s (not per 5-minute
-    slot), so a candle that has just closed is picked up on the next pass even if Upstox published it a little late."""
+    """[(candle start IST, close)] of today's COMPLETED 5-minute candles of the stock. A candle counts as completed only
+    LV_STOP_SETTLE_SEC seconds after it ends, so a provisional close read right at the boundary is never used. Cached 10 s
+    (not per 5-minute slot), so a candle that has just settled is picked up on the next pass."""
     hit = _lv_candle_cache.get(symbol)
     if hit and time.time() - hit[0] < 10:
         return hit[1]
@@ -12073,7 +12077,7 @@ def _lv_closed_5m(symbol: str, token: str) -> list:
     out = []
     for c in raw:
         st = _to_naive_ist(str(c[0]))
-        if st.strftime("%Y-%m-%d") != today or st + timedelta(minutes=5) > now_ist:     # other day / still forming
+        if st.strftime("%Y-%m-%d") != today or st + timedelta(minutes=5, seconds=LV_STOP_SETTLE_SEC) > now_ist:     # other day / still forming or not settled
             continue
         out.append((st, float(c[4])))
     _lv_candle_cache[symbol] = (time.time(), out)
@@ -12153,8 +12157,19 @@ def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str |
         if entry_ist is not None and st + timedelta(minutes=5) <= entry_ist:
             continue                                      # that candle closed before this trade opened
         if (buy and close < stop) or ((not buy) and close > stop):
+            # Confirmation: the breaching close must be read a second time, >= LV_STOP_CONFIRM_SEC later (a fresh fetch),
+            # with the same value. A first sighting, or a close that changed in between, only (re)starts the clock.
+            ck = (symbol, st.strftime("%Y-%m-%d %H:%M"), round(stop, 4))
+            seen = _lv_stop_confirm.get(ck)
+            if seen is None or abs(seen[1] - close) > 1e-6:
+                _lv_stop_confirm[ck] = (time.time(), close)
+                return None
+            if time.time() - seen[0] < LV_STOP_CONFIRM_SEC:
+                return None
             return (f"Low Volume stop: {st.strftime('%H:%M')} 5-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
-                    f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle)")
+                    f"({'low' if buy else 'high'} of the {lv_time or '?'} low-volume candle), confirmed on a second read")
+        else:
+            _lv_stop_confirm.pop((symbol, st.strftime("%Y-%m-%d %H:%M"), round(stop, 4)), None)   # the close was revised back inside the stop
     return None
 
 
@@ -17167,7 +17182,7 @@ def paper_trading_live_toggle():
 VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE")
 
 STRATEGY_DESCRIPTIONS = {
-    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
+    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. The close is used only 20 s after the candle ends and must be read again 11+ s later with the same value (guards against a provisional close). In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
