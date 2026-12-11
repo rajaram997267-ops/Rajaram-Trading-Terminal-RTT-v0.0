@@ -559,6 +559,21 @@
     <span class="token-status">Fixed when the trade opens (new trades only). The stop is unchanged. Use the Low Volume research on Market EYE to pick the multiple; leave the band at 0 to 0 for no limit.</span>
   </div>
 
+  <div class="settings-box">
+    <label class="switch">
+      <input type="checkbox" id="ibStopToggle" {% if ib_cfg.enabled %}checked{% endif %} onchange="saveIbStop()">
+      <span class="slider"></span>
+    </label>
+    <span style="font-weight: 600;">Inside-bar stop (Index page alerts)</span>
+    <span>Target</span>
+    <input type="text" id="ibTargetR" value="{{ '%g' % ib_cfg.r }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveIbStop()" title="Target as a multiple of the stop distance on the STOCK. 2 = risk:reward 1:2, 3 = 1:3. 0 = no target.">
+    <span>x stop distance (risk : reward = 1 : target)</span>
+    <span>Skip if stop farther than %</span>
+    <input type="text" id="ibMaxStop" value="{{ '%g' % ib_cfg.max_stop }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveIbStop()" title="If the inside bar's stop is farther than this % of the stock's price, the normal exit strategy is used instead. 0 = no limit.">
+    <span class="token-status" id="ibStopStatus">{% if ib_cfg.enabled %}ON - stop = low (Buy) / high (Sell) of the 5-min inside bar before the breakout candle, exit on a 5-min close beyond it{% if ib_cfg.r > 0 %}; target {{ '%g' % ib_cfg.r }} x the stop distance (1:{{ '%g' % ib_cfg.r }}){% else %}; no target{% endif %}{% else %}OFF - Index page alert trades use the exit strategy chosen above{% endif %}</span>
+    <span class="token-status">Applies to new trades from Index page alerts (webhook and the Enter button) when an inside bar sits just before the breakout candle; otherwise the normal exit strategy runs. Low Volume trades are not affected.</span>
+  </div>
+
   <div class="settings-box er-card" id="erCard">
     <div class="er-head">
       <label class="switch"><input type="checkbox" id="erEnabled" onchange="saveEntryRule()"><span class="slider"></span></label>
@@ -1253,6 +1268,27 @@
         statusEl.textContent = d.r > 0
           ? `ON - ${d.sides}: the option is sold when the stock moves ${d.r} x the stop distance in your favour`
           : "OFF - Low Volume trades exit only on the candle-close stop, the volume exit or end of day";
+      } catch (err) {
+        statusEl.textContent = "Failed to update - see console";
+        console.error(err);
+      }
+    }
+
+    async function saveIbStop() {
+      const statusEl = document.getElementById("ibStopStatus");
+      const body = {
+        enabled: document.getElementById("ibStopToggle").checked,
+        r: parseFloat(document.getElementById("ibTargetR").value) || 0,
+        max_stop: parseFloat(document.getElementById("ibMaxStop").value) || 0,
+      };
+      try {
+        const res = await fetch("/api/paper-trading/ib-stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        const d = await res.json();
+        document.getElementById("ibTargetR").value = d.r;
+        document.getElementById("ibMaxStop").value = d.max_stop;
+        statusEl.textContent = d.enabled
+          ? "ON - stop = low (Buy) / high (Sell) of the 5-min inside bar before the breakout candle, exit on a 5-min close beyond it" + (d.r > 0 ? `; target ${d.r} x the stop distance (1:${d.r})` : "; no target")
+          : "OFF - Index page alert trades use the exit strategy chosen above";
       } catch (err) {
         statusEl.textContent = "Failed to update - see console";
         console.error(err);
