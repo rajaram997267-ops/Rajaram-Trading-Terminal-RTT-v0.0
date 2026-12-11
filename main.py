@@ -87,7 +87,8 @@ _WS_BADGE_JS = ("<script>(function(){if(window.__wsBadge)return;window.__wsBadge
     "function add(){document.body.appendChild(el);}if(document.body)add();else document.addEventListener('DOMContentLoaded',add);"
     "var ST={streaming:'Streaming',connecting:'Connecting',stale_reconnecting:'Reconnecting',error:'Error',disconnected:'Disconnected',not_started:'Not started'};"
     "function paint(c,st,age){document.getElementById('wsb-dot').style.background=c;var s=document.getElementById('wsb-st');s.textContent=st;s.style.color=c;"
-    "var a=document.getElementById('wsb-age');a.textContent=age;a.style.color=c;}"
+    "var a=document.getElementById('wsb-age');a.textContent=age;a.style.color=c;"
+    "var cb=document.getElementById('csvBar');if(cb)cb.style.right=(el.offsetWidth+22)+'px';}"   # keep the CSV button left of the badge, whatever its width
     "function tick(){if(document.hidden)return;fetch('/api/paper-trading/websocket-stats').then(function(r){return r.json()}).then(function(d){"
     "var q=d.feed_quality,c=(q==='EXCELLENT'||q==='GOOD')?'#19d69a':q==='DELAYED'?'#f5c542':q==='SLOW'?'#ff9f43':q==='STALE'?'#ff5370':'#6b7785';"
     "paint(c,ST[d.status]||d.status||'WS',(d.current_tick_age===null||d.current_tick_age===undefined)?'-':d.current_tick_age+'s');"
