@@ -104,6 +104,13 @@
     <span id="lvrStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="lvrOut"></div>
 
+  <h3>Inside-bar setups &mdash; how far did they run? <span class="fam">(Index page alerts, risk : reward)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">Replays every stored Buy / Sell alert of past days on that day's 5-minute candles, the way the live inside-bar rule reads them: an inside bar (high and low inside the candle before it) followed by a breakout candle that closed beyond it, within the last 3 closed candles at the moment of the alert. Entry = the alert's price; stop = the inside bar's low (Buy) / high (Sell), closed beyond by a 5-min candle; open positions end at 15:15; no entries after 14:45; one setup per stock per side per day (the first alert that has an inside bar). R = the distance from entry to the stop. All numbers are <b>% of the stock's price</b>, not the option's. Alerts with no inside bar are not counted as setups &mdash; they use your normal exit strategy.</div>
+  <div class="ctl">Last <select id="ibrDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
+    <button id="ibrRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run research</button>
+    <span id="ibrStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="ibrOut"></div>
+
   <h3>Inside-bar break notes &mdash; what happened after the break <span class="fam">(live log)</span></h3>
   <div class="sub" style="margin-bottom:8px;">Every time the app sees a stock <b>break the previous day's inside-bar high (Buy) / low (Sell)</b> it writes a note: the time, the price and the day volume (vs average) at that moment, when volume first reached the average, and then the best and last price after it. It keeps noting while the market is open even with no page open. The time is when the app <i>noticed</i> the break, up to a few minutes after it happened (it reads 5-minute candles). Results are measured <b>from the noted price</b>, so they show what you could have captured, not the whole day's move. It starts from the day this version is deployed, so give it a few weeks.</div>
   <div class="ctl">Last <select id="ibnDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>90</option></select> days
@@ -315,6 +322,53 @@
       $("lvrOut").innerHTML = head + r1 + r2 + t1 + t2 + t3;
     }
     document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = lvrPoll; });
+
+    // ---------- Inside-bar research (Index page alerts) ----------
+    let ibrTimer = null;
+    async function ibrPoll() {
+      clearTimeout(ibrTimer);
+      try {
+        const d = await (await fetch("/api/ib-research?days=" + $("ibrDays").value)).json();
+        if (d.error) { $("ibrStatus").textContent = d.error; return; }
+        if (d.state === "running") { $("ibrStatus").textContent = "Downloading candles: " + d.done + " of " + (d.total || "?") + " stock-days..."; ibrTimer = setTimeout(ibrPoll, 2500); return; }
+        if (d.state === "error") { $("ibrStatus").textContent = "Failed: " + d.error; return; }
+        ibrRender(d.result);
+      } catch (e) { $("ibrStatus").textContent = "Could not load the research."; }
+    }
+    function ibrRender(r) {
+      const f = (v, s) => v == null ? '<span class="mut">-</span>' : v + (s || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const all = r.groups[0];
+      const al = r.alerts;
+      if (!all.n) { $("ibrOut").innerHTML = ""; $("ibrStatus").textContent = "No inside-bar setups found: " + al.total + " alert(s) checked, none had an inside bar followed by a breakout."; return; }
+      $("ibrStatus").textContent = all.n + " inside-bar setups from " + al.total + " alerts (" + al.with_ib + " had an inside bar).";
+      const trw = r.trades;
+      const head = '<div class="cards"><div class="card">Alerts with an inside bar<b>' + al.with_ib + ' of ' + al.total + '</b><small>one per stock per side per day; the rest use your normal exit strategy</small></div>' +
+        '<div class="card">Your real inside-bar trades<b>' + trw.n + '</b><small>' + (trw.n ? "Win rate " + f(trw.win_pct, "%") + ", avg P&amp;L " + f(trw.avg_pnl_pct, "%") + " per trade, total " + (trw.total_pnl > 0 ? "+" : "") + Math.round(trw.total_pnl).toLocaleString("en-IN") + " (&#8377;)" : "none yet") + '</small></div>' +
+        '<div class="card">Typical stop distance<b>' + f(all.avg_risk, "%") + '</b><small>entry to the inside bar\'s low / high</small></div>' +
+        '<div class="card">Best move before the stop<b>' + f(all.avg_best, "%") + '</b><small>average; median ' + f(all.median_best, "%") + ". Stop hit on " + f(all.stop_hit_pct, "%") + " of setups.</small></div></div>";
+      const rc = z => z ? f(z.hit_pct, "%") + ' <span class="mut">/</span> <span class="' + cls(z.avg_r) + '">' + (z.avg_r > 0 ? "+" : "") + z.avg_r + "R</span>" : '<span class="mut">-</span>';
+      const rg = r.groups.slice(0, 3);
+      const rt = (r.r_targets || []).map((k, i) => "<tr><td><b>" + k + "R</b> <span class=\"mut\">(break-even " + (rg[0].r_targets && rg[0].r_targets.rows && rg[0].r_targets.rows[i] ? rg[0].r_targets.rows[i].breakeven_pct : "-") + "%)</span></td>" +
+        rg.map(g => "<td>" + rc(g.r_targets && g.r_targets.rows && g.r_targets.rows[i]) + "</td>").join("") + "</tr>").join("");
+      const medRow = "<tr><td><b>Median best move &divide; stop</b></td>" + rg.map(g => "<td>" + (g.r_targets && g.r_targets.n ? g.r_targets.median_mfe_r + "R" : '<span class="mut">-</span>') + "</td>").join("") + "</tr>" +
+        "<tr><td><b>Avg result, no target</b></td>" + rg.map(g => '<td class="' + (g.r_targets && g.r_targets.n ? cls(g.r_targets.avg_r_no_target) : "") + '">' + (g.r_targets && g.r_targets.n ? (g.r_targets.avg_r_no_target > 0 ? "+" : "") + g.r_targets.avg_r_no_target + "R" : "-") + "</td>").join("") + "</tr>";
+      const r1 = '<h4 style="margin:14px 0 4px;">Risk : reward &mdash; target as a multiple of the stop distance (R)</h4><div class="wrap"><table><thead><tr><th>Target (R = your stop distance)</th>' +
+        rg.map(g => "<th>" + g.label + " (" + (g.n || 0) + ")<br><span class=\"mut\">reached / avg result per trade</span></th>").join("") + "</tr></thead><tbody>" + rt + medRow + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:4px;">A target pays only when the reached % is above its break-even (1 &divide; (1 + R)): 1R needs 50%, 2R needs 33%, 3R needs 25%. Avg result is in R per trade (a stop is about &minus;1R, a bit worse because it is a candle <i>close</i>). The Settings target multiple for inside-bar trades is in Settings &rarr; Inside-bar stop.</div>';
+      const bandRows = ["Sell", "Buy", "All"].map(side => {
+        const g = side === "All" ? r.groups[0] : (side === "Buy" ? r.groups[1] : r.groups[2]);
+        return (g.r_bands || []).map((b, bi) => "<tr><td>" + (bi === 0 ? "<b>" + side + "</b>" : "") + "</td><td>" + b.label + "</td><td>" + (b.n || 0) + "</td>" +
+          (r.r_targets || []).map((k, i) => "<td>" + rc(b.n ? b.rows[i] : null) + "</td>").join("") + "</tr>").join("");
+      }).join("");
+      const r2 = '<h4 style="margin:14px 0 4px;">Same, split by stop distance (% of the stock\'s price)</h4><div class="wrap"><table><thead><tr><th>Side</th><th>Stop distance</th><th>Setups</th>' +
+        (r.r_targets || []).map(k => "<th>" + k + "R</th>").join("") + "</tr></thead><tbody>" + bandRows + "</tbody></table></div>" +
+        '<div class="sub" style="margin-top:4px;">Small groups (under ~20 setups) swing a lot &mdash; treat a band as a hint, not a rule. The &ldquo;Skip if stop farther than %&rdquo; box in Settings uses these bands.</div>';
+      const srows = r.setups.slice(0, 300).map(x => "<tr><td>" + x.date + "</td><td><b>" + esc(x.symbol) + "</b></td><td>" + x.side + "</td><td>" + x.ib_time + "</td><td>" + x.bo_time + "</td><td>" + x.signal + "</td><td>" + x.entry + "</td><td>" + x.stop + "</td><td>" + f(x.risk_pct, "%") + '</td><td class="pos">' + f(x.best_pct, "%") + "</td><td>" + f(x.best_r, "R") + "</td><td>" + (x.stop_hm || '<span class="mut">no</span>') + "</td><td class=\"" + cls(x.result_pct) + "\">" + f(x.result_pct, "%") + "</td></tr>").join("");
+      const t3 = '<h4 style="margin:14px 0 4px;">Every inside-bar setup (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Inside bar</th><th>Breakout candle</th><th>Alert</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Best move before stop</th><th>Best move &divide; stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
+      $("ibrOut").innerHTML = head + r1 + r2 + t3;
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = ibrPoll; });
 
     // ---------- Inside-bar break notes ----------
     async function loadIbNotes() {
