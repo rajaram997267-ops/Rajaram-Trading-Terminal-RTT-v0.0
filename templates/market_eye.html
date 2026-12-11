@@ -108,6 +108,7 @@
   <div class="sub" style="margin-bottom:8px;">Replays every stored Buy / Sell alert of past days on that day's 5-minute candles, the way the live inside-bar rule reads them: an inside bar (high and low inside the candle before it) followed by a breakout candle that closed beyond it, within the last 3 closed candles at the moment of the alert. Entry = the alert's price; stop = the inside bar's low (Buy) / high (Sell), closed beyond by a 5-min candle; open positions end at 15:15; no entries after 14:45; one setup per stock per side per day (the first alert that has an inside bar). R = the distance from entry to the stop. All numbers are <b>% of the stock's price</b>, not the option's. Alerts with no inside bar are not counted as setups &mdash; they use your normal exit strategy.</div>
   <div class="ctl">Last <select id="ibrDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
     <button id="ibrRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run research</button>
+    <a id="ibrCsv" href="#" style="margin-left:10px;font-size:12px;" title="Every inside-bar setup of the last research run (the list below shows the latest 300)">&#11015; All setups (CSV)</a>
     <span id="ibrStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="ibrOut"></div>
 
@@ -368,7 +369,7 @@
       const t3 = '<h4 style="margin:14px 0 4px;">Every inside-bar setup (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Inside bar</th><th>Breakout candle</th><th>Alert</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Best move before stop</th><th>Best move &divide; stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
       $("ibrOut").innerHTML = head + r1 + r2 + t3;
     }
-    document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = ibrPoll; });
+    document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = ibrPoll; $("ibrCsv").onclick = e => { e.preventDefault(); location.href = "/api/ib-research.csv?days=" + $("ibrDays").value; }; });
 
     // ---------- Inside-bar break notes ----------
     async function loadIbNotes() {
