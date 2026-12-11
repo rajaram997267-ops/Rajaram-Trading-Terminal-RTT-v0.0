@@ -6501,6 +6501,178 @@ def api_lv_research():
     return jsonify(out)
 
 
+# ---------------------------------------------------------------------------
+# INSIDE-BAR RESEARCH (Market EYE): the same question as the Low Volume research, for the Index page alerts. Every stored
+# Buy / Sell alert of past days is replayed on that day's 5-minute candles exactly as the live rule reads them
+# (_ib_find_levels: an inside bar followed by a breakout candle that closed beyond it, within the last IB_LOOKBACK closed
+# candles at alert time). Entry = the alert's price, stop = the inside bar's low (Buy) / high (Sell) closed beyond by a
+# 5-min candle, open positions end at 15:15, no entries after 14:45. All numbers are % of the STOCK's price.
+# ---------------------------------------------------------------------------
+def _ib_replay(candles: list, side: str, alert_min: float, trigger_px: float | None) -> tuple[str, dict | None]:
+    """candles: one day's 5-min candles [{hm, o, h, l, c, v}] oldest first; alert_min = the alert's IST time as minutes
+    since midnight (with seconds as a fraction). Returns (status, setup): status is 'ok' (setup filled), 'no_ib' (no
+    inside bar + breakout at that moment), 'bad_stop' (the stop would sit on the wrong side of the entry) or 'late'
+    (after the entry cut-off). Pure function."""
+    def start_min(c: dict) -> int:
+        return int(c["hm"][:2]) * 60 + int(c["hm"][3:])
+    if f"{int(alert_min // 60):02d}:{int(alert_min % 60):02d}" > LV_SIGNAL_CUTOFF:
+        return "late", None
+    buy = side == "Buy"
+    closed = [c for c in candles if start_min(c) + 5 <= alert_min - 3 / 60]
+    lv = _ib_find_levels(closed, side)
+    if not lv:
+        return "no_ib", None
+    entry = trigger_px if trigger_px and trigger_px > 0 else closed[-1]["c"]
+    stop = lv["stop"]
+    risk_abs = (entry - stop) if buy else (stop - entry)
+    if risk_abs <= 0:
+        return "bad_stop", None
+    risk = risk_abs / entry * 100.0
+    boundary = int(alert_min // 5) * 5
+    best, stop_hit, last_close = 0.0, None, entry
+    for c in candles:
+        if start_min(c) < boundary:
+            continue
+        if c["hm"] >= LV_EOD_HM:
+            break
+        fav = ((c["h"] - entry) if buy else (entry - c["l"])) / entry * 100.0
+        best = max(best, fav)
+        last_close = c["c"]
+        if (buy and c["c"] < stop) or ((not buy) and c["c"] > stop):
+            stop_hit = {"hm": c["hm"], "pct": round(((c["c"] - entry) if buy else (entry - c["c"])) / entry * 100.0, 2)}
+            break
+    eod_pct = round(((last_close - entry) if buy else (entry - last_close)) / entry * 100.0, 2)
+    h, m = divmod(int(alert_min), 60)
+    return "ok", {"side": side, "signal": f"{h:02d}:{m:02d}", "ib_time": lv["time"], "bo_time": lv["bo_time"], "entry": round(entry, 2),
+                  "stop": stop, "risk_pct": round(risk, 2), "best_pct": round(best, 2),
+                  "best_r": round(best / risk, 2) if risk else None, "stop_hm": stop_hit["hm"] if stop_hit else None,
+                  "result_pct": stop_hit["pct"] if stop_hit else eod_pct, "eod_pct": eod_pct}
+
+
+def _ib_research_calc(setups: list, trades: list, alerts_total: int, alerts_with_ib: int) -> dict:
+    def stats(rows: list) -> dict:
+        n = len(rows)
+        if not n:
+            return {"n": 0}
+        best = sorted(r["best_pct"] for r in rows)
+        return {"n": n, "stop_hit_pct": round(sum(1 for r in rows if r["stop_hm"]) / n * 100, 1),
+                "avg_risk": round(sum(r["risk_pct"] for r in rows) / n, 2), "avg_best": round(sum(best) / n, 2),
+                "median_best": round(best[n // 2] if n % 2 else (best[n // 2 - 1] + best[n // 2]) / 2, 2),
+                "avg_result": round(sum(r["result_pct"] for r in rows) / n, 2),
+                "r_targets": _lv_r_stats([r for r in rows if r["risk_pct"] > 0]),
+                "r_bands": [{"label": ("under %g%%" % hi) if lo == 0 else (("over %g%%" % lo) if hi >= 999 else "%g-%g%%" % (lo, hi)),
+                             **_lv_r_stats([r for r in rows if lo <= r["risk_pct"] < hi])} for lo, hi in LV_R_BANDS]}
+    groups = [("All inside-bar alerts", setups), ("Buy", [r for r in setups if r["side"] == "Buy"]),
+              ("Sell", [r for r in setups if r["side"] == "Sell"])]
+    tn = len(trades)
+    pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
+    return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
+            "alerts": {"total": alerts_total, "with_ib": alerts_with_ib},
+            "trades": {"n": tn, "win_pct": round(sum(1 for t in trades if (t["pnl"] or 0) > 0) / tn * 100, 1) if tn else None,
+                       "avg_pnl_pct": round(sum(pcts) / len(pcts), 2) if pcts else None,
+                       "total_pnl": round(sum((t["pnl"] or 0) for t in trades), 0) if tn else 0},
+            "r_targets": LV_R_TARGETS}
+
+
+_ib_res: dict = {}
+_ib_res_lock = threading.Lock()
+
+
+def _ib_research_worker(days: int, token: str) -> None:
+    st = _ib_res[days]
+    try:
+        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
+        dates = []
+        while len(dates) < days:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+        jobs = []        # (date, symbol, [(side, alert_min, price)]) - one candle download per stock-day
+        n_alerts = 0
+        for dd in dates:
+            per_sym: dict = {}
+            for a in sorted(_alerts_for_ist_date(dd), key=lambda x: x.get("created_at") or ""):
+                text = f"{a.get('scan_name', '')} {a.get('alert_name', '')}".lower()
+                side = categorize(a)
+                if side not in ("Buy", "Sell") or "low volume" in text:
+                    continue
+                try:
+                    t_ist = datetime.fromisoformat(a["created_at"]) + IST_OFFSET
+                    px = float(a.get("trigger_price"))
+                except (TypeError, ValueError):
+                    px = None
+                    try:
+                        t_ist = datetime.fromisoformat(a["created_at"]) + IST_OFFSET
+                    except (TypeError, ValueError):
+                        continue
+                sym = (a.get("symbol") or "").strip().upper()
+                if sym:
+                    per_sym.setdefault(sym, []).append((side, t_ist.hour * 60 + t_ist.minute + t_ist.second / 60.0, px))
+            for sym, lst in per_sym.items():
+                jobs.append((dd, sym, lst))
+                n_alerts += len({x[0] for x in lst})
+        st["total"], st["alerts_total"] = len(jobs), n_alerts
+        setups, with_ib = [], 0
+        for dd, sym, lst in jobs:
+            key = get_instrument_key(sym)
+            if key:
+                try:
+                    raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/minutes/5/{dd}/{dd}", token)
+                    candles = [{"hm": str(c[0])[11:16], "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)}
+                              for c in raw if str(c[0])[:10] == dd]
+                    if len(candles) >= 5:
+                        done_sides = set()          # the FIRST alert of a side that has an inside bar counts, one per stock per day
+                        for side, amin, px in lst:
+                            if side in done_sides:
+                                continue
+                            status, res = _ib_replay(candles, side, amin, px)
+                            if status in ("ok", "bad_stop"):
+                                with_ib += 1
+                                done_sides.add(side)
+                            if status == "ok":
+                                setups.append({"date": dd, "symbol": sym, **res})
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            st["done"] += 1
+        trades = []
+        lo_t = (datetime.strptime(min(dates), "%Y-%m-%d") - IST_OFFSET).isoformat()
+        hi_t = (datetime.strptime(_ist_today_str(), "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+        with get_db() as conn:
+            for r in conn.execute("SELECT pnl, pnl_pct FROM paper_trades WHERE strategy = 'IB_STOP' AND pnl IS NOT NULL "
+                                  "AND entry_time >= ? AND entry_time < ?", (lo_t, hi_t)).fetchall():
+                trades.append({"pnl": r["pnl"], "pnl_pct": r["pnl_pct"]})
+        setups.sort(key=lambda r: (r["date"], r["signal"]), reverse=True)
+        st["result"] = _ib_research_calc(setups, trades, n_alerts, with_ib)
+        st["state"] = "done"
+    except Exception as e:
+        st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
+    finally:
+        st["finished"] = time.time()
+
+
+@app.route("/api/ib-research")
+def api_ib_research():
+    """?days=N (5-60, default 20) [&refresh=1] -> {state: running|done|error, done, total, result}. Candles are downloaded
+    in a background thread (one call per alerted stock-day); the page polls until state is done."""
+    try:
+        days = max(5, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        days = 20
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved"}), 400
+    with _ib_res_lock:
+        st = _ib_res.get(days)
+        stale = (st is None or (st["state"] == "running" and time.time() - st["started"] > 1800)
+                 or (st["state"] != "running" and (request.args.get("refresh") or time.time() - (st.get("finished") or 0) > 1800)))
+        if stale:
+            st = _ib_res[days] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
+            threading.Thread(target=_ib_research_worker, args=(days, token), daemon=True, name="ib-research").start()
+        out = {k: v for k, v in st.items() if k not in ("started", "finished")}
+    return jsonify(out)
+
+
 @app.route("/api/flow-leaders")
 def api_flow_leaders():
     """?date=YYYY-MM-DD -> the flow-IN / flow-OUT leader sectors and their F&O stocks, each with its % change
