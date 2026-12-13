@@ -1781,7 +1781,7 @@ def _entry_oi_readings(sym: str, token: str):
 
     def candles(url: str) -> list:
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
-                                                   "Authorization": f"Bearer {token}"})
+                                                   "Authorization": f"Bearer {_mkt_token(token)}"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             return ((json.loads(resp.read().decode()).get("data") or {}).get("candles")) or []
     try:
@@ -3628,7 +3628,7 @@ def _load_prev_closes_background(access_token: str) -> None:
         req = urllib.request.Request(
             url,
             headers={
-                "Authorization": f"Bearer {access_token}",
+                "Authorization": f"Bearer {_mkt_token(access_token)}",
                 "Accept": "application/json",
                 "User-Agent": BROWSER_USER_AGENT,
             },
@@ -3719,7 +3719,7 @@ def _fetch_sector_performance(access_token: str) -> dict | None:
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -3830,7 +3830,7 @@ def _fetch_fno_movers(access_token: str) -> dict | None:
     url = ("https://api.upstox.com/v3/market-quote/ltp?instrument_key="
            + urllib.parse.quote(",".join(key_to_symbol), safe=",|"))
     req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {access_token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+        "Authorization": f"Bearer {_mkt_token(access_token)}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
     with urllib.request.urlopen(req, timeout=20) as resp:
         payload = json.loads(resp.read().decode())
     rows = []
@@ -3940,7 +3940,7 @@ def _fno_rank_worker(token: str, from_date: str, dates_wanted: list) -> None:
                    f"/days/1/{today}/{fetch_from}")
             try:
                 req = urllib.request.Request(url, headers={
-                    "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+                    "Authorization": f"Bearer {_mkt_token(token)}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     candles = ((json.loads(resp.read().decode()).get("data") or {}).get("candles")) or []
                 st["ok"] += 1
@@ -4444,7 +4444,7 @@ def _sector_0925_worker(token: str, dates: list) -> None:
             st["last_error"] = "no F&O symbols resolved to an Upstox instrument key"
         sums: dict = {d: {} for d in dates}        # date -> {sector: [total, count]}
         flows: dict = {d: {} for d in dates}       # date -> {sector: [buy_value, sell_value, buy_stocks, sell_stocks]}
-        hdr = lambda: {"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT, "Authorization": f"Bearer {token}"}
+        hdr = lambda: {"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT, "Authorization": f"Bearer {_mkt_token(token)}"}
 
         def get_candles(url: str) -> list:
             req = urllib.request.Request(url, headers=hdr())
@@ -4633,7 +4633,7 @@ def _oi_trend_job(token: str, symbols: list, today: str) -> None:
 
         def candles(url: str) -> list:
             req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
-                                                       "Authorization": f"Bearer {token}"})
+                                                       "Authorization": f"Bearer {_mkt_token(token)}"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return ((json.loads(resp.read().decode()).get("data") or {}).get("candles")) or []
 
@@ -4768,7 +4768,7 @@ def _fetch_atm_iv(symbol: str, token: str, today: str) -> dict | None:
     expiry = (far or expiries)[0]
     url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
     req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+        "Authorization": f"Bearer {_mkt_token(token)}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode()).get("data") or []
     return _atm_iv_from_chain(data, expiry)
@@ -4955,7 +4955,7 @@ def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> di
         return rec                                      # too far from expiry: no API call at all
     url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
     req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
+        "Authorization": f"Bearer {_mkt_token(token)}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode()).get("data") or []
     rec["chain"] = _gamma_chain_summary(data)
@@ -5116,7 +5116,7 @@ def _oi_prev_fill(token: str, symbols: list, today: str) -> None:
             try:
                 url = f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{today}/{frm}"
                 req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
-                                                           "Authorization": f"Bearer {token}"})
+                                                           "Authorization": f"Bearer {_mkt_token(token)}"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     candles = ((json.loads(resp.read().decode()).get("data") or {}).get("candles")) or []
                 prev = [c for c in sorted(candles, key=lambda c: c[0]) if c[0][:10] < today and len(c) >= 7]
@@ -5163,7 +5163,7 @@ def _oi_quotes(symbols: list, token: str, today: str, with_spot: bool = False) -
         batch = keys[i:i + 100]
         url = "https://api.upstox.com/v2/market-quote/quotes?instrument_key=" + ",".join(urllib.parse.quote(k, safe="") for k in batch)
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
-                                                   "Authorization": f"Bearer {token}"})
+                                                   "Authorization": f"Bearer {_mkt_token(token)}"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = (json.loads(resp.read().decode()).get("data")) or {}
         for v in data.values():
@@ -5418,7 +5418,7 @@ def _preopen_job(token: str, today: str) -> None:
             try:
                 url = f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{today}/{frm}"
                 req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
-                                                           "Authorization": f"Bearer {token}"})
+                                                           "Authorization": f"Bearer {_mkt_token(token)}"})
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     candles = ((json.loads(resp.read().decode()).get("data") or {}).get("candles")) or []
                 rec, rets = _preopen_stock(candles, today, include_today)
@@ -6356,7 +6356,7 @@ def _lv_replay(candles: list, side: str) -> dict | None:
         eod_pct = round(((last_close - entry) if buy else (entry - last_close)) / entry * 100.0, 2)
         return {"side": side, "signal": sig_hm, "lv_time": a.get("lv_time"), "entry": round(entry, 2), "stop": stop,
                 "risk_pct": round(risk, 2), "chase_pct": None if chase is None else round(chase, 2),
-                "bo_vol_x": a.get("bo_vol_x"), "bo_ago": a.get("bo_ago", 0), "best_pct": round(best, 2),
+                "bo_vol_x": a.get("bo_vol_x"), "bo_ago": a.get("bo_ago", 0), "lv_ib": bool(a.get("lv_ib")), "best_pct": round(best, 2),
                 "stop_hm": stop_hit["hm"] if stop_hit else None,
                 "result_pct": stop_hit["pct"] if stop_hit else eod_pct, "eod_pct": eod_pct}
     return None
@@ -6412,7 +6412,9 @@ def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
         return out
     groups = [("All breakouts", setups), ("Buy (top gainers)", [r for r in setups if r["side"] == "Buy"]),
               ("Sell (top losers)", [r for r in setups if r["side"] == "Sell"]),
-              ("Passing your auto-entry filters", [r for r in setups if r["auto_ok"]])]
+              ("Passing your auto-entry filters", [r for r in setups if r["auto_ok"]]),
+              ("LV candle is also an inside bar", [r for r in setups if r.get("lv_ib")]),
+              ("LV candle is not an inside bar", [r for r in setups if not r.get("lv_ib")])]
     tn = len(trades)
     pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
     return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
@@ -7061,7 +7063,7 @@ def fetch_previous_day_high_low(instrument_key: str, access_token: str) -> tuple
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -7299,7 +7301,7 @@ def fetch_5min_candles_with_time(instrument_key: str, access_token: str) -> list
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -7320,7 +7322,7 @@ def fetch_5min_candles(instrument_key: str, access_token: str) -> list[tuple[flo
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         },
@@ -7368,7 +7370,7 @@ def fetch_prev_session_5min_candles(instrument_key: str, access_token: str) -> l
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -7501,7 +7503,7 @@ def fetch_intraday_candles_with_volume(instrument_key: str, access_token: str) -
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -7589,13 +7591,50 @@ _vol_refresh_lock = threading.Lock()
 _vol_refresh_running = False
 
 
+_mkt_tok_cache: dict = {"t": 0.0, "v": None}
+
+
+def _jwt_exp(tok: str | None) -> float | None:
+    """The 'exp' (expiry, epoch seconds) of a JWT token, or None. Reads the payload only; never validates or logs it."""
+    try:
+        import base64
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload.encode())).get("exp"))
+    except Exception:
+        return None
+
+
+def _analytics_cfg() -> dict:
+    """Settings state for the Upstox Analytics token (read-only, one-year token for market data and live feeds):
+    token (or None), enabled flag, expiry epoch. Cached for 20 s because it is read on every market-data request."""
+    now = time.time()
+    if now - _mkt_tok_cache["t"] > 20 or _mkt_tok_cache["v"] is None:
+        tok = (get_setting("upstox_analytics_token") or "").strip() or None
+        _mkt_tok_cache["v"] = {"token": tok, "enabled": (get_setting("use_analytics_token", "false") or "false") == "true",
+                               "funds": (get_setting("use_analytics_funds", "false") or "false") == "true",
+                               "exp": _jwt_exp(tok) if tok else None}
+        _mkt_tok_cache["t"] = now
+    return _mkt_tok_cache["v"]
+
+
+def _mkt_token(token: str | None) -> str | None:
+    """The bearer token to use for MARKET-DATA calls (candles, LTP / quotes, option chain, the live feed). The saved
+    Analytics token when it is switched on in Settings, saved and not about to expire; otherwise the normal daily access
+    token passed in. Orders, funds, positions and the profile NEVER use this - they keep the daily access token."""
+    cfg = _analytics_cfg()
+    if cfg["enabled"] and cfg["token"] and not (cfg["exp"] and cfg["exp"] < time.time() + 60):
+        return cfg["token"]
+    return token
+
+
 def _vol_fetch_candles(url: str, access_token: str) -> list[list]:
     """Upstox candle format: [timestamp, open, high, low, close, volume, oi],
     timestamps like '2026-10-05T09:15:00+05:30' (already IST wall-clock)."""
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -8995,7 +9034,12 @@ def get_upstox_available_funds_for_display(access_token: str) -> float | None:
     fetched_at = _funds_display_cache["fetched_at"]
     if fetched_at and (now - fetched_at).total_seconds() < FUNDS_DISPLAY_CACHE_SECONDS:
         return _funds_display_cache["value"]
-    value = get_upstox_available_funds(access_token)
+    value = None
+    an_tok = _mkt_token(None) if _analytics_cfg()["funds"] else None     # display only: order sizing always uses the daily token
+    if an_tok:
+        value = get_upstox_available_funds(an_tok)
+    if value is None:
+        value = get_upstox_available_funds(access_token)                 # Analytics call refused (e.g. static IP mismatch) -> daily token
     _funds_display_cache = {"value": value, "fetched_at": now}
     return value
 
@@ -9058,7 +9102,7 @@ def get_ltp(instrument_key: str, access_token: str) -> float | None:
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {_mkt_token(access_token)}",
             "Accept": "application/json",
             "User-Agent": BROWSER_USER_AGENT,
         },
@@ -9272,7 +9316,7 @@ def _ws_run(access_token: str) -> None:
             # without needing a manual redeploy.
             current_token = get_setting("upstox_access_token") or access_token
             configuration = upstox_client.Configuration()
-            configuration.access_token = current_token
+            configuration.access_token = _mkt_token(current_token)      # the feed only needs market-data access
             initial_keys = list(_ws_subscribed_keys) or ["NSE_INDEX|Nifty 50"]
             streamer = upstox_client.MarketDataStreamerV3(
                 upstox_client.ApiClient(configuration), initial_keys, "ltpc"
@@ -12240,6 +12284,9 @@ def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
         "state": "waiting", "lv_time": lv["hm"], "lv_volume": int(lv["v"]),
         "lv_vs_avg": round(lv["v"] / avg, 2) if avg > 0 else None,
         "level": round(level, 2), "stop": round(stop, 2),
+        # the low-volume candle is ALSO an inside bar (high <= the previous candle's high and low >= its low, the same rule
+        # as the 5-min chart): shown as an "IB" tag on the Low Volume tab and split out in the Low Volume research
+        "lv_ib": bool(mi >= 1 and lv["h"] <= closed[mi - 1]["h"] and lv["l"] >= closed[mi - 1]["l"]),
     })
     after = closed[mi + 1:]
     for k, c in enumerate(after):
@@ -12368,6 +12415,15 @@ def _lv_target_hit_reason(symbol: str, direction: str, target: float, token: str
 
 
 IB_LOOKBACK = 3          # an inside-bar break counts if its breakout candle is one of the last this many closed candles
+
+
+def _analytics_view() -> dict:
+    """What the Settings page may show about the Analytics token: never the token, only whether it is saved, its last 4
+    characters, its expiry date and whether it is switched on."""
+    cfg = _analytics_cfg()
+    exp = cfg["exp"]
+    return {"saved": bool(cfg["token"]), "enabled": cfg["enabled"], "funds": cfg["funds"], "last4": cfg["token"][-4:] if cfg["token"] else "",
+            "expires": (datetime.utcfromtimestamp(exp) + IST_OFFSET).strftime("%Y-%m-%d") if exp else ""}
 
 
 def _ib_cfg() -> dict:
@@ -15514,7 +15570,7 @@ def _fetch_1min_raw(instrument_key: str, access_token: str, day: str | None = No
     else:
         url = f"https://api.upstox.com/v3/historical-candle/intraday/{q}/minutes/1"
     req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {access_token}", "Accept": "application/json",
+        "Authorization": f"Bearer {_mkt_token(access_token)}", "Accept": "application/json",
         "User-Agent": BROWSER_USER_AGENT,
     })
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -17234,6 +17290,7 @@ def settings_page():
         flow_gate_sides=get_setting("flow_gate_sides", "both") or "both",
         lv_target=_lv_target_cfg(),
         ib_cfg=_ib_cfg(),
+        an_cfg=_analytics_view(),
         atr_period=get_atr_period(),
         atr_multiplier=get_atr_multiplier(),
         entry_time_filter=get_entry_time_filter() or "",
@@ -17814,6 +17871,58 @@ def paper_trading_lv_target():
     set_setting("lv_target_min_stop", num("min_stop", 5.0))
     set_setting("lv_target_max_stop", num("max_stop", 5.0))
     return jsonify({"status": "ok", **_lv_target_cfg()})
+
+
+@app.route("/api/paper-trading/analytics-token", methods=["POST"])
+def paper_trading_analytics_token():
+    """Saves the Upstox Analytics token and/or switches its use on or off. The token itself is never sent back to the page."""
+    data = request.get_json(silent=True) or {}
+    tok = (data.get("token") or "").strip()
+    if tok:
+        set_setting("upstox_analytics_token", tok)
+    if "enabled" in data:
+        set_setting("use_analytics_token", "true" if data.get("enabled") else "false")
+    if "funds" in data:
+        set_setting("use_analytics_funds", "true" if data.get("funds") else "false")
+    _mkt_tok_cache["v"] = None
+    cfg = _analytics_cfg()
+    exp = cfg["exp"]
+    return jsonify({"status": "ok", "saved": bool(cfg["token"]), "enabled": cfg["enabled"], "funds": cfg["funds"],
+                    "last4": cfg["token"][-4:] if cfg["token"] else None,
+                    "expires": (datetime.utcfromtimestamp(exp) + IST_OFFSET).strftime("%Y-%m-%d") if exp else None})
+
+
+@app.route("/api/paper-trading/analytics-token/test", methods=["POST"])
+def paper_trading_analytics_token_test():
+    """Tries the saved Analytics token on the two kinds of call RTT makes with it (an LTP quote and 5-min candles) and
+    reports each result, so it can be checked before it is switched on."""
+    cfg = _analytics_cfg()
+    if not cfg["token"]:
+        return jsonify({"status": "error", "message": "No Analytics token saved yet"}), 400
+    out = {}
+    key = "NSE_INDEX|Nifty 50"
+    try:
+        req = urllib.request.Request("https://api.upstox.com/v3/market-quote/ltp?instrument_key=" + urllib.parse.quote(key, safe=""),
+                                     headers={"Accept": "application/json", "User-Agent": BROWSER_USER_AGENT,
+                                              "Authorization": f"Bearer {cfg['token']}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            out["ltp"] = "ok" if resp.status == 200 else f"HTTP {resp.status}"
+    except Exception as e:
+        out["ltp"] = f"failed: {type(e).__name__} {getattr(e, 'code', '')}".strip()
+    try:
+        raw = _vol_fetch_candles("https://api.upstox.com/v3/historical-candle/intraday/" + urllib.parse.quote(key, safe="|") + "/minutes/5", cfg["token"])
+        out["candles"] = f"ok ({len(raw)} candles today)"
+    except Exception as e:
+        out["candles"] = f"failed: {type(e).__name__} {getattr(e, 'code', '')}".strip()
+    try:                # funds need the static IP registered with Upstox: reported separately, not part of the pass / fail
+        req = urllib.request.Request(UPSTOX_FUNDS_URL, headers={"Authorization": f"Bearer {cfg['token']}", "Accept": "application/json",
+                                                                "Api-Version": "3.0", "User-Agent": BROWSER_USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            out["funds"] = "ok" if resp.status == 200 else f"HTTP {resp.status}"
+    except Exception as e:
+        out["funds"] = f"failed: {type(e).__name__} {getattr(e, 'code', '')}".strip()
+    out["ok"] = out["ltp"] == "ok" and out["candles"].startswith("ok")
+    return jsonify({"status": "ok", **out})
 
 
 @app.route("/api/paper-trading/ib-stop", methods=["POST"])
