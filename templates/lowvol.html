@@ -551,6 +551,7 @@
     .lv-chip.bo.sell { background:var(--red); border-color:var(--red); }
     .lv-chip.live { color:var(--gold); border-color:var(--gold); font-weight:600; }
     .lv-chip.wait { color:var(--text); }
+    .lv-chip.ib { color:#fff; background:#7c3aed; border-color:#7c3aed; font-weight:600; }
     .lv-chip.fail { color:var(--red); border-color:var(--red); text-decoration:line-through; }
     .lv-chip.r16-up { color:var(--green); border-color:var(--green); }
     .lv-chip.r16-dn { color:var(--red); border-color:var(--red); }
@@ -775,6 +776,13 @@
     // attribute the columns already use.
 
     function lvBadgeHtml(a) {
+      const lv0 = a.lowvol || {};
+      const core = lvBadgeCore(a);
+      return (lv0.lv_ib && (lv0.state === "breakout" || lv0.state === "waiting"))
+        ? core + `<span class="lv-chip ib" title="The low-volume candle (${lv0.lv_time}) is also an inside bar: its high and low sit inside the candle before it.">IB</span>` : core;
+    }
+
+    function lvBadgeCore(a) {
       const lv = a.lowvol || {};
       const sell = a.category === "Sell";
       const dir = sell ? "below" : "above";
@@ -861,7 +869,7 @@
       const lv = a.lowvol || {};
       if (!lv.lv_time) return "";
       const sell = a.category === "Sell";
-      let h = `<div class="row-lv"><span>Low-vol candle <b>${lv.lv_time}</b> &middot; ${lv.lv_vs_avg}&times; avg</span>`;
+      let h = `<div class="row-lv"><span>Low-vol candle <b>${lv.lv_time}</b>${lv.lv_ib ? " (inside bar)" : ""} &middot; ${lv.lv_vs_avg}&times; avg</span>`;
       h += `<span>${sell ? "Break below" : "Break above"} <b>${inr(lv.level)}</b></span><span>Stop <b>${inr(lv.stop)}</b></span>`;
       if (lv.state === "breakout") h += `<span>Breakout vol <b>${lv.bo_vol_x}&times;</b> &middot; ${lv.bo_ago} candle(s) ago</span>`;
       if (lv.move_pct !== null && lv.move_pct !== undefined) h += `<span>From level <b class="${lv.move_pct >= 0 ? "pos" : "neg"}">${lv.move_pct > 0 ? "+" : ""}${lv.move_pct}%</b></span>`;

@@ -574,6 +574,20 @@
     <span class="token-status">Applies to new trades from Index page alerts (webhook and the Enter button) when an inside bar sits just before the breakout candle; otherwise the normal exit strategy runs. Low Volume trades are not affected.</span>
   </div>
 
+  <div class="settings-box">
+    <label class="switch">
+      <input type="checkbox" id="anToggle" {% if an_cfg.enabled %}checked{% endif %} onchange="saveAnalytics(false)">
+      <span class="slider"></span>
+    </label>
+    <span style="font-weight: 600;">Analytics token for market data</span>
+    <input type="password" id="anInput" placeholder="{% if an_cfg.saved %}Saved (ends ...{{ an_cfg.last4 }}) - paste a new one to replace{% else %}Paste your Upstox Analytics token here{% endif %}" style="flex: 1; min-width: 180px;">
+    <label style="font-size:12px;"><input type="checkbox" id="anFunds" {% if an_cfg.funds %}checked{% endif %} onchange="saveAnalytics(false)"> Funds display too (needs your static IP)</label>
+    <button type="button" onclick="saveAnalytics(true)">Save</button>
+    <button type="button" onclick="testAnalytics()">Test</button>
+    <span class="token-status" id="anStatus">{% if an_cfg.saved %}Saved{% if an_cfg.expires %}, valid until {{ an_cfg.expires }}{% endif %}. {% if an_cfg.enabled %}ON - candles, prices, option chains and the live feed use it.{% else %}OFF - everything uses the daily access token.{% endif %}{% else %}No token saved.{% endif %}</span>
+    <span class="token-status">Read-only, one-year token from the Upstox developer portal (My Apps &rarr; Analytics). When ON it is used only for market data (candles, prices, option chains, the live feed), so those keep working without the daily token. Orders, positions and the profile always use the daily access token pasted above; the funds display can use the Analytics token too if you tick the box (live order sizing always uses the daily token). Press Test before switching it on. The live feed switches at its next reconnect.</span>
+  </div>
+
   <div class="settings-box er-card" id="erCard">
     <div class="er-head">
       <label class="switch"><input type="checkbox" id="erEnabled" onchange="saveEntryRule()"><span class="slider"></span></label>
@@ -1291,6 +1305,42 @@
           : "OFF - Index page alert trades use the exit strategy chosen above";
       } catch (err) {
         statusEl.textContent = "Failed to update - see console";
+        console.error(err);
+      }
+    }
+
+    async function saveAnalytics(withToken) {
+      const statusEl = document.getElementById("anStatus");
+      const body = { enabled: document.getElementById("anToggle").checked, funds: document.getElementById("anFunds").checked };
+      const tok = document.getElementById("anInput").value.trim();
+      if (withToken) {
+        if (!tok) { statusEl.textContent = "Paste the Analytics token first."; return; }
+        body.token = tok;
+      }
+      try {
+        const res = await fetch("/api/paper-trading/analytics-token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        const d = await res.json();
+        document.getElementById("anInput").value = "";
+        if (d.saved) document.getElementById("anInput").placeholder = "Saved (ends ..." + d.last4 + ") - paste a new one to replace";
+        statusEl.textContent = d.saved
+          ? "Saved" + (d.expires ? ", valid until " + d.expires : "") + ". " + (d.enabled ? "ON - candles, prices, option chains and the live feed use it" + (d.funds ? ", and so does the funds display." : ".") : "OFF - everything uses the daily access token.")
+          : "No token saved.";
+      } catch (err) {
+        statusEl.textContent = "Failed to save - see console";
+        console.error(err);
+      }
+    }
+
+    async function testAnalytics() {
+      const statusEl = document.getElementById("anStatus");
+      statusEl.textContent = "Testing...";
+      try {
+        const res = await fetch("/api/paper-trading/analytics-token/test", { method: "POST" });
+        const d = await res.json();
+        statusEl.textContent = d.status !== "ok" ? d.message
+          : (d.ok ? "Test passed - prices: " + d.ltp + ", candles: " + d.candles + ", funds: " + d.funds + ". Safe to switch ON" + (d.funds === "ok" ? ", including the funds display." : " (funds failed, so leave the funds box off).") : "Test FAILED - prices: " + d.ltp + ", candles: " + d.candles + ". Do not switch it on.");
+      } catch (err) {
+        statusEl.textContent = "Test failed - see console";
         console.error(err);
       }
     }
