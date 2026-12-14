@@ -101,6 +101,7 @@
   <div class="sub" style="margin-bottom:8px;">Replays every Low Volume breakout of past days from the stored 09:30 gainers / losers lists and that day's 5-minute candles, the way the Low Volume tab reads them. Entry = the close of the candle on which the breakout is first seen (about where the tab would enter); stop = a 5-min candle <b>closing</b> below the low-volume candle's low (Buy) / above its high (Sell); open positions end at 15:15; no entries after 14:45. All numbers are <b>% of the stock's price</b>, not the option's (the option moves roughly 3&ndash;6 times as much, and slippage is not included). &ldquo;Best move before the stop&rdquo; is the highest favourable price reached while the trade would still have been open &mdash; that is what a target could have caught. Only days with a saved 09:30 list are used.</div>
   <div class="ctl">Last <select id="lvrDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>10</option><option selected>20</option><option>40</option><option>60</option></select> trading days
     <button id="lvrRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run research</button>
+    <a id="lvrCsv" href="#" style="margin-left:10px;font-size:12px;" title="Every Low Volume setup of the last research run (the list below shows the latest 300)">&#11015; All setups (CSV)</a>
     <span id="lvrStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="lvrOut"></div>
 
@@ -330,7 +331,7 @@
         '</tbody></table></div><div class="sub" style="margin-top:4px;">An inside bar = the low-volume candle\'s high and low both sit inside the candle before it. If the left column is clearly better than the right over many breakouts, the IB tag on the Low Volume tab is a real confirmation; if they look alike, it is not. Small groups swing a lot.</div>' : "";
       $("lvrOut").innerHTML = head + r1 + r3 + r2 + t1 + t2 + t3;
     }
-    document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = () => lvrPoll(true); });
+    document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = () => lvrPoll(true); $("lvrCsv").onclick = e => { e.preventDefault(); location.href = "/api/lv-research.csv?days=" + $("lvrDays").value; }; });
 
     // ---------- Inside-bar research (Index page alerts) ----------
     let ibrTimer = null;
