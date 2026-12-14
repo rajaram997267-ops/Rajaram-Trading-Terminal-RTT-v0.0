@@ -6597,6 +6597,32 @@ def api_lv_research():
     return jsonify(out)
 
 
+@app.route("/api/lv-research.csv")
+def api_lv_research_csv():
+    """?days=N -> every Low Volume setup of the last finished research run for that N (the page lists only the latest 300),
+    one row each with the R figures, ready for a spreadsheet. Run the Low Volume research on Market EYE first."""
+    try:
+        days = max(5, min(60, int(request.args.get("days", "20"))))
+    except ValueError:
+        days = 20
+    st = _lv_res.get(days)
+    if not st or st.get("state") != "done":
+        return Response("Run the Low Volume research on Market EYE for this number of days first.", status=409, mimetype="text/plain")
+    cols = ["date", "symbol", "side", "lv_time", "lv_ib", "signal", "entry", "stop", "risk_pct", "chase_pct", "bo_vol_x", "bo_ago",
+            "best_pct", "best_r", "stop_hm", "result_pct", "result_r", "eod_pct", "auto_ok"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in st["result"]["setups"]:
+        row = dict(r)
+        risk = r.get("risk_pct")
+        row["best_r"] = round(r["best_pct"] / risk, 2) if risk and r.get("best_pct") is not None else ""
+        row["result_r"] = round(r["result_pct"] / risk, 2) if risk and r.get("result_pct") is not None else ""
+        w.writerow([row.get(c, "") if row.get(c) is not None else "" for c in cols])
+    return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=RTT-low-volume-setups-{days}d.csv"})
+
+
 # ---------------------------------------------------------------------------
 # INSIDE-BAR RESEARCH (Market EYE): the same question as the Low Volume research, for the Index page alerts. Every stored
 # Buy / Sell alert of past days is replayed on that day's 5-minute candles exactly as the live rule reads them
