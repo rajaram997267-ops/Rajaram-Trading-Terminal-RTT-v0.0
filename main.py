@@ -14582,10 +14582,101 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               # fades" into testable rules, using the same Strong / Moderate / Weak reading as the dashboard badge.
               ("VOL_FADE", "Volume leaves Strong"), ("VOL_FADE_STOP", "Volume leaves Strong + -2% stop"),
               ("VOL_FADE2", "Volume not Strong 2 candles"), ("VOL_FADE2_STOP", "Volume not Strong 2 candles + -2% stop"),
-              ("VOL_WEAK", "Volume turns Weak (live rule)"))
+              ("VOL_WEAK", "Volume turns Weak (live rule)"),
+              # Added in v5: the Inside-bar and Low Volume CANDLE stops (the stop is on the STOCK: a 5-min close beyond the
+              # inside bar's / low-volume candle's low (Buy) or high (Sell)), with and without a target of _EC_CANDLE_R x the
+              # stock stop distance. They only exist on trades where that candle was there at entry (see _EC_PARTIAL).
+              ("IB_CANDLE", "Inside-bar candle stop (no target)"), ("IB_CANDLE_T", "Inside-bar candle stop + 2R target"),
+              ("LV_CANDLE", "Low Volume candle stop (no target)"), ("LV_CANDLE_T", "Low Volume candle stop + 2R target"))
+_EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not every trade has these setups: left out of the 'paired' view
+_EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v4"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v5"   # bump when the replay gains new results, so older rows are recomputed
+
+
+def _ec_candles_v(spot_1m: list) -> list:
+    """[(candle, end_ist)] 5-min candles WITH volume, built from the underlying's 1-minute candles. candle = {hm, o, h, l, c, v}
+    (the shape _ib_find_levels / _lowvol_analyze read). Pure function."""
+    agg: dict = {}
+    for r in spot_1m:
+        st = _to_naive_ist(r[0])
+        k = st.replace(minute=(st.minute // 5) * 5, second=0, microsecond=0)
+        a = agg.get(k)
+        if a is None:
+            agg[k] = [r[1], r[2], r[3], r[4], float(r[5] or 0)]
+        else:
+            a[1] = max(a[1], r[2]); a[2] = min(a[2], r[3]); a[3] = r[4]; a[4] += float(r[5] or 0)
+    return [({"hm": k.strftime("%H:%M"), "o": v[0], "h": v[1], "l": v[2], "c": v[3], "v": v[4]}, k + timedelta(minutes=5))
+            for k, v in sorted(agg.items())]
+
+
+def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qty, spot_1m: list, opt_1m: list, eod: datetime) -> dict:
+    """The four candle-stop results {IB_CANDLE, IB_CANDLE_T, LV_CANDLE, LV_CANDLE_T}. The inside bar / low-volume candle is
+    found exactly as live does at entry (_ib_find_levels on the candles closed 3 s before entry; _lowvol_analyze). The STOP
+    exits on the first 5-min candle that closes beyond the candle's low (Buy) / high (Sell); the TARGET (the _T variants) exits
+    when the stock's 1-minute high / low reaches entry +/- R x stop distance (target first if both fall in the same minute
+    window as the stop candle's close). The exit is priced at the OPTION's 1-minute close, like every other rule here. Live
+    adds about 30 s (candle settle + confirm read) before a stop exit; that lag is not modelled. A result with no price means
+    the setup did not exist at entry (or the stop was on the wrong side) - the reason is in the cell's tooltip. Pure function."""
+    buy = direction == "Buy"
+    entry_min = entry_ist.replace(second=0, microsecond=0)
+    cands = _ec_candles_v(spot_1m)
+    closed = [c for c, e in cands if e <= entry_ist - timedelta(seconds=3)]
+
+    def na(why):
+        return _ec_book(entry_price, qty, None, None, why)
+
+    def price_at(when):
+        return _option_price_at(opt_1m, when)
+    out = {k: na("no 5-min candles before entry") for k in _EC_PARTIAL}
+    if not closed:
+        return out
+    spot_px = _option_price_at(spot_1m, entry_ist)       # last 1-min close at / before entry (works on any 1-min rows)
+    if not spot_px or spot_px <= 0:
+        spot_px = closed[-1]["c"]
+
+    def run(info, key: str, tkey: str, none_why: str) -> None:
+        if not info or info.get("stop") is None:
+            out[key] = na(none_why); out[tkey] = na(none_why)
+            return
+        stop = float(info["stop"])
+        risk = (spot_px - stop) if buy else (stop - spot_px)
+        if risk <= 0:
+            why = f"stop {stop:g} is on the wrong side of the stock price {spot_px:g}"
+            out[key] = na(why); out[tkey] = na(why)
+            return
+        target = spot_px + _EC_CANDLE_R * risk if buy else spot_px - _EC_CANDLE_R * risk
+        t_stop = None
+        for c, e in cands:
+            if e <= entry_ist or e > eod or c["hm"] >= "15:15":
+                continue
+            if (buy and c["c"] < stop) or ((not buy) and c["c"] > stop):
+                t_stop = e
+                break
+        t_tgt = None
+        for r in spot_1m:
+            st = _to_naive_ist(r[0])
+            en = st + timedelta(minutes=1)
+            if st < entry_min + timedelta(minutes=1) or en > eod:
+                continue
+            if (buy and r[2] >= target) or ((not buy) and r[3] <= target):
+                t_tgt = en
+                break
+        eod_note = "neither stop nor target reached - held to end of day"
+        out[key] = (_ec_book(entry_price, qty, price_at(t_stop), t_stop, "stock closed beyond the candle stop") if t_stop
+                    else _ec_book(entry_price, qty, price_at(eod), eod, "stop not hit - held to end of day"))
+        if t_tgt and (t_stop is None or t_tgt <= t_stop):
+            out[tkey] = _ec_book(entry_price, qty, price_at(t_tgt), t_tgt, f"stock reached the {_EC_CANDLE_R:g}R target")
+        elif t_stop:
+            out[tkey] = _ec_book(entry_price, qty, price_at(t_stop), t_stop, "stock closed beyond the candle stop")
+        else:
+            out[tkey] = _ec_book(entry_price, qty, price_at(eod), eod, eod_note)
+    ib = _ib_find_levels(closed, direction)
+    run(ib, "IB_CANDLE", "IB_CANDLE_T", "no inside bar + breakout in the last 3 candles at entry")
+    lv = _lowvol_analyze(closed, direction, None)
+    run(lv if lv.get("stop") is not None else None, "LV_CANDLE", "LV_CANDLE_T", lv.get("note") or "no low-volume candle at entry")
+    return out
 
 
 def _ec_vol_labels(spot_1m: list, slots: dict, direction: str) -> list:
@@ -14774,6 +14865,9 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
         for key in ("VOL_FADE", "VOL_FADE_STOP", "VOL_FADE2", "VOL_FADE2_STOP", "VOL_WEAK"):
             out[key] = dict(none)
 
+    # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
+    out.update(_ec_candle_rules(direction, entry_ist, entry_price, qty, spot_1m, opt_1m, eod))
+
     # ---- 1st 5 Min FIB
     first = next((b for b in buckets if b[0].strftime("%H:%M") == "09:15"), None)
     if first is None:
@@ -14951,9 +15045,9 @@ def api_exit_compare_data():
             "actual_pct": r["pnl_pct"], "actual_pnl": r["pnl"], "results": json.loads(r["results"]),
             "actual_manual": (r["exit_reason"] or "").startswith("Manual"),
         })
-    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"])
+    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"] or "IB_CANDLE" not in t["results"])
     return jsonify({"trades": trades, "outdated": outdated, "coverage": {c["status"]: c["n"] for c in cov},
-                    "strategies": [{"id": a, "name": b} for a, b in _EC_STRATS], "bands": band_names})
+                    "strategies": [{"id": a, "name": b, "partial": a in _EC_PARTIAL} for a, b in _EC_STRATS], "bands": band_names})
 
 
 @app.route("/exit-compare")
