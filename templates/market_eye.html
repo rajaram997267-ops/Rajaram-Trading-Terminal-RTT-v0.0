@@ -269,10 +269,10 @@
 
     // ---------- Low Volume target research ----------
     let lvrTimer = null;
-    async function lvrPoll() {
+    async function lvrPoll(force) {
       clearTimeout(lvrTimer);
       try {
-        const d = await (await fetch("/api/lv-research?days=" + $("lvrDays").value)).json();
+        const d = await (await fetch("/api/lv-research?days=" + $("lvrDays").value + (force === true ? "&refresh=1" : ""))).json();
         if (d.error) { $("lvrStatus").textContent = d.error; return; }
         if (d.state === "running") { $("lvrStatus").textContent = "Downloading candles: " + d.done + " of " + (d.total || "?") + " stock-days..."; lvrTimer = setTimeout(lvrPoll, 2500); return; }
         if (d.state === "error") { $("lvrStatus").textContent = "Failed: " + d.error; return; }
@@ -330,14 +330,14 @@
         '</tbody></table></div><div class="sub" style="margin-top:4px;">An inside bar = the low-volume candle\'s high and low both sit inside the candle before it. If the left column is clearly better than the right over many breakouts, the IB tag on the Low Volume tab is a real confirmation; if they look alike, it is not. Small groups swing a lot.</div>' : "";
       $("lvrOut").innerHTML = head + r1 + r3 + r2 + t1 + t2 + t3;
     }
-    document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = lvrPoll; });
+    document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = () => lvrPoll(true); });
 
     // ---------- Inside-bar research (Index page alerts) ----------
     let ibrTimer = null;
-    async function ibrPoll() {
+    async function ibrPoll(force) {
       clearTimeout(ibrTimer);
       try {
-        const d = await (await fetch("/api/ib-research?days=" + $("ibrDays").value)).json();
+        const d = await (await fetch("/api/ib-research?days=" + $("ibrDays").value + (force === true ? "&refresh=1" : ""))).json();
         if (d.error) { $("ibrStatus").textContent = d.error; return; }
         if (d.state === "running") { $("ibrStatus").textContent = "Downloading candles: " + d.done + " of " + (d.total || "?") + " stock-days..."; ibrTimer = setTimeout(ibrPoll, 2500); return; }
         if (d.state === "error") { $("ibrStatus").textContent = "Failed: " + d.error; return; }
@@ -384,7 +384,7 @@
         '</tbody></table></div><div class="sub" style="margin-top:4px;">Lowest volume = the inside-bar candle had the smallest volume of all 5-min candles since 09:30 at the moment of the alert (needs at least 4 candles). This is the badge &ldquo;IB &middot; Lowest vol&rdquo; on the Index page. If the left column is clearly better over many setups, the badge is a real confirmation. Small groups swing a lot.</div>' : "";
       $("ibrOut").innerHTML = head + r1 + r3 + r2 + t3;
     }
-    document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = ibrPoll; $("ibrCsv").onclick = e => { e.preventDefault(); location.href = "/api/ib-research.csv?days=" + $("ibrDays").value; }; });
+    document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = () => ibrPoll(true); $("ibrCsv").onclick = e => { e.preventDefault(); location.href = "/api/ib-research.csv?days=" + $("ibrDays").value; }; });
 
     // ---------- Inside-bar break notes ----------
     async function loadIbNotes() {
