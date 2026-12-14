@@ -6503,15 +6503,33 @@ _lv_res: dict = {}
 _lv_res_lock = threading.Lock()
 
 
+def _research_dates(days: int) -> list[str]:
+    """The trading days a research run replays, newest first. Today is included once the market has closed (after 15:30
+    IST on a weekday); before that the newest day is the previous trading day, because today's candles are not complete."""
+    now = datetime.utcnow() + IST_OFFSET
+    d = datetime.strptime(now.strftime("%Y-%m-%d"), "%Y-%m-%d")
+    dates = []
+    if now.weekday() < 5 and now.hour * 60 + now.minute >= 15 * 60 + 30:
+        dates.append(d.strftime("%Y-%m-%d"))
+    while len(dates) < days:
+        d -= timedelta(days=1)
+        if d.weekday() < 5:
+            dates.append(d.strftime("%Y-%m-%d"))
+    return dates
+
+
+def _research_candle_url(key: str, dd: str) -> str:
+    """5-min candles of one day: the intraday endpoint for today, the dated history endpoint for earlier days."""
+    q = urllib.parse.quote(key, safe="|")
+    if dd == _ist_today_str():
+        return f"https://api.upstox.com/v3/historical-candle/intraday/{q}/minutes/5"
+    return f"https://api.upstox.com/v3/historical-candle/{q}/minutes/5/{dd}/{dd}"
+
+
 def _lv_research_worker(days: int, token: str) -> None:
     st = _lv_res[days]
     try:
-        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
-        dates = []
-        while len(dates) < days:
-            d -= timedelta(days=1)
-            if d.weekday() < 5:
-                dates.append(d.strftime("%Y-%m-%d"))
+        dates = _research_dates(days)
         jobs = []
         for dd in dates:
             snap = _lowvol_load_snapshot(dd)
@@ -6527,7 +6545,7 @@ def _lv_research_worker(days: int, token: str) -> None:
             key = get_instrument_key(sym)
             if key:
                 try:
-                    raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/minutes/5/{dd}/{dd}", token)
+                    raw = _vol_fetch_candles(_research_candle_url(key, dd), token)
                     candles = [{"hm": str(c[0])[11:16], "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)}
                                for c in raw if str(c[0])[:10] == dd]
                     res = _lv_replay(candles, side) if len(candles) >= 5 else None
@@ -6663,12 +6681,7 @@ _ib_res_lock = threading.Lock()
 def _ib_research_worker(days: int, token: str) -> None:
     st = _ib_res[days]
     try:
-        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
-        dates = []
-        while len(dates) < days:
-            d -= timedelta(days=1)
-            if d.weekday() < 5:
-                dates.append(d.strftime("%Y-%m-%d"))
+        dates = _research_dates(days)
         jobs = []        # (date, symbol, [(side, alert_min, price)]) - one candle download per stock-day
         n_alerts = 0
         for dd in dates:
@@ -6699,7 +6712,7 @@ def _ib_research_worker(days: int, token: str) -> None:
             key = get_instrument_key(sym)
             if key:
                 try:
-                    raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/minutes/5/{dd}/{dd}", token)
+                    raw = _vol_fetch_candles(_research_candle_url(key, dd), token)
                     candles = [{"hm": str(c[0])[11:16], "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)}
                               for c in raw if str(c[0])[:10] == dd]
                     if len(candles) >= 5:
