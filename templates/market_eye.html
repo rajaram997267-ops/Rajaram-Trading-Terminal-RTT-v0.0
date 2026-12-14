@@ -270,6 +270,21 @@
 
     // ---------- Low Volume target research ----------
     let lvrTimer = null;
+    // R-view table for a list of research groups (label, n, r_targets rows, stop-hit %): target rows x group columns.
+    function rTableHtml(title, gs, targets, note) {
+      if (!gs || !gs.length) return "";
+      const f = (v, s) => v == null ? '<span class="mut">-</span>' : v + (s || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const cell = z => z ? f(z.hit_pct, "%") + ' <span class="mut">/</span> <span class="' + cls(z.avg_r) + '">' + (z.avg_r > 0 ? "+" : "") + z.avg_r + "R</span>" : '<span class="mut">-</span>';
+      return '<h4 style="margin:14px 0 4px;">' + title + '</h4><div class="wrap"><table><thead><tr><th>Target</th>' +
+        gs.map(g => "<th>" + g.label + " (" + (g.n || 0) + ")<br><span class=\"mut\">reached / avg result per trade</span></th>").join("") + "</tr></thead><tbody>" +
+        (targets || []).map((k, i) => "<tr><td><b>" + k + "R</b></td>" + gs.map(g => "<td>" + cell(g.r_targets && g.r_targets.rows && g.r_targets.rows[i]) + "</td>").join("") + "</tr>").join("") +
+        "<tr><td><b>Stop hit</b></td>" + gs.map(g => "<td>" + (g.n ? f(g.stop_hit_pct, "%") : '<span class="mut">-</span>') + "</td>").join("") + "</tr>" +
+        "<tr><td><b>Avg result, no target</b></td>" + gs.map(g => '<td class="' + (g.r_targets && g.r_targets.n ? cls(g.r_targets.avg_r_no_target) : "") + '">' + (g.r_targets && g.r_targets.n ? (g.r_targets.avg_r_no_target > 0 ? "+" : "") + g.r_targets.avg_r_no_target + "R" : "-") + "</td>").join("") + "</tr>" +
+        '</tbody></table></div><div class="sub" style="margin-top:4px;">' + note + "</div>";
+    }
+    const FLOW_NOTE = "Flow leader = the stock's sector was one of the day's top net-flow sectors at 09:25 (your Settings: top N, ranked by Rs cr or %), in the trade's direction: a Buy in a flow-IN sector, a Sell in a flow-OUT sector. Only days with stored flow figures count. This is what the Sector momentum filter would let through. Small groups swing a lot.";
+
     async function lvrPoll(force) {
       clearTimeout(lvrTimer);
       try {
@@ -322,14 +337,15 @@
       const srows = r.setups.slice(0, 300).map(x => "<tr><td>" + x.date + "</td><td><b>" + esc(x.symbol) + "</b>" + (x.traded ? ' <span class="fam" title="You took a trade on this stock that day">traded</span>' : "") + "</td><td>" + x.side + "</td><td>" + x.lv_time + (x.lv_ib ? ' <span class="fam" title="The low-volume candle is also an inside bar">IB</span>' : "") + "</td><td>" + x.signal + "</td><td>" + x.entry + "</td><td>" + x.stop + "</td><td>" + f(x.risk_pct, "%") + "</td><td>" + f(x.chase_pct, "%") + "</td><td>" + f(x.bo_vol_x, "\u00d7") + '</td><td class="pos">' + f(x.best_pct, "%") + "</td><td>" + (x.stop_hm || '<span class="mut">no</span>') + '</td><td class="' + cls(x.result_pct) + '">' + f(x.result_pct, "%") + "</td></tr>").join("");
       const t3 = '<h4 style="margin:14px 0 4px;">Every breakout (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Low-vol candle</th><th>Signal</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Past the level</th><th>Breakout vol &times; LV candle</th><th>Best move before stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
       // ---- Does it help when the low-volume candle is ALSO an inside bar? (groups after the first four) ----
-      const ibg = r.groups.slice(4);
+      const ibg = r.groups.filter(g => g.label.startsWith("LV candle"));
       const r3 = ibg.length ? '<h4 style="margin:14px 0 4px;">Low-volume candle that is also an inside bar &mdash; does it add an edge? (R view)</h4><div class="wrap"><table><thead><tr><th>Target</th>' +
         ibg.map(g => "<th>" + g.label + " (" + (g.n || 0) + ")<br><span class=\"mut\">reached / avg result per trade</span></th>").join("") + "</tr></thead><tbody>" +
         (r.r_targets || []).map((k, i) => "<tr><td><b>" + k + "R</b></td>" + ibg.map(g => "<td>" + rc(g.r_targets && g.r_targets.rows && g.r_targets.rows[i]) + "</td>").join("") + "</tr>").join("") +
         "<tr><td><b>Stop hit</b></td>" + ibg.map(g => "<td>" + (g.n ? f(g.stop_hit_pct, "%") : '<span class="mut">-</span>') + "</td>").join("") + "</tr>" +
         "<tr><td><b>Avg result, no target</b></td>" + ibg.map(g => '<td class="' + (g.r_targets && g.r_targets.n ? cls(g.r_targets.avg_r_no_target) : "") + '">' + (g.r_targets && g.r_targets.n ? (g.r_targets.avg_r_no_target > 0 ? "+" : "") + g.r_targets.avg_r_no_target + "R" : "-") + "</td>").join("") + "</tr>" +
         '</tbody></table></div><div class="sub" style="margin-top:4px;">An inside bar = the low-volume candle\'s high and low both sit inside the candle before it. If the left column is clearly better than the right over many breakouts, the IB tag on the Low Volume tab is a real confirmation; if they look alike, it is not. Small groups swing a lot.</div>' : "";
-      $("lvrOut").innerHTML = head + r1 + r3 + r2 + t1 + t2 + t3;
+      const r4 = rTableHtml("Stocks in a net-flow leader sector &mdash; would the Sector momentum filter have helped? (R view)", r.groups.filter(g => g.label.startsWith("Flow leader") || g.label.startsWith("Not a flow leader")), r.r_targets, FLOW_NOTE);
+      $("lvrOut").innerHTML = head + r1 + r3 + r4 + r2 + t1 + t2 + t3;
     }
     document.addEventListener("DOMContentLoaded", () => { $("lvrRun").onclick = () => lvrPoll(true); $("lvrCsv").onclick = e => { e.preventDefault(); location.href = "/api/lv-research.csv?days=" + $("lvrDays").value; }; });
 
@@ -376,14 +392,15 @@
         '<div class="sub" style="margin-top:4px;">Small groups (under ~20 setups) swing a lot &mdash; treat a band as a hint, not a rule. The &ldquo;Skip if stop farther than %&rdquo; box in Settings uses these bands.</div>';
       const srows = r.setups.slice(0, 300).map(x => "<tr><td>" + x.date + "</td><td><b>" + esc(x.symbol) + "</b></td><td>" + x.side + "</td><td>" + x.ib_time + (x.ib_lowest ? ' <span class="fam" title="Lowest volume of the day so far">LV</span>' : "") + "</td><td>" + x.bo_time + "</td><td>" + x.signal + "</td><td>" + x.entry + "</td><td>" + x.stop + "</td><td>" + f(x.risk_pct, "%") + '</td><td class="pos">' + f(x.best_pct, "%") + "</td><td>" + f(x.best_r, "R") + "</td><td>" + (x.stop_hm || '<span class="mut">no</span>') + "</td><td class=\"" + cls(x.result_pct) + "\">" + f(x.result_pct, "%") + "</td></tr>").join("");
       const t3 = '<h4 style="margin:14px 0 4px;">Every inside-bar setup (latest first)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Inside bar</th><th>Breakout candle</th><th>Alert</th><th>Entry</th><th>Stop</th><th>Stop distance</th><th>Best move before stop</th><th>Best move &divide; stop</th><th>Stop hit at</th><th>Result, no target</th></tr></thead><tbody>' + srows + "</tbody></table></div>";
-      const vg = r.groups.slice(3);
+      const vg = r.groups.filter(g => g.label.startsWith("IB candle"));
       const r3 = vg.length ? '<h4 style="margin:14px 0 4px;">Inside bar that also has the day\'s lowest volume &mdash; does it add an edge? (R view)</h4><div class="wrap"><table><thead><tr><th>Target</th>' +
         vg.map(g => "<th>" + g.label + " (" + (g.n || 0) + ")<br><span class=\"mut\">reached / avg result per trade</span></th>").join("") + "</tr></thead><tbody>" +
         (r.r_targets || []).map((k, i) => "<tr><td><b>" + k + "R</b></td>" + vg.map(g => "<td>" + rc(g.r_targets && g.r_targets.rows && g.r_targets.rows[i]) + "</td>").join("") + "</tr>").join("") +
         "<tr><td><b>Stop hit</b></td>" + vg.map(g => "<td>" + (g.n ? f(g.stop_hit_pct, "%") : '<span class="mut">-</span>') + "</td>").join("") + "</tr>" +
         "<tr><td><b>Avg result, no target</b></td>" + vg.map(g => '<td class="' + (g.r_targets && g.r_targets.n ? cls(g.r_targets.avg_r_no_target) : "") + '">' + (g.r_targets && g.r_targets.n ? (g.r_targets.avg_r_no_target > 0 ? "+" : "") + g.r_targets.avg_r_no_target + "R" : "-") + "</td>").join("") + "</tr>" +
         '</tbody></table></div><div class="sub" style="margin-top:4px;">Lowest volume = the inside-bar candle had the smallest volume of all 5-min candles since 09:30 at the moment of the alert (needs at least 4 candles). This is the badge &ldquo;IB &middot; Lowest vol&rdquo; on the Index page. If the left column is clearly better over many setups, the badge is a real confirmation. Small groups swing a lot.</div>' : "";
-      $("ibrOut").innerHTML = head + r1 + r3 + r2 + t3;
+      const r4 = rTableHtml("Stocks in a net-flow leader sector &mdash; would the Sector momentum filter have helped? (R view)", r.groups.filter(g => g.label.startsWith("Flow leader") || g.label.startsWith("Not a flow leader")), r.r_targets, FLOW_NOTE);
+      $("ibrOut").innerHTML = head + r1 + r3 + r4 + r2 + t3;
     }
     document.addEventListener("DOMContentLoaded", () => { $("ibrRun").onclick = () => ibrPoll(true); $("ibrCsv").onclick = e => { e.preventDefault(); location.href = "/api/ib-research.csv?days=" + $("ibrDays").value; }; });
 
