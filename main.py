@@ -4268,6 +4268,81 @@ def _daily_ib_worker(symbols: list, date_str: str, token: str) -> None:
             _daily_ib_busy.difference_update((s, date_str) for s in symbols)
 
 
+def _ib_lowest_vol(closed: list, ib_hm: str) -> tuple[bool | None, float | None]:
+    """Is the inside-bar candle (start time ib_hm) the LOWEST-volume 5-min candle of the day so far? `closed` = the day's
+    candles closed at that moment; the comparison covers the candles from LOWVOL_MIN_START (09:30, same as the Low Volume
+    tab) and needs at least 4 of them, otherwise (None, None). Ties count as lowest. Also returns the candle's volume as a
+    multiple of the day's average 5-min candle. Pure function."""
+    win = [c for c in closed if c["hm"] >= LOWVOL_MIN_START]
+    ib = next((c for c in win if c["hm"] == ib_hm), None)
+    if ib is None or len(win) < 4 or not any(c["v"] > 0 for c in win):
+        return None, None
+    avg = sum(c["v"] for c in win) / len(win)
+    return ib["v"] <= min(c["v"] for c in win), (round(ib["v"] / avg, 2) if avg else None)
+
+
+_ib5_candles: dict = {}               # symbol -> (slot, closed candles)   today only
+_ib5_busy: set = set()
+_ib5_lock = threading.Lock()
+
+
+def _ib5_view(closed_all: list, side: str, alert_ist: datetime) -> dict | None:
+    """The badge data for ONE alert: the 5-min inside bar that the alert's breakout candle closed beyond, when that
+    inside bar had the lowest volume of the day so far (as of the alert time). None otherwise. Pure function."""
+    amin = alert_ist.hour * 60 + alert_ist.minute + alert_ist.second / 60.0
+    closed = [c for c in closed_all if int(c["hm"][:2]) * 60 + int(c["hm"][3:]) + 5 <= amin - 3 / 60]
+    lv = _ib_find_levels(closed, side)
+    if not lv:
+        return None
+    low, x = _ib_lowest_vol(closed, lv["time"])
+    if not low:
+        return None
+    return {"time": lv["time"], "bo_time": lv["bo_time"], "vol_x": x, "stop": lv["stop"]}
+
+
+def _ib5_worker(symbols: list, token: str, slot: str, now_min: int, today: str) -> None:
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for s_, c in zip(symbols, pool.map(lambda s: _lowvol_closed_candles(s, token, slot, now_min, today), symbols)):
+                if c is not None:
+                    _ib5_candles[s_] = (slot, c)
+    except Exception as e:
+        print(f"[ib5] worker: {type(e).__name__}: {e}", flush=True)
+    finally:
+        with _ib5_lock:
+            _ib5_busy.difference_update(symbols)
+
+
+def _attach_ib5_lowvol(items: list, date_str: str, token: str | None) -> None:
+    """Adds 'ib_lv' to every alert / row of TODAY: the 5-min inside bar before the breakout candle, when it had the lowest
+    volume of the day so far (the badge on the Index page). Candles are fetched in the background (shared 5-minute cache with
+    the Low Volume tab), so the badge appears on a following refresh and never slows a page."""
+    now_ist = datetime.utcnow() + IST_OFFSET
+    if date_str != now_ist.strftime("%Y-%m-%d") or not token:
+        for a in items:
+            a["ib_lv"] = None
+        return
+    eff = now_ist - timedelta(seconds=3)
+    slot = _fno_movers_slot(now_ist)
+    syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol") and a.get("category") in ("Buy", "Sell")}
+    with _ib5_lock:
+        todo = [s_ for s_ in syms if (s_ not in _ib5_candles or _ib5_candles[s_][0] != slot) and s_ not in _ib5_busy]
+        _ib5_busy.update(todo)
+    if todo:
+        threading.Thread(target=_ib5_worker, args=(todo, token, slot, eff.hour * 60 + eff.minute, date_str), daemon=True, name="ib5").start()
+    for a in items:
+        a["ib_lv"] = None
+        sym = (a.get("symbol") or "").strip().upper()
+        ent = _ib5_candles.get(sym)
+        if not ent or a.get("category") not in ("Buy", "Sell"):
+            continue
+        try:
+            t_ist = datetime.fromisoformat(a["created_at"]) + IST_OFFSET
+            a["ib_lv"] = _ib5_view(ent[1], a["category"], t_ist)
+        except Exception:
+            a["ib_lv"] = None
+
+
 def _attach_daily_ib(items: list, date_str: str, token: str | None) -> None:
     """Adds 'daily_ib' to every alert / row. Call AFTER _attach_volume_readings (it uses the row's fc / day_vol).
     Missing stocks are fetched in the background, so the badge appears on a following refresh, never blocks a page."""
@@ -6532,6 +6607,7 @@ def _ib_replay(candles: list, side: str, alert_min: float, trigger_px: float | N
         return "bad_stop", None
     risk = risk_abs / entry * 100.0
     boundary = int(alert_min // 5) * 5
+    ib_low, ib_x = _ib_lowest_vol(closed, lv["time"])
     best, stop_hit, last_close = 0.0, None, entry
     for c in candles:
         if start_min(c) < boundary:
@@ -6547,6 +6623,7 @@ def _ib_replay(candles: list, side: str, alert_min: float, trigger_px: float | N
     eod_pct = round(((last_close - entry) if buy else (entry - last_close)) / entry * 100.0, 2)
     h, m = divmod(int(alert_min), 60)
     return "ok", {"side": side, "signal": f"{h:02d}:{m:02d}", "ib_time": lv["time"], "bo_time": lv["bo_time"], "entry": round(entry, 2),
+                  "ib_lowest": bool(ib_low), "ib_vol_x": ib_x,
                   "stop": stop, "risk_pct": round(risk, 2), "best_pct": round(best, 2),
                   "best_r": round(best / risk, 2) if risk else None, "stop_hm": stop_hit["hm"] if stop_hit else None,
                   "result_pct": stop_hit["pct"] if stop_hit else eod_pct, "eod_pct": eod_pct}
@@ -6566,7 +6643,9 @@ def _ib_research_calc(setups: list, trades: list, alerts_total: int, alerts_with
                 "r_bands": [{"label": ("under %g%%" % hi) if lo == 0 else (("over %g%%" % lo) if hi >= 999 else "%g-%g%%" % (lo, hi)),
                              **_lv_r_stats([r for r in rows if lo <= r["risk_pct"] < hi])} for lo, hi in LV_R_BANDS]}
     groups = [("All inside-bar alerts", setups), ("Buy", [r for r in setups if r["side"] == "Buy"]),
-              ("Sell", [r for r in setups if r["side"] == "Sell"])]
+              ("Sell", [r for r in setups if r["side"] == "Sell"]),
+              ("IB candle has the day's lowest volume", [r for r in setups if r.get("ib_lowest")]),
+              ("IB candle is not the lowest-volume", [r for r in setups if not r.get("ib_lowest")])]
     tn = len(trades)
     pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
     return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
@@ -6688,7 +6767,7 @@ def api_ib_research_csv():
     if not st or st.get("state") != "done":
         return Response("Run the inside-bar research on Market EYE for this number of days first.", status=409, mimetype="text/plain")
     cols = ["date", "symbol", "side", "ib_time", "bo_time", "signal", "entry", "stop", "risk_pct", "best_pct", "best_r",
-            "stop_hm", "result_pct", "result_r", "eod_pct"]
+            "stop_hm", "result_pct", "result_r", "eod_pct", "ib_lowest", "ib_vol_x"]
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(cols)
@@ -11855,6 +11934,7 @@ def index():
             _attach_sector_0925(_items, selected_date, access_token)
             _attach_sector_flow(_items, selected_date)
             _attach_daily_ib(_items, selected_date, access_token)
+            _attach_ib5_lowvol(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
             _attach_fut_spot(_items, selected_date == today_str)
@@ -11947,6 +12027,7 @@ def api_alerts():
     _attach_sector_0925(merged_alerts, selected_date, access_token)
     _attach_sector_flow(merged_alerts, selected_date)
     _attach_daily_ib(merged_alerts, selected_date, access_token)
+    _attach_ib5_lowvol(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
     _attach_fut_spot(merged_alerts, selected_date == today_str)
@@ -12662,6 +12743,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_sector_0925(both, today, token)
         _attach_sector_flow(both, today)
         _attach_daily_ib(both, today, token)
+        _attach_ib5_lowvol(both, today, token)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
         _attach_fut_spot(both, True)
