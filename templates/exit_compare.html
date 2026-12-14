@@ -71,7 +71,7 @@
     <label>Trades you <select id="fType"><option value="">All</option><option value="manual">closed by hand (manual exit)</option><option value="rule">left to the exit rule</option></select></label>
     <label>From <input type="date" id="fFrom"></label>
     <label>To <input type="date" id="fTo"></label>
-    <label><input type="checkbox" id="fPaired" checked> only trades where all four rules have a price</label>
+    <label><input type="checkbox" id="fPaired" checked> only trades where all the main rules have a price (the candle-stop rules have their own tables below)</label>
   </div>
 
   <h3>Result</h3>
@@ -80,6 +80,8 @@
     <thead><tr><th>Exit rule</th><th>Trades</th><th>Win rate</th><th>Avg %</th><th>Median %</th><th>Avg win %</th><th>Avg loss %</th><th>Worst trade %</th><th>Total %</th><th>Profit factor</th><th>Total P&amp;L (Rs)</th><th>Best on</th></tr></thead>
     <tbody id="sumBody"></tbody>
   </table></div>
+
+  <div id="subTables"></div>
 
   <h3>Trade by trade</h3>
   <div class="wrap"><table>
@@ -91,6 +93,7 @@
     <b>How to read it:</b> every row of the Result table uses the same trades (when the box above is ticked), so the numbers are directly comparable. "Best on" counts the trades where that rule had the highest % (ties count for each). "What actually ran" is what your trades really made, which mixes in whatever strategy was active on each day.
     "+ -2% stop" rows are the same rule with the 5-EMA trail's hard -2% stop-loss on the option added underneath: whichever fires first wins. Comparing a rule with its "+ -2% stop" row shows how much of the 5-EMA result is just the stop.
     <b>Approximations:</b> each exit is priced at the option's 1-minute close at the signal time, with no slippage or charges. FIB touches use the underlying's 1-minute highs/lows. The RSI/EMA settings used are the ones currently in Settings, not necessarily those active on the day. Trades whose option contract has expired may have no price data and are listed as "no data" in the count above.
+    <b>Candle-stop rows:</b> "Inside-bar / Low Volume candle stop" put the stop on the STOCK (a 5-min close beyond the inside bar's / low-volume candle's low for a Buy, high for a Sell, found as the live app finds it at entry), and the "+ 2R target" versions exit when the stock moves 2 x the stop distance in your favour. The exit itself is priced on the option. They exist only on trades where that candle was there at entry, so they are measured in their own tables on those same trades (the 2R target is applied to both sides here, unlike the Sell-only Settings option). The live ~30 s delay before a stop exit is not modelled.
     A rule needs roughly 30 or more trades before its numbers mean much.
   </div>
 
@@ -115,7 +118,7 @@
       if (typ === "rule" && t.actual_manual) return false;
       if (from && t.date < from) return false;
       if (to && t.date > to) return false;
-      if (paired && !DATA.strategies.every(s => t.results[s.id] && t.results[s.id].pct !== null && t.results[s.id].pct !== undefined)) return false;
+      if (paired && !DATA.strategies.filter(s => !s.partial).every(s => t.results[s.id] && t.results[s.id].pct !== null && t.results[s.id].pct !== undefined)) return false;
       return true;
     });
   }
@@ -154,6 +157,9 @@
     html += rowHtml("\u21b3 rule exits only", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
     html += rowHtml("\u21b3 MANUAL exits only", stats(actM.map(t => t.actual_pct), actM.map(t => t.actual_pnl || 0)), null, true);
     document.getElementById("sumBody").innerHTML = html;
+    document.getElementById("subTables").innerHTML =
+      subTable("Inside-bar candle stop - against every other rule on the SAME trades", "IB_CANDLE", ts) +
+      subTable("Low Volume candle stop - against every other rule on the SAME trades", "LV_CANDLE", ts);
 
     document.getElementById("tHead").innerHTML = ["Date", "Symbol", "Dir", "9:15 ratio", "Entry", "What ran"].concat(DATA.strategies.map(s => s.name)).map(h => "<th>" + esc(h) + "</th>").join("");
     document.getElementById("tBody").innerHTML = ts.slice().reverse().map(t => {
@@ -167,6 +173,26 @@
         '<td>' + esc(t.entry_hhmm) + ' <span class="mut">@ ' + t.entry_price + '</span></td>' +
         '<td>' + pctTxt(t.actual_pct) + ' <span class="mut">' + esc(t.actual_strategy) + (t.actual_manual ? ' &middot; manual' : '') + '</span></td>' + cells + '</tr>';
     }).join("");
+  }
+
+  const HEAD = "<thead><tr><th>Exit rule</th><th>Trades</th><th>Win rate</th><th>Avg %</th><th>Median %</th><th>Avg win %</th><th>Avg loss %</th><th>Worst trade %</th><th>Total %</th><th>Profit factor</th><th>Total P&amp;L (Rs)</th><th>Best on</th></tr></thead>";
+  function ok(t, id) { const r = t.results[id]; return r && r.pct !== null && r.pct !== undefined; }
+  // Trades where the setup existed at entry (the candle-stop rule has a price); every rule is then measured on exactly those trades.
+  function subTable(title, key, ts) {
+    const base = ts.filter(t => ok(t, key));
+    let h = "<h3>" + esc(title) + "</h3>";
+    if (!base.length) return h + '<div class="sub">No trade in this view had this setup at entry yet - press Replay new trades to compute it.</div>';
+    h += '<div class="sub">' + base.length + " trades where the setup existed at entry. The stop is on the stock (5-min close beyond the candle); the exit is priced on the option.</div>";
+    h += '<div class="wrap"><table>' + HEAD + "<tbody>";
+    DATA.strategies.forEach(s => {
+      const rr = base.filter(t => ok(t, s.id));
+      h += rowHtml(s.name, stats(rr.map(t => t.results[s.id].pct), rr.map(t => t.results[s.id].pnl || 0)), null);
+    });
+    const act = base.filter(t => t.actual_pct !== null && t.actual_pct !== undefined);
+    h += rowHtml("What actually ran (same trades)", stats(act.map(t => t.actual_pct), act.map(t => t.actual_pnl || 0)), null, true);
+    const actR = act.filter(t => !t.actual_manual);
+    h += rowHtml("\u21b3 rule exits only", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
+    return h + "</tbody></table></div>";
   }
 
   function rowHtml(name, st, bestN, isActual) {
@@ -185,7 +211,7 @@
     sel.value = keep;
     const c = d.coverage || {};
     document.getElementById("cov").textContent = (c.ok || 0) + " trades replayed" + (c.no_data ? ", " + c.no_data + " had no usable data (often an expired option contract)" : "") + "." +
-      (d.outdated ? " " + d.outdated + " older results lack the newer rules (SuperTrend, profit target, volume fade) - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
+      (d.outdated ? " " + d.outdated + " older results lack the newer rules (SuperTrend, profit target, volume fade, candle stops) - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
     render();
   }
 
