@@ -6489,7 +6489,9 @@ def _lv_research_calc(setups: list, trades: list, cfg: dict) -> dict:
               ("Sell (top losers)", [r for r in setups if r["side"] == "Sell"]),
               ("Passing your auto-entry filters", [r for r in setups if r["auto_ok"]]),
               ("LV candle is also an inside bar", [r for r in setups if r.get("lv_ib")]),
-              ("LV candle is not an inside bar", [r for r in setups if not r.get("lv_ib")])]
+              ("LV candle is not an inside bar", [r for r in setups if not r.get("lv_ib")]),
+              ("Flow leader sector, same direction", [r for r in setups if r.get("flow_match")]),
+              ("Not a flow leader (days with flow data)", [r for r in setups if r.get("flow_known") and not r.get("flow_match")])]
     tn = len(trades)
     pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
     return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
@@ -6526,10 +6528,28 @@ def _research_candle_url(key: str, dd: str) -> str:
     return f"https://api.upstox.com/v3/historical-candle/{q}/minutes/5/{dd}/{dd}"
 
 
+def _flow_fields(fl_by_date: dict, dd: str, sym: str, side: str) -> dict:
+    """Research columns: was this stock's sector one of the day's net-flow leaders (Settings: top N, ranked by Rs cr or %),
+    and does the flow direction match the trade (Buy in a flow-IN sector, Sell in a flow-OUT sector)? flow_known is False
+    for days with no stored 09:25 flow figures (those setups are left out of the comparison)."""
+    fl = fl_by_date.get(dd) or {}
+    sec = get_sector(sym)
+    info = fl.get(sec) or {}
+    fside = info.get("side")
+    return {"sector": sec, "flow_known": bool(fl), "flow_side": fside, "flow_rank": info.get("rank"), "flow_cr": info.get("cr"),
+            "flow_match": bool(fside) and fside == ("in" if side == "Buy" else "out")}
+
+
 def _lv_research_worker(days: int, token: str) -> None:
     st = _lv_res[days]
     try:
         dates = _research_dates(days)
+        fl_by_date = {}
+        for dd in dates:
+            try:
+                fl_by_date[dd] = _sector_flow_for_date(dd)
+            except Exception:
+                fl_by_date[dd] = {}
         jobs = []
         for dd in dates:
             snap = _lowvol_load_snapshot(dd)
@@ -6550,7 +6570,7 @@ def _lv_research_worker(days: int, token: str) -> None:
                                for c in raw if str(c[0])[:10] == dd]
                     res = _lv_replay(candles, side) if len(candles) >= 5 else None
                     if res:
-                        setups.append({"date": dd, "symbol": sym, **res})
+                        setups.append({"date": dd, "symbol": sym, **res, **_flow_fields(fl_by_date, dd, sym, side)})
                 except Exception:
                     pass
                 time.sleep(0.12)
@@ -6609,7 +6629,8 @@ def api_lv_research_csv():
     if not st or st.get("state") != "done":
         return Response("Run the Low Volume research on Market EYE for this number of days first.", status=409, mimetype="text/plain")
     cols = ["date", "symbol", "side", "lv_time", "lv_ib", "signal", "entry", "stop", "risk_pct", "chase_pct", "bo_vol_x", "bo_ago",
-            "best_pct", "best_r", "stop_hm", "result_pct", "result_r", "eod_pct", "auto_ok"]
+            "best_pct", "best_r", "stop_hm", "result_pct", "result_r", "eod_pct", "auto_ok",
+            "sector", "flow_known", "flow_side", "flow_rank", "flow_cr", "flow_match"]
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(cols)
@@ -6689,7 +6710,9 @@ def _ib_research_calc(setups: list, trades: list, alerts_total: int, alerts_with
     groups = [("All inside-bar alerts", setups), ("Buy", [r for r in setups if r["side"] == "Buy"]),
               ("Sell", [r for r in setups if r["side"] == "Sell"]),
               ("IB candle has the day's lowest volume", [r for r in setups if r.get("ib_lowest")]),
-              ("IB candle is not the lowest-volume", [r for r in setups if not r.get("ib_lowest")])]
+              ("IB candle is not the lowest-volume", [r for r in setups if not r.get("ib_lowest")]),
+              ("Flow leader sector, same direction", [r for r in setups if r.get("flow_match")]),
+              ("Not a flow leader (days with flow data)", [r for r in setups if r.get("flow_known") and not r.get("flow_match")])]
     tn = len(trades)
     pcts = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
     return {"groups": [{"label": lbl, **stats(rows)} for lbl, rows in groups], "setups": setups,
@@ -6708,6 +6731,12 @@ def _ib_research_worker(days: int, token: str) -> None:
     st = _ib_res[days]
     try:
         dates = _research_dates(days)
+        fl_by_date = {}
+        for dd in dates:
+            try:
+                fl_by_date[dd] = _sector_flow_for_date(dd)
+            except Exception:
+                fl_by_date[dd] = {}
         jobs = []        # (date, symbol, [(side, alert_min, price)]) - one candle download per stock-day
         n_alerts = 0
         for dd in dates:
@@ -6751,7 +6780,7 @@ def _ib_research_worker(days: int, token: str) -> None:
                                 with_ib += 1
                                 done_sides.add(side)
                             if status == "ok":
-                                setups.append({"date": dd, "symbol": sym, **res})
+                                setups.append({"date": dd, "symbol": sym, **res, **_flow_fields(fl_by_date, dd, sym, side)})
                 except Exception:
                     pass
                 time.sleep(0.12)
@@ -6806,7 +6835,8 @@ def api_ib_research_csv():
     if not st or st.get("state") != "done":
         return Response("Run the inside-bar research on Market EYE for this number of days first.", status=409, mimetype="text/plain")
     cols = ["date", "symbol", "side", "ib_time", "bo_time", "signal", "entry", "stop", "risk_pct", "best_pct", "best_r",
-            "stop_hm", "result_pct", "result_r", "eod_pct", "ib_lowest", "ib_vol_x"]
+            "stop_hm", "result_pct", "result_r", "eod_pct", "ib_lowest", "ib_vol_x",
+            "sector", "flow_known", "flow_side", "flow_rank", "flow_cr", "flow_match"]
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(cols)
