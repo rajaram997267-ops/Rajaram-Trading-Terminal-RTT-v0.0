@@ -605,8 +605,33 @@
   {% include "_entry_bar.html" %}
 
   <div class="main-content" style="padding-top:12px;">
+    <div id="autoPanel" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+      <div class="lv-toolbar">
+        <label style="display:flex; gap:6px; align-items:center; font-weight:600;">
+          <input type="checkbox" id="autoEnabled" onchange="saveAuto()"> Auto-entry on 9:20 Buy setup
+        </label>
+        <span id="autoStatus" style="font-size:12px; color:var(--muted);"></span>
+        <label style="font-size:12px;" title="A breakout already confirmed on a closed candle is skipped if it is older than this many candles">Max candles old <input type="number" step="1" min="0" id="autoMaxAge" style="width:60px;" onchange="saveAuto()"></label>
+        <label style="font-size:12px;" title="Skip if the price is already this far above the 09:20 high">Max % above 9:20 high <input type="number" step="0.1" min="0" id="autoChase" style="width:60px;" onchange="saveAuto()"></label>
+        <button type="button" onclick="document.getElementById('autoLog').style.display = document.getElementById('autoLog').style.display === 'none' ? 'block' : 'none'">Signal log</button>
+      </div>
+      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Enters the moment a stock that passed R1-R4 volume trades above its 09:20 high. Stop = 09:20 low. Follows your current Paper/Live setting, the Volume entry rule and the Live Confirmation Gate. One trade at a time; one signal per stock per day. Every signal is logged as taken or skipped with the reason.</div>
+      <div id="autoLog" style="display:none; margin-top:8px; font-size:12px;"></div>
+    </div>
     <div id="lvNote" class="lv-note" style="display:none;"></div>
     <div id="alertsContainer"><div class="empty">Loading...</div></div>
+    <div id="btPanel" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-top:16px;">
+      <div class="lv-toolbar">
+        <b>Backtest</b>
+        <label style="font-size:12px;">Trading days <input type="number" min="5" max="90" step="5" id="btDays" value="20" style="width:60px;"></label>
+        <label style="font-size:12px;" title="Exit at the last close before this time if neither stop nor target was hit">Exit time <input type="text" id="btEod" value="15:15" style="width:56px;"></label>
+        <label style="font-size:12px;" title="Only count entries up to this time (filters the stored result instantly)">Latest entry <input type="text" id="btCutoff" value="15:00" style="width:56px;" onchange="renderBT()"></label>
+        <button type="button" id="btRun" onclick="runBT()">Run backtest</button>
+        <span id="btStatus" style="font-size:12px; color:var(--muted);"></span>
+      </div>
+      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Replays the 4 rules on past days (today's F&amp;O stocks, Upstox history) and simulates the trade on the STOCK in R multiples (R = entry - 09:20 low). Entry at the 09:20 high on the first later candle that trades above it; stop = a 5-min close below the 09:20 low; target = entry + target R; else out at the exit time. Stop is checked before target inside a candle. Not option P&amp;L. Thresholds above (R1 %, R3 tight, R4 vol) re-filter the saved result instantly - no re-run needed.</div>
+      <div id="btOut" style="margin-top:10px; font-size:12px;"></div>
+    </div>
   </div>
 
   <div class="chart-modal-overlay" id="chartModalOverlay" onclick="if(event.target===this) closeChart()">
@@ -770,8 +795,8 @@
       if (b.state === "target") h += `<span class="lv-chip target" title="High reached the 1:${CFG ? CFG.target_r : 2} target ${b.target} at ${b.exit_hm}">Target &#10003; ${b.exit_hm}</span>`;
       else if (b.state === "stopped") h += `<span class="lv-chip stopped" title="A 5-min candle closed below the 09:20 low (${b.stop}) at ${b.exit_hm}">Stopped ${b.exit_hm}</span>`;
       else if (b.state === "entry") h += `<span class="lv-chip bo" title="Traded above the 09:20 high (${b.trigger}) in the ${b.entry_hm} candle. Entry ${b.entry}, stop ${b.stop}, target ${b.target}.">R4 Entry &#9650; ${b.entry_hm}</span>`;
-      else h += `<span class="lv-chip wait" title="Waiting for a 5-min candle to trade above the 09:20 high ${b.trigger} (and 9:15 volume at least ${CFG ? CFG.vol_x : 2}x).">Wait &gt; ${b.trigger}</span>`;
-      if (b.vol_x !== null && b.vol_x !== undefined) h += `<span class="lv-chip ${b.vol_ok ? "rule" : "wait"}" title="9:15 volume vs its 10-session average (R4 needs ${CFG ? CFG.vol_x : 2}x)">${b.vol_ok ? "&#10003; " : ""}Vol ${b.vol_x}&times;</span>`;
+      else h += `<span class="lv-chip wait" title="Waiting for a 5-min candle to trade above the 09:20 high ${b.trigger} (and 9:15 volume at least ${CFG ? CFG.vol_x : 1}x).">Wait &gt; ${b.trigger}</span>`;
+      if (b.vol_x !== null && b.vol_x !== undefined) h += `<span class="lv-chip ${b.vol_ok ? "rule" : "wait"}" title="9:15 volume vs its 10-session average (R4 needs ${CFG ? CFG.vol_x : 1}x)">${b.vol_ok ? "&#10003; " : ""}Vol ${b.vol_x}&times;</span>`;
       else h += `<span class="lv-chip" title="9:15 volume reading is still loading">vol ...</span>`;
       return h;
     }
@@ -897,6 +922,7 @@
       const res = await fetch("/api/bs920/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
       if (!res.ok) alert((await res.json()).message || "Could not save");
       refreshBS(true);
+      if (typeof renderBT === "function") setTimeout(renderBT, 600);
     }
 
     async function refreshBS(force) {
@@ -932,6 +958,122 @@
         alert(res.ok ? `Trade opened for ${r.symbol} (Buy).` : (r.message || "Failed to enter trade"));
       } catch (err) { alert("Failed to enter trade - see console"); console.error(err); }
     }
+
+    // ---------------- auto-entry panel ----------------
+    async function loadAuto() {
+      try {
+        const d = await (await fetch("/api/bs920/auto")).json();
+        if (d.status !== "ok") return;
+        const c = d.config;
+        if (document.activeElement && document.activeElement.tagName !== "INPUT") {
+          document.getElementById("autoEnabled").checked = c.enabled;
+          document.getElementById("autoMaxAge").value = c.max_age;
+          document.getElementById("autoChase").value = c.max_chase_pct;
+        }
+        document.getElementById("autoStatus").textContent = c.enabled ? "ON" : "OFF";
+        document.getElementById("autoStatus").style.color = c.enabled ? "var(--green)" : "var(--muted)";
+        const rows = d.signals.map(s => `<tr><td>${escapeHtml(s.at)}</td><td>${escapeHtml(s.symbol)}</td><td>${s.price}</td><td>${s.trigger}</td><td>${s.stop}</td><td>${s.vol_x === null || s.vol_x === undefined ? "-" : s.vol_x + "&times;"}</td><td>${s.chase_pct === null || s.chase_pct === undefined ? "-" : s.chase_pct + "%"}</td><td style="color:${s.decision === "TAKEN" ? "var(--green)" : "var(--muted)"}">${s.decision}</td><td>${escapeHtml(s.reason)}</td></tr>`).join("");
+        document.getElementById("autoLog").innerHTML = rows
+          ? `<table style="width:100%; text-align:left;"><tr><th>Time</th><th>Stock</th><th>Price</th><th>9:20 high</th><th>Stop</th><th>9:15 vol</th><th>Above high</th><th>Result</th><th>Reason</th></tr>${rows}</table>`
+          : "No signals yet today.";
+      } catch (e) { console.error(e); }
+    }
+    async function saveAuto() {
+      const body = { enabled: document.getElementById("autoEnabled").checked,
+        max_age: document.getElementById("autoMaxAge").value, max_chase_pct: document.getElementById("autoChase").value };
+      const res = await fetch("/api/bs920/auto", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+      if (!res.ok) alert((await res.json()).message || "Could not save");
+      loadAuto();
+    }
+
+    // ---------------- backtest ----------------
+    let BT = null, btTimer = null;
+    async function loadBT() {
+      try {
+        const d = await (await fetch("/api/bs920/backtest/result")).json();
+        if (d.eod && document.activeElement.id !== "btEod") document.getElementById("btEod").value = d.eod;
+        if (d.cutoff && !BT) document.getElementById("btCutoff").value = d.cutoff;
+        if (d.status === "ok") { BT = d; renderBT(); }
+        else document.getElementById("btOut").textContent = "No backtest run yet.";
+      } catch (e) { console.error(e); }
+    }
+    async function runBT() {
+      const body = { days: document.getElementById("btDays").value, eod: document.getElementById("btEod").value, target_r: CFG ? CFG.target_r : 2 };
+      const res = await fetch("/api/bs920/backtest/run", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+      const r = await res.json();
+      if (!res.ok) { alert(r.message || "Could not start"); return; }
+      pollBT();
+    }
+    function pollBT() {
+      clearInterval(btTimer);
+      const tick = async () => {
+        const j = await (await fetch("/api/bs920/backtest/status")).json();
+        const st = document.getElementById("btStatus");
+        const btn = document.getElementById("btRun");
+        if (j.state === "running") {
+          btn.disabled = true;
+          st.textContent = `Running: ${j.done} of ${j.total} stocks, ${j.candidates} setups found so far...`;
+        } else {
+          btn.disabled = false;
+          clearInterval(btTimer);
+          if (j.state === "done") { st.textContent = "Done."; BT = null; loadBT(); }
+          else if (j.state === "error") st.textContent = "Failed: " + (j.error || "");
+          else st.textContent = "";
+        }
+      };
+      tick(); btTimer = setInterval(tick, 3000);
+    }
+    function btStats(rows) {
+      const n = rows.length;
+      if (!n) return { n: 0 };
+      const rs = rows.map(r => r.r), wins = rs.filter(x => x > 0), loss = rs.filter(x => x <= 0);
+      const sum = a => a.reduce((p, c) => p + c, 0);
+      let eq = 0, peak = 0, dd = 0;
+      rows.forEach(r => { eq += r.r; peak = Math.max(peak, eq); dd = Math.max(dd, peak - eq); });
+      return { n, win: wins.length / n * 100, avg: sum(rs) / n, tot: sum(rs), pf: loss.length && sum(loss) < 0 ? sum(wins) / -sum(loss) : null, dd,
+               tgt: rows.filter(r => r.reason === "TARGET").length, stp: rows.filter(r => r.reason === "STOP").length, eod: rows.filter(r => r.reason === "EOD").length,
+               avgpct: sum(rows.map(r => r.pct)) / n };
+    }
+    function btRows(minGain, tight, vol, cutoff) {
+      return BT.rows.map(a => { const o = {}; BT.fields.forEach((f, i) => o[f] = a[i]); return o; })
+        .filter(r => r.gain >= minGain && r.tight_x >= tight && r.entry_hm <= cutoff && (vol <= 0 || (r.vol_x !== null && r.vol_x >= vol)));
+    }
+    function renderBT() {
+      const out = document.getElementById("btOut");
+      if (!BT) return;
+      const cfg = CFG || { min_gain: 1, tight_x: 2.5, vol_x: 1, target_r: 2 };
+      const cutoff = (document.getElementById("btCutoff").value || "15:00").trim();
+      const s = btStats(btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff));
+      let h = `<div style="color:var(--muted); margin-bottom:6px;">Saved run ${escapeHtml(BT.ran_at)} &middot; ${escapeHtml(BT.start)} to ${escapeHtml(BT.end)} (${BT.days} trading days) &middot; ${BT.symbols} stocks${BT.errors ? ", " + BT.errors + " failed" : ""} &middot; exit ${escapeHtml(BT.eod)} &middot; target ${BT.target_r}R</div>`;
+      h += `<div style="margin-bottom:8px;"><b>With the current rules</b> (R1 &ge; ${cfg.min_gain}%, R3 &ge; ${cfg.tight_x}&times;, R4 vol &ge; ${cfg.vol_x}&times;, entry by ${escapeHtml(cutoff)}): `;
+      h += s.n ? `<b>${s.n}</b> trades &middot; win <b>${s.win.toFixed(0)}%</b> &middot; avg <b class="${s.avg >= 0 ? "pos" : "neg"}">${s.avg.toFixed(2)}R</b> &middot; total <b class="${s.tot >= 0 ? "pos" : "neg"}">${s.tot.toFixed(1)}R</b> &middot; profit factor <b>${s.pf === null ? "-" : s.pf.toFixed(2)}</b> &middot; max drawdown <b>${s.dd.toFixed(1)}R</b> &middot; avg ${s.avgpct.toFixed(2)}% on the stock &middot; target ${s.tgt} / stop ${s.stp} / exit-time ${s.eod}` : "no trades";
+      h += `</div>`;
+      const vols = [0, 1, 1.5, 2], tights = [1.5, 2, 2.5, 3];
+      h += `<div style="margin-bottom:4px; color:var(--muted);">Grid (trades &middot; win% &middot; avg R) at R1 &ge; ${cfg.min_gain}%, entry by ${escapeHtml(cutoff)}. Rows = R4 volume, columns = R3 tight:</div>`;
+      h += `<table style="text-align:left; border-collapse:collapse; margin-bottom:10px;"><tr><th style="padding:3px 10px 3px 0;">9:15 vol / tight</th>${tights.map(t => `<th style="padding:3px 10px;">&ge; ${t}&times;</th>`).join("")}</tr>`;
+      vols.forEach(v => {
+        h += `<tr><td style="padding:3px 10px 3px 0;"><b>${v === 0 ? "no volume filter" : "&ge; " + v + "&times;"}</b></td>`;
+        tights.forEach(t => {
+          const g = btStats(btRows(cfg.min_gain, t, v, cutoff));
+          h += `<td style="padding:3px 10px;">${g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b>` : "-"}</td>`;
+        });
+        h += `</tr>`;
+      });
+      h += `</table>`;
+      const rows = btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff).slice().reverse().slice(0, 300);
+      h += `<div style="max-height:320px; overflow:auto;"><table style="width:100%; text-align:left; border-collapse:collapse;"><tr><th>Date</th><th>Stock</th><th>9:15 %</th><th>Tight</th><th>9:15 vol</th><th>Entry</th><th>Stop</th><th>Exit</th><th>Why</th><th>R</th><th>%</th></tr>` +
+        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.gain}%</td><td>${r.tight_x}&times;</td><td>${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td>${r.entry} @ ${r.entry_hm}</td><td>${r.stop}</td><td>${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</table></div>`;
+      out.innerHTML = h;
+    }
+
+    // ---------------- start-up ----------------
+    refreshBS(true);
+    setInterval(refreshBS, 10000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshBS(true); });
+    loadAuto();
+    setInterval(loadAuto, 10000);
+    loadBT();
+    fetch("/api/bs920/backtest/status").then(r => r.json()).then(j => { if (j.state === "running") pollBT(); });
 
     async function refreshLivePrice(btn, symbol) {
       // On-demand only - fetches exactly one symbol's price, exactly
