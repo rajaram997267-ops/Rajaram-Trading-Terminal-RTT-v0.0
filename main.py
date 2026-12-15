@@ -14590,9 +14590,17 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               ("LV_CANDLE", "Low Volume candle stop (no target)"), ("LV_CANDLE_T", "Low Volume candle stop + 2R target"))
 _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not every trade has these setups: left out of the 'paired' view
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
+# Option confirmation check (v6, research only - nothing here changes a live entry or exit):
+_EC_CONF_LOOKBACK = 6         # the option's own "resistance" = highest high of its last N closed 5-min candles before entry
+_EC_CONF_MIN_HIST = 3         # fewer closed option candles than this before entry -> not testable
+_EC_CONF_RVOL = 1.5           # volume variant: the confirming candle's volume must be >= this x the average of the last 20 option candles
+_EC_CONF_RVOL_BASE = 20
+# Implied-volatility check (v7, research only):
+_EC_IV_RATE = 0.065           # risk-free rate used in Black-Scholes (annual); dividends are ignored
+_EC_IV_HORIZONS = (15, 30, 60)  # minutes after entry at which the option's move is split into stock / time / IV parts
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v5"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v7"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -14677,6 +14685,150 @@ def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qt
     lv = _lowvol_analyze(closed, direction, None)
     run(lv if lv.get("stop") is not None else None, "LV_CANDLE", "LV_CANDLE_T", lv.get("note") or "no low-volume candle at entry")
     return out
+
+
+def _ec_opt_confirmation(entry_ist: datetime, opt_1m: list, eod: datetime) -> dict:
+    """Offline test of the 'does the ATM option confirm?' idea. Uses only the traded option's own 5-min candles (built from its
+    1-minute candles). Its resistance is fixed at entry: the highest high of its last _EC_CONF_LOOKBACK closed candles. After entry,
+    the first candle that CLOSES above that level confirms ('price'); the first one that also has volume >= _EC_CONF_RVOL x the
+    20-candle average confirms the 'vol' variant. The check is made at the candle's close, so nothing later is used. Returns
+    {level, price: {time, px, rvol, delay_min} | None, vol: {...} | None} or {na: reason}. Never raises. Pure function."""
+    try:
+        cands = _ec_candles_v(opt_1m)
+        prior = [(c, e) for c, e in cands if e <= entry_ist]
+        if len(prior) < _EC_CONF_MIN_HIST:
+            return {"na": "fewer than %d closed option candles before entry" % _EC_CONF_MIN_HIST}
+        level = max(c["h"] for c, _ in prior[-_EC_CONF_LOOKBACK:])
+        base = [c["v"] for c, _ in prior[-_EC_CONF_RVOL_BASE:]]
+        avg = sum(base) / len(base) if base else 0.0
+        found = {"price": None, "vol": None}
+        for c, e in cands:
+            if e <= entry_ist or e > eod or c["hm"] >= "15:15":
+                continue
+            if c["c"] > level:
+                rv = (c["v"] / avg) if avg > 0 else None
+                hit = {"time": e.strftime("%H:%M"), "px": round(c["c"], 2), "rvol": round(rv, 2) if rv is not None else None,
+                       "delay_min": round((e - entry_ist).total_seconds() / 60.0, 1)}
+                if found["price"] is None:
+                    found["price"] = hit
+                if found["vol"] is None and rv is not None and rv >= _EC_CONF_RVOL:
+                    found["vol"] = hit
+                if found["price"] and found["vol"]:
+                    break
+        return {"level": round(level, 2), "price": found["price"], "vol": found["vol"]}
+    except Exception as e:  # never let the research add-on break a replay
+        return {"na": "check failed: %s" % type(e).__name__}
+
+
+def _ec_norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _ec_bs(is_call: bool, S: float, K: float, T: float, r: float, sigma: float) -> float:
+    """Black-Scholes price of a European option (no dividends). T in years."""
+    if T <= 0 or sigma <= 0:
+        return max((S - K) if is_call else (K - S), 0.0)
+    sq = sigma * math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / sq
+    d2 = d1 - sq
+    disc = math.exp(-r * T)
+    if is_call:
+        return S * _ec_norm_cdf(d1) - K * disc * _ec_norm_cdf(d2)
+    return K * disc * _ec_norm_cdf(-d2) - S * _ec_norm_cdf(-d1)
+
+
+def _ec_implied_vol(price, is_call: bool, S: float, K: float, T: float, r: float):
+    """Volatility (e.g. 0.35 = 35%) at which Black-Scholes equals `price`; None if the price is at / below intrinsic value or outside
+    1%..500%. The price rises with volatility, so a bisection is exact enough (80 halvings)."""
+    if price is None or price <= 0 or S <= 0 or K <= 0 or T <= 0:
+        return None
+    disc = math.exp(-r * T)
+    intrinsic = max((S - K * disc) if is_call else (K * disc - S), 0.0)
+    if price <= intrinsic + 1e-9:
+        return None
+    lo, hi = 0.01, 5.0
+    if _ec_bs(is_call, S, K, T, r, lo) > price or _ec_bs(is_call, S, K, T, r, hi) < price:
+        return None
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _ec_bs(is_call, S, K, T, r, mid) < price:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _ec_last_px(rows: list, when: datetime):
+    """(close, minutes since that candle ended) of the last 1-min candle that ended at/before `when`; (None, None) if none."""
+    best, best_end = None, None
+    for r in rows:
+        end = _to_naive_ist(r[0]) + timedelta(minutes=1)
+        if end <= when:
+            best, best_end = r[4], end
+        else:
+            break
+    if best is None:
+        return None, None
+    return best, round((when - best_end).total_seconds() / 60.0, 1)
+
+
+def _ec_iv_check(label, direction: str, strike, entry_ist: datetime, entry_price: float, spot_1m: list, opt_1m: list, eod: datetime) -> dict:
+    """Where did the option's move come from? The contract (strike, CE/PE, expiry) is read from the trade's option label; implied
+    volatility is solved from the option's own candle price and the stock's price at the same minute (Black-Scholes, no dividends).
+    At 15 / 30 / 60 minutes after entry the option's % move is split exactly into three parts by re-pricing step by step:
+      spot_part = price with only the stock moved (entry vol and time)  - entry price
+      time_part = price with the clock also moved                       - price with only the stock moved
+      iv_part   = actual option price                                    - price with stock and clock moved
+    (all as % of the entry premium; they add up to the option's move). Order matters a little - the stock is applied first.
+    age = minutes since the option last printed a candle (stale prices make IV unreliable). Never raises. Pure function."""
+    try:
+        m = re.search(r"([\d.]+)\s+(CE|PE)\s+exp\s+(\d{4}-\d{2}-\d{2})", label or "")
+        if not m:
+            return {"na": "option label not readable"}
+        K = float(strike) if strike else float(m.group(1))
+        is_call = m.group(2) == "CE"
+        exp_dt = datetime.strptime(m.group(3), "%Y-%m-%d") + timedelta(hours=15, minutes=30)
+        yr = 365.0 * 86400.0
+
+        def t_at(when):
+            return max((exp_dt - when).total_seconds(), 60.0) / yr
+        r = _EC_IV_RATE
+        S0, _ = _ec_last_px(spot_1m, entry_ist)
+        _, age0 = _ec_last_px(opt_1m, entry_ist)
+        P0 = float(entry_price or 0)
+        if not S0 or P0 <= 0:
+            return {"na": "no stock or option price at entry"}
+        T0 = t_at(entry_ist)
+        iv0 = _ec_implied_vol(P0, is_call, S0, K, T0, r)
+        if iv0 is None:
+            return {"na": "no implied volatility at entry (price at or below intrinsic value)"}
+        out = {"K": K, "type": m.group(2), "expiry": m.group(3), "sign": 1 if is_call else -1,
+               "dte": round((exp_dt - entry_ist).total_seconds() / 86400.0, 1), "S0": round(S0, 2), "P0": round(P0, 2),
+               "iv0": round(iv0 * 100, 2), "age0": age0,
+               "money": round(((S0 / K - 1) if is_call else (K / S0 - 1)) * 100, 2), "h": {}}
+        for h in _EC_IV_HORIZONS:
+            when = entry_ist + timedelta(minutes=h)
+            if when > eod or when.strftime("%H:%M") > "15:15":
+                continue
+            Sh, _ = _ec_last_px(spot_1m, when)
+            Ph, ageh = _ec_last_px(opt_1m, when)
+            if not Sh or not Ph:
+                continue
+            Th = t_at(when)
+            ivh = _ec_implied_vol(Ph, is_call, Sh, K, Th, r)
+            if ivh is None:
+                continue
+            p_spot = _ec_bs(is_call, Sh, K, T0, r, iv0)
+            p_time = _ec_bs(is_call, Sh, K, Th, r, iv0)
+            out["h"][str(h)] = {
+                "S": round(Sh, 2), "P": round(Ph, 2), "iv": round(ivh * 100, 2), "age": ageh,
+                "spot_pct": round((Sh / S0 - 1) * 100, 3), "opt_pct": round((Ph / P0 - 1) * 100, 2),
+                "iv_chg": round((ivh - iv0) * 100, 2),
+                "spot_part": round((p_spot - P0) / P0 * 100, 2), "time_part": round((p_time - p_spot) / P0 * 100, 2),
+                "iv_part": round((Ph - p_time) / P0 * 100, 2)}
+        return out
+    except Exception as e:  # never let the research add-on break a replay
+        return {"na": "IV check failed: %s" % type(e).__name__}
 
 
 def _ec_vol_labels(spot_1m: list, slots: dict, direction: str) -> list:
@@ -14867,6 +15019,8 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
 
     # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
     out.update(_ec_candle_rules(direction, entry_ist, entry_price, qty, spot_1m, opt_1m, eod))
+    out["OPT_CONF"] = _ec_opt_confirmation(entry_ist, opt_1m, eod)   # not a rule: a per-trade confirmation record (see the Option confirmation table)
+    out["IV_CHECK"] = _ec_iv_check(trade.get("label"), direction, trade.get("strike"), entry_ist, entry_price, spot_1m, opt_1m, eod)   # not a rule either (see the Implied volatility table)
 
     # ---- 1st 5 Min FIB
     first = next((b for b in buckets if b[0].strftime("%H:%M") == "09:15"), None)
@@ -14967,7 +15121,7 @@ def _ec_worker(token: str, trades: list) -> None:
                 res = _ec_replay_trade(
                     {"direction": t["direction"], "entry_ist": entry_ist, "entry_price": t["entry_price"],
                      "qty": t.get("original_quantity") or t.get("quantity") or 1, "strike": t.get("paper_strike"),
-                     "vol_slots": vol_slots},
+                     "label": t.get("paper_option_label"), "vol_slots": vol_slots},
                     spot_1m, warm, opt_1m, params)
                 _ec_save(t["id"], day, "ok", _EC_VERSION, res)
                 job["done_ok"] += 1
@@ -14997,7 +15151,7 @@ def api_exit_compare_run():
                              else f"(status = 'ok' AND note = '{_EC_VERSION}') OR status = 'no_data'")
                 trades = [dict(r) for r in conn.execute(
                     "SELECT id, symbol, direction, entry_time, entry_price, quantity, original_quantity, "
-                    "paper_instrument_key, paper_strike FROM paper_trades "
+                    "paper_instrument_key, paper_strike, paper_option_label FROM paper_trades "
                     "WHERE status = 'CLOSED' AND direction IN ('Buy', 'Sell') AND entry_time IS NOT NULL "
                     "AND entry_price IS NOT NULL AND paper_instrument_key IS NOT NULL "
                     "AND COALESCE(paper_option_label, '') NOT LIKE ? "
@@ -15045,7 +15199,7 @@ def api_exit_compare_data():
             "actual_pct": r["pnl_pct"], "actual_pnl": r["pnl"], "results": json.loads(r["results"]),
             "actual_manual": (r["exit_reason"] or "").startswith("Manual"),
         })
-    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"] or "IB_CANDLE" not in t["results"])
+    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"] or "IB_CANDLE" not in t["results"] or "OPT_CONF" not in t["results"] or "IV_CHECK" not in t["results"])
     return jsonify({"trades": trades, "outdated": outdated, "coverage": {c["status"]: c["n"] for c in cov},
                     "strategies": [{"id": a, "name": b, "partial": a in _EC_PARTIAL} for a, b in _EC_STRATS], "bands": band_names})
 
