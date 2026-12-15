@@ -14590,14 +14590,9 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               ("LV_CANDLE", "Low Volume candle stop (no target)"), ("LV_CANDLE_T", "Low Volume candle stop + 2R target"))
 _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not every trade has these setups: left out of the 'paired' view
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
-# Option confirmation check (v6, research only - nothing here changes a live entry or exit):
-_EC_CONF_LOOKBACK = 6         # the option's own "resistance" = highest high of its last N closed 5-min candles before entry
-_EC_CONF_MIN_HIST = 3         # fewer closed option candles than this before entry -> not testable
-_EC_CONF_RVOL = 1.5           # volume variant: the confirming candle's volume must be >= this x the average of the last 20 option candles
-_EC_CONF_RVOL_BASE = 20
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v6"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v5"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -14682,39 +14677,6 @@ def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qt
     lv = _lowvol_analyze(closed, direction, None)
     run(lv if lv.get("stop") is not None else None, "LV_CANDLE", "LV_CANDLE_T", lv.get("note") or "no low-volume candle at entry")
     return out
-
-
-def _ec_opt_confirmation(entry_ist: datetime, opt_1m: list, eod: datetime) -> dict:
-    """Offline test of the 'does the ATM option confirm?' idea. Uses only the traded option's own 5-min candles (built from its
-    1-minute candles). Its resistance is fixed at entry: the highest high of its last _EC_CONF_LOOKBACK closed candles. After entry,
-    the first candle that CLOSES above that level confirms ('price'); the first one that also has volume >= _EC_CONF_RVOL x the
-    20-candle average confirms the 'vol' variant. The check is made at the candle's close, so nothing later is used. Returns
-    {level, price: {time, px, rvol, delay_min} | None, vol: {...} | None} or {na: reason}. Never raises. Pure function."""
-    try:
-        cands = _ec_candles_v(opt_1m)
-        prior = [(c, e) for c, e in cands if e <= entry_ist]
-        if len(prior) < _EC_CONF_MIN_HIST:
-            return {"na": "fewer than %d closed option candles before entry" % _EC_CONF_MIN_HIST}
-        level = max(c["h"] for c, _ in prior[-_EC_CONF_LOOKBACK:])
-        base = [c["v"] for c, _ in prior[-_EC_CONF_RVOL_BASE:]]
-        avg = sum(base) / len(base) if base else 0.0
-        found = {"price": None, "vol": None}
-        for c, e in cands:
-            if e <= entry_ist or e > eod or c["hm"] >= "15:15":
-                continue
-            if c["c"] > level:
-                rv = (c["v"] / avg) if avg > 0 else None
-                hit = {"time": e.strftime("%H:%M"), "px": round(c["c"], 2), "rvol": round(rv, 2) if rv is not None else None,
-                       "delay_min": round((e - entry_ist).total_seconds() / 60.0, 1)}
-                if found["price"] is None:
-                    found["price"] = hit
-                if found["vol"] is None and rv is not None and rv >= _EC_CONF_RVOL:
-                    found["vol"] = hit
-                if found["price"] and found["vol"]:
-                    break
-        return {"level": round(level, 2), "price": found["price"], "vol": found["vol"]}
-    except Exception as e:  # never let the research add-on break a replay
-        return {"na": "check failed: %s" % type(e).__name__}
 
 
 def _ec_vol_labels(spot_1m: list, slots: dict, direction: str) -> list:
@@ -14905,7 +14867,6 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
 
     # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
     out.update(_ec_candle_rules(direction, entry_ist, entry_price, qty, spot_1m, opt_1m, eod))
-    out["OPT_CONF"] = _ec_opt_confirmation(entry_ist, opt_1m, eod)   # not a rule: a per-trade confirmation record (see the Option confirmation table)
 
     # ---- 1st 5 Min FIB
     first = next((b for b in buckets if b[0].strftime("%H:%M") == "09:15"), None)
@@ -15084,7 +15045,7 @@ def api_exit_compare_data():
             "actual_pct": r["pnl_pct"], "actual_pnl": r["pnl"], "results": json.loads(r["results"]),
             "actual_manual": (r["exit_reason"] or "").startswith("Manual"),
         })
-    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"] or "IB_CANDLE" not in t["results"] or "OPT_CONF" not in t["results"])
+    outdated = sum(1 for t in trades if "VOL_FADE" not in t["results"] or "IB_CANDLE" not in t["results"])
     return jsonify({"trades": trades, "outdated": outdated, "coverage": {c["status"]: c["n"] for c in cov},
                     "strategies": [{"id": a, "name": b, "partial": a in _EC_PARTIAL} for a, b in _EC_STRATS], "bands": band_names})
 
