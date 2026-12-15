@@ -23,6 +23,7 @@
     .controls button:hover { border-color:var(--green); }
     #status, #cov { font-size:13px; color:var(--muted); margin:0 0 10px; min-height:18px; }
     h3 { margin:24px 0 4px; font-size:16px; }
+    h4 { margin:16px 0 4px; font-size:13px; font-weight:600; }
     .wrap { overflow-x:auto; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px; }
     table { border-collapse:collapse; width:100%; font-size:12px; }
     th, td { border-bottom:1px solid var(--border); padding:8px 10px; text-align:left; white-space:nowrap; }
@@ -82,6 +83,23 @@
   </table></div>
 
   <div id="subTables"></div>
+
+  <h3>Option confirmation check</h3>
+  <div class="sub">Research test of the dual-chart idea, on your past trades. For each trade, did the option itself confirm after the alert: a 5-minute close above the highest high of its previous 6 candles (optionally with volume at least 1.5 x its 20-candle average)? <b>Gate</b> rows enter at the confirming candle's close price instead of the original entry; a trade whose rule had already exited by then is skipped. Nothing here changes live trading.</div>
+  <div class="controls">
+    <label>Confirm by <select id="gType"><option value="price">5-min close above its recent high</option><option value="vol">same + volume 1.5x</option></select></label>
+    <label>within <select id="gWin"><option value="5">5 min</option><option value="10" selected>10 min</option><option value="15">15 min</option><option value="20">20 min</option></select></label>
+    <label>Exit rule <select id="gRule"></select></label>
+  </div>
+  <div id="gateOut"></div>
+
+  <h3>Implied volatility check</h3>
+  <div class="sub">Was the option's move really about the stock? For each trade the implied volatility (IV) is worked out from the option's own price and the stock's price at the same minute (Black-Scholes, 6.5% rate, no dividends). The option's % move after entry is then split into three parts that add up to it: <b>the stock's move</b>, <b>time decay</b> and <b>the change in IV</b>. Nothing here changes live trading.</div>
+  <div class="controls">
+    <label>Look at the move <select id="ivH"><option value="15">15 min</option><option value="30" selected>30 min</option><option value="60">60 min</option></select> after entry</label>
+    <label><input type="checkbox" id="ivStale" checked> skip trades whose option had not traded for over 5 min (stale price)</label>
+  </div>
+  <div id="ivOut"></div>
 
   <h3>Trade by trade</h3>
   <div class="wrap"><table>
@@ -157,6 +175,8 @@
     html += rowHtml("\u21b3 rule exits only", stats(actR.map(t => t.actual_pct), actR.map(t => t.actual_pnl || 0)), null, true);
     html += rowHtml("\u21b3 MANUAL exits only", stats(actM.map(t => t.actual_pct), actM.map(t => t.actual_pnl || 0)), null, true);
     document.getElementById("sumBody").innerHTML = html;
+    renderGate(ts);
+    renderIV(ts);
     document.getElementById("subTables").innerHTML =
       subTable("Inside-bar candle stop - against every other rule on the SAME trades", "IB_CANDLE", ts) +
       subTable("Low Volume candle stop - against every other rule on the SAME trades", "LV_CANDLE", ts);
@@ -173,6 +193,113 @@
         '<td>' + esc(t.entry_hhmm) + ' <span class="mut">@ ' + t.entry_price + '</span></td>' +
         '<td>' + pctTxt(t.actual_pct) + ' <span class="mut">' + esc(t.actual_strategy) + (t.actual_manual ? ' &middot; manual' : '') + '</span></td>' + cells + '</tr>';
     }).join("");
+  }
+
+  // ---- Implied volatility check
+  function ivMean(a) { return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; }
+  function ivMed(a) { if (!a.length) return null; const s = a.slice().sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
+  function ivNum(v, d) { return v === null || v === undefined ? '<span class="mut">-</span>' : '<span class="' + cls(v) + '">' + (v > 0 ? "+" : "") + v.toFixed(d === undefined ? 2 : d) + "</span>"; }
+  function renderIV(ts) {
+    const out = document.getElementById("ivOut");
+    const hz = document.getElementById("ivH").value, skipStale = document.getElementById("ivStale").checked;
+    const recs = ts.filter(t => t.results.IV_CHECK);
+    const naN = recs.filter(t => t.results.IV_CHECK.na || !t.results.IV_CHECK.h || !t.results.IV_CHECK.h[hz]).length;
+    let rows = recs.filter(t => !t.results.IV_CHECK.na && t.results.IV_CHECK.h && t.results.IV_CHECK.h[hz])
+      .map(t => { const r = t.results.IV_CHECK, x = r.h[hz]; return { r, x, fav: r.sign * x.spot_pct, stale: (r.age0 > 5) || (x.age > 5) }; });
+    const staleN = rows.filter(z => z.stale).length;
+    if (skipStale) rows = rows.filter(z => !z.stale);
+    if (!rows.length) { out.innerHTML = '<div class="sub">No trade in this view has an IV record for this horizon yet - press Replay new trades to compute it.</div>'; return; }
+    const col = f => rows.map(z => f(z));
+    function line(name, vals, d, bold) {
+      const m = ivMean(vals), md = ivMed(vals), pos = vals.length ? vals.filter(v => v > 0).length / vals.length * 100 : null;
+      return '<tr class="' + (bold ? "actual" : "") + '"><td>' + name + "</td><td>" + ivNum(m, d) + "</td><td>" + ivNum(md, d) + "</td><td>" + (pos === null ? "-" : pos.toFixed(0) + "%") + "</td></tr>";
+    }
+    let t = '<div class="sub">' + rows.length + " trades, " + hz + " minutes after entry.</div>";
+    t += '<div class="wrap"><table><thead><tr><th>Measure</th><th>Average</th><th>Median</th><th>Share above zero</th></tr></thead><tbody>';
+    t += line("Stock move in your favour (%)", col(z => z.fav), 2);
+    t += line("Option premium move (%)", col(z => z.x.opt_pct), 2, true);
+    t += line("&nbsp;&nbsp;of which from the stock's move (% of entry premium)", col(z => z.x.spot_part), 2);
+    t += line("&nbsp;&nbsp;of which from time decay", col(z => z.x.time_part), 2);
+    t += line("&nbsp;&nbsp;of which from the change in IV", col(z => z.x.iv_part), 2);
+    t += line("IV change (volatility points)", col(z => z.x.iv_chg), 2);
+    t += "</tbody></table></div>";
+    function bucket(title, defs) {
+      let b = '<h4>' + title + '</h4><div class="wrap"><table><thead><tr><th>Group</th><th>Trades</th><th>Avg stock move in your favour %</th><th>Avg option move %</th><th>Option up</th><th>Avg IV part %</th><th>Avg time part %</th></tr></thead><tbody>';
+      defs.forEach(d => {
+        const g = rows.filter(d.test);
+        const up = g.length ? g.filter(z => z.x.opt_pct > 0).length / g.length * 100 : null;
+        b += "<tr><td>" + d.name + "</td><td>" + g.length + "</td><td>" + ivNum(ivMean(g.map(z => z.fav))) + "</td><td>" + ivNum(ivMean(g.map(z => z.x.opt_pct))) + "</td><td>" +
+          (up === null ? "-" : up.toFixed(0) + "%") + "</td><td>" + ivNum(ivMean(g.map(z => z.x.iv_part))) + "</td><td>" + ivNum(ivMean(g.map(z => z.x.time_part))) + "</td></tr>";
+      });
+      return b + "</tbody></table></div>";
+    }
+    t += bucket("By what the stock did", [
+      { name: "Stock moved in your favour (over +0.3%)", test: z => z.fav > 0.3 },
+      { name: "Stock roughly flat (within 0.3%)", test: z => Math.abs(z.fav) <= 0.3 },
+      { name: "Stock moved against you (over -0.3%)", test: z => z.fav < -0.3 }]);
+    t += bucket("By what IV did", [
+      { name: "IV fell by more than 2 points", test: z => z.x.iv_chg < -2 },
+      { name: "IV roughly unchanged (within 2 points)", test: z => Math.abs(z.x.iv_chg) <= 2 },
+      { name: "IV rose by more than 2 points", test: z => z.x.iv_chg > 2 }]);
+    t += bucket("By IV level at entry", [
+      { name: "Below 30%", test: z => z.r.iv0 < 30 },
+      { name: "30% to 45%", test: z => z.r.iv0 >= 30 && z.r.iv0 <= 45 },
+      { name: "Above 45%", test: z => z.r.iv0 > 45 }]);
+    t += bucket("By days left to expiry", [
+      { name: "7 days or fewer", test: z => z.r.dte <= 7 },
+      { name: "8 to 20 days", test: z => z.r.dte > 7 && z.r.dte <= 20 },
+      { name: "More than 20 days (far-month contract)", test: z => z.r.dte > 20 }]);
+    const fav = rows.filter(z => z.fav > 0.3), lost = fav.filter(z => z.x.opt_pct <= 0);
+    t += '<div class="sub">' + (fav.length ? "Stock moved your way (over +0.3%) in " + fav.length + " trades, yet the option was flat or lower in " + lost.length + " (" + (lost.length / fav.length * 100).toFixed(0) + "%). " : "") +
+      (staleN ? staleN + " trades had a stale option price" + (skipStale ? " and are left out" : " (included)") + ". " : "") + (naN ? naN + " trades have no usable IV at this horizon (price at or below intrinsic value, or no data). " : "") +
+      "IV from thin, rarely traded options is noisy, so lean on the larger groups. The three parts are worked out one after another (stock first, then time, then IV), so a different order shifts a little between them.</div>";
+    out.innerHTML = t;
+  }
+
+  // ---- Option confirmation check
+  function exTop5(v) { const s = v.slice().sort((a, b) => b - a).slice(5); return s.length ? s.reduce((a, b) => a + b, 0) / s.length : null; }
+  function toMin(s) { if (!s) return null; const p = s.split(":"); return (+p[0]) * 60 + (+p[1]); }
+  function gateRow(name, vals, bold) {
+    const st = stats(vals, []);
+    return '<tr class="' + (bold ? "actual" : "") + '"><td>' + esc(name) + '</td><td>' + st.n + '</td><td>' + (st.wr === null ? "-" : st.wr.toFixed(1) + "%") + '</td><td>' + pctTxt(st.avg) +
+      '</td><td>' + pctTxt(st.med) + '</td><td>' + pctTxt(exTop5(vals)) + '</td><td>' + pctTxt(st.n ? st.tot : null) + '</td><td>' + pctTxt(st.worst) + '</td></tr>';
+  }
+  function renderGate(ts) {
+    const out = document.getElementById("gateOut");
+    const typ = document.getElementById("gType").value, win = +document.getElementById("gWin").value, rid = document.getElementById("gRule").value;
+    const withConf = ts.filter(t => t.results.OPT_CONF && !t.results.OPT_CONF.na);
+    const naN = ts.filter(t => t.results.OPT_CONF && t.results.OPT_CONF.na).length;
+    function outcome(t) {
+      if (rid === "ACTUAL") {
+        if (t.actual_pct === null || t.actual_pct === undefined || !t.exit_hhmm) return null;
+        return { pct: t.actual_pct, time: t.exit_hhmm, px: t.entry_price * (1 + t.actual_pct / 100) };
+      }
+      const r = t.results[rid];
+      return r && r.pct !== null && r.pct !== undefined && r.time ? { pct: r.pct, time: r.time, px: r.price } : null;
+    }
+    const rows = [];
+    withConf.forEach(t => {
+      const o = outcome(t); if (!o) return;
+      const c = t.results.OPT_CONF[typ];
+      rows.push({ t, o, c: c && c.delay_min <= win ? c : null });
+    });
+    if (!rows.length) { out.innerHTML = '<div class="sub">No trade in this view has an option-confirmation record yet - press Replay new trades to compute it.</div>'; return; }
+    const conf = rows.filter(r => r.c), notc = rows.filter(r => !r.c);
+    const delayed = [], skipped = [];
+    conf.forEach(r => { (toMin(r.o.time) > toMin(r.c.time) && r.o.px && r.c.px) ? delayed.push((r.o.px / r.c.px - 1) * 100) : skipped.push(r); });
+    const cost = conf.map(r => (r.c.px / r.t.entry_price - 1) * 100);
+    const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+    let h = '<div class="wrap"><table><thead><tr><th>Group</th><th>Trades</th><th>Win rate</th><th>Avg %</th><th>Median %</th><th>Avg % without its 5 best</th><th>Total %</th><th>Worst trade %</th></tr></thead><tbody>';
+    h += gateRow("No gate: every trade, original entry", rows.map(r => r.o.pct), true);
+    h += gateRow("Confirmed in time - at the ORIGINAL entry (reference only)", conf.map(r => r.o.pct));
+    h += gateRow("GATE: confirmed in time - entered at the confirming close", delayed, true);
+    h += gateRow("Not confirmed in time (the gate would skip these)", notc.map(r => r.o.pct));
+    h += "</tbody></table></div>";
+    h += '<div class="sub">' + conf.length + " of " + rows.length + " trades (" + (conf.length / rows.length * 100).toFixed(0) + "%) confirmed within " + win + " min; average wait " +
+      (conf.length ? avg(conf.map(r => r.c.delay_min)).toFixed(1) : "-") + " min and the option premium had moved " + (conf.length ? (avg(cost) >= 0 ? "+" : "") + avg(cost).toFixed(2) + "%" : "-") +
+      " by then. " + skipped.length + " confirmed trades had already exited by that time and drop out of the GATE row. " + (naN ? naN + " trades are untestable (too few option candles before entry). " : "") +
+      "The gate helps only if its average, median and 'without its 5 best' all beat the no-gate row and the total does not fall much; with under about 30 trades in a row, treat it as a hint, not a result.</div>";
+    out.innerHTML = h;
   }
 
   const HEAD = "<thead><tr><th>Exit rule</th><th>Trades</th><th>Win rate</th><th>Avg %</th><th>Median %</th><th>Avg win %</th><th>Avg loss %</th><th>Worst trade %</th><th>Total %</th><th>Profit factor</th><th>Total P&amp;L (Rs)</th><th>Best on</th></tr></thead>";
@@ -209,9 +336,12 @@
     const sel = document.getElementById("fBand"), keep = sel.value;
     sel.innerHTML = '<option value="">All bands</option>' + d.bands.map(b => '<option value="' + esc(b) + '">' + esc(b) + '</option>').join("") + '<option value="__none">No 9:15 data</option>';
     sel.value = keep;
+    const gs = document.getElementById("gRule"), gkeep = gs.value;
+    gs.innerHTML = '<option value="ACTUAL">What actually ran</option>' + d.strategies.filter(s => !s.partial).map(s => '<option value="' + esc(s.id) + '">' + esc(s.name) + '</option>').join("");
+    if (gkeep) gs.value = gkeep;
     const c = d.coverage || {};
     document.getElementById("cov").textContent = (c.ok || 0) + " trades replayed" + (c.no_data ? ", " + c.no_data + " had no usable data (often an expired option contract)" : "") + "." +
-      (d.outdated ? " " + d.outdated + " older results lack the newer rules (SuperTrend, profit target, volume fade, candle stops) - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
+      (d.outdated ? " " + d.outdated + " older results lack the newer rules (SuperTrend, profit target, volume fade, candle stops, option confirmation, implied volatility) - press Replay new trades (run it after 15:30: it re-downloads each trade's candles) to upgrade them (they are left out of the paired view until then)." : "");
     render();
   }
 
@@ -235,7 +365,7 @@
   }
 
   document.getElementById("runBtn").onclick = () => { clearTimeout(timer); poll(true); };
-  ["fBand", "fDir", "fType", "fFrom", "fTo", "fPaired"].forEach(id => document.getElementById(id).onchange = render);
+  ["fBand", "fDir", "fType", "fFrom", "fTo", "fPaired", "gType", "gWin", "gRule", "ivH", "ivStale"].forEach(id => document.getElementById(id).onchange = render);
   load();
 </script>
   {% include "_csv_export.html" %}
