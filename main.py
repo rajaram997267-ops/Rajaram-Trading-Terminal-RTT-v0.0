@@ -12364,6 +12364,10 @@ def _lowvol_snapshot_loop() -> None:
             _lowvol_auto_tick()
         except Exception as e:
             print(f"[lowvol] auto tick: {type(e).__name__}: {e}", flush=True)
+        try:
+            _bs920_auto_tick()
+        except Exception as e:
+            print(f"[bs920] auto tick: {type(e).__name__}: {e}", flush=True)
         time.sleep(10)
 
 
@@ -12961,7 +12965,7 @@ def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
     return out
 
 
-def _bs920_compute(token: str) -> dict:
+def _bs920_compute(token: str, light: bool = False) -> dict:
     global _bs920_busy
     if not token:
         return {"status": "unavailable", "reason": "No Upstox access token saved yet."}
@@ -12974,7 +12978,7 @@ def _bs920_compute(token: str) -> dict:
     if now_ist.strftime("%H:%M") < "09:25":
         return {"status": "ok", "waiting": True, "cfg": cfg, "entries": [], "watching": [], "scanned": 0, "total": len(prev_closes),
                 "note": "The 09:20 candle closes at 09:25 IST - the scan starts then."}
-    syms = sorted(prev_closes)
+    syms = sorted(s for s in prev_closes if (get_instrument_key(s) or "").startswith("NSE_EQ|"))
     with _bs920_lock:
         todo = [s for s in syms if (today, s) not in _bs920_first]
         need_daily = any(_bs920_first.get((today, s)) and (today, s) not in _bs920_daily
@@ -13009,6 +13013,8 @@ def _bs920_compute(token: str) -> dict:
         })
     try:
         _attach_volume_readings(rows, token, True)
+        if light:
+            raise StopIteration                  # the auto-entry tick only needs the volume reading
         _attach_sector_0925(rows, today, token)
         _attach_sector_flow(rows, today)
         _attach_daily_ib(rows, today, token)
@@ -13018,6 +13024,8 @@ def _bs920_compute(token: str) -> dict:
         _attach_fut_spot(rows, True)
         _attach_lot_value(rows)
         _attach_range16(rows, token)
+    except StopIteration:
+        pass
     except Exception as e:
         print(f"[bs920] attach failed: {type(e).__name__}: {e}", flush=True)
     entries, watching = [], []
@@ -13100,6 +13108,264 @@ def api_bs920_enter():
     if not created:
         return jsonify({"status": "error", "message": skip_reason or "Entry was skipped"}), 422
     return jsonify({"status": "ok", "symbol": symbol, "category": "Buy"})
+
+
+
+# ---- 9:20 Buy AUTO-ENTRY (OFF by default; switch is on the 9:20 Buy page) ----
+# Takes a stock the moment it passes R1-R3 + the 9:15 volume check (R4 volume) AND trades above the 09:20 high, through the
+# same entry path as every other trade (paper or live per the current Setting): stop = 09:20 low. One signal per stock per
+# day (no re-entry after a stop), every signal logged taken / skipped with the reason.
+BS920_AUTO_DEFAULTS = {"max_age": 1.0, "max_chase_pct": 0.5}
+
+
+def _bs920_auto_cfg() -> dict:
+    cfg = {"enabled": (get_setting("bs920_auto_enabled", "0") or "0") == "1"}
+    for k, d in BS920_AUTO_DEFAULTS.items():
+        try:
+            cfg[k] = float(get_setting(f"bs920_auto_{k}", "") or d)
+        except (TypeError, ValueError):
+            cfg[k] = d
+    return cfg
+
+
+def _bs920_signals_load(date_str: str) -> dict:
+    try:
+        return json.loads(get_setting(f"bs920_signals_{date_str}", "") or "{}")
+    except Exception:
+        return {}
+
+
+def _bs920_auto_tick() -> None:
+    cfg = _bs920_auto_cfg()
+    if not cfg["enabled"]:
+        return
+    now = datetime.utcnow() + IST_OFFSET
+    if now.weekday() >= 5 or not ("09:25" <= now.strftime("%H:%M") < DERIVATIVES_CLOSE_HHMM):
+        return
+    if new_entry_blocked_by_clock():
+        return
+    token = get_setting("upstox_access_token")
+    d = _bs920_compute(token, light=True)
+    if d.get("status") != "ok" or d.get("waiting"):
+        return
+    today = now.strftime("%Y-%m-%d")
+    seen = _bs920_signals_load(today)
+    changed = False
+    bcfg = d["cfg"]
+    # candidates: rows already confirmed on a closed candle (state 'entry') AND rows still 'watching' whose volume is
+    # already enough - for those the live price is checked, so the entry happens at the break, not a candle later.
+    cands = [a for a in d["entries"] if a["bs"]["state"] == "entry"] + \
+            [a for a in d["watching"] if a["bs"]["state"] == "watching" and a["bs"].get("vol_ok")]
+    for a in cands:
+        sym, bs = a["symbol"], a["bs"]
+        if sym in seen:
+            continue
+        key = get_instrument_key(sym)
+        ltp = get_ltp(key, token) if key else None
+        price = float(ltp) if ltp else float(a.get("trigger_price") or 0)
+        if bs["state"] == "watching" and not (price and price > bs["trigger"]):
+            continue                                   # not broken yet - check again on the next tick
+        why = None
+        chase = round((price - bs["trigger"]) / bs["trigger"] * 100.0, 2) if price and bs["trigger"] else None
+        if bs["state"] == "entry" and bs.get("bo_ago", 99) > cfg["max_age"]:
+            why = f"Stale - the breakout candle was {bs.get('bo_ago')} candle(s) ago (max {cfg['max_age']:g})"
+        elif chase is not None and chase > cfg["max_chase_pct"]:
+            why = f"Stretched - price is {chase}% above the 09:20 high (max {cfg['max_chase_pct']:g}%)"
+        elif price and price < bs["stop"]:
+            why = "Price is already below the 09:20 low (the stop)"
+        if not why:
+            if not get_buy_alerts_enabled():
+                why = "Buy alerts are switched off in Settings"
+            elif not is_after_entry_time_filter():
+                why = "Before the entry-time filter in Settings"
+        vol_ctx = None
+        if not why and get_volume_entry_enabled():
+            why, vol_ctx = _lowvol_volume_rule(sym, "Buy", price, token)
+        taken = False
+        if not why:
+            if price <= 0:
+                why = "No price available"
+            else:
+                taken, why = _open_trade_if_free(sym, "Buy", price, alert_name="9:20 Buy setup", scan_name="9:20 Buy",
+                                                 lv_info={"stop": bs["stop"], "level": bs["trigger"], "time": "09:20"})
+                why = why or "Trade opened"
+                if vol_ctx:
+                    _log_volume_alert(sym, "Buy", price, vol_ctx[0], vol_ctx[1], vol_ctx[2], "ENTERED" if taken else "STRONG_NOT_TAKEN")
+                    _log_volume_entry_decision(sym, "Buy", "ENTERED" if taken else "skipped",
+                                               f"Strong {vol_ctx[1]}x as of {vol_ctx[2]}" + ("" if taken else f" but {why}"))
+        seen[sym] = {"at": now.strftime("%H:%M:%S"), "symbol": sym, "price": round(price, 2), "trigger": bs["trigger"], "stop": bs["stop"],
+                     "vol_x": bs.get("vol_x"), "chase_pct": chase, "decision": "TAKEN" if taken else "SKIPPED", "reason": why}
+        changed = True
+        print(f"[bs920-auto] {sym}: {seen[sym]['decision']} - {why}", flush=True)
+    if changed:
+        set_setting(f"bs920_signals_{today}", json.dumps(seen, separators=(",", ":")))
+
+
+@app.route("/api/bs920/auto", methods=["GET", "POST"])
+def api_bs920_auto():
+    if request.method == "POST":
+        b = request.get_json(silent=True) or {}
+        if "enabled" in b:
+            set_setting("bs920_auto_enabled", "1" if b["enabled"] else "0")
+        for k in BS920_AUTO_DEFAULTS:
+            if k in b:
+                try:
+                    v = float(b[k])
+                except (TypeError, ValueError):
+                    return jsonify({"status": "error", "message": f"{k} must be a number"}), 400
+                if v < 0:
+                    return jsonify({"status": "error", "message": f"{k} cannot be negative"}), 400
+                set_setting(f"bs920_auto_{k}", str(v))
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    sigs = sorted(_bs920_signals_load(today).values(), key=lambda x: x.get("at", ""), reverse=True)
+    return jsonify({"status": "ok", "config": _bs920_auto_cfg(), "signals": sigs})
+
+
+# ---- 9:20 Buy BACKTEST (page section on /bs920) ----
+# Replays the four rules on past days from Upstox history (5-min + daily candles of today's F&O stocks) and simulates the
+# trade on the STOCK in R multiples (R = entry - stop): entry at the 09:20 high when a later 5-min candle trades above it
+# (the open if it gaps above), stop = a 5-min CLOSE below the 09:20 low (filled at that close), target = entry + 2R on a touch,
+# otherwise out at the last close before the end-of-day exit time. Stop is checked before target inside a candle (conservative).
+# R4 volume = 09:15 volume / the average 09:15 volume of the previous 10 sessions. Every candidate that passes R1(>=0.5%) + R2
+# and breaks the 09:20 high is stored WITH its R3 / volume readings, so the page can re-filter by any threshold instantly.
+# Not option P&L, and only today's F&O list (stocks that left F&O are missing). Result is kept as one setting (no new table).
+_bs920_bt_job: dict = {"state": "idle"}
+_bs920_bt_lock = threading.Lock()
+BS920_BT_MAX_DAYS = 90
+BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct"]
+
+
+def _bs920_bt_range(key: str, token: str, unit: str, frm: str, to: str) -> list:
+    return _vol_fetch_candles(
+        f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/{unit}/{to}/{frm}", token)
+
+
+def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, to: str, eod: str, target_r: float) -> list:
+    m5: dict = {}
+    d_from = datetime.strptime(buf_from, "%Y-%m-%d")
+    d_to = datetime.strptime(to, "%Y-%m-%d")
+    cur = d_from
+    while cur <= d_to:                                           # 5-min history: windows of at most 28 days
+        w_to = min(cur + timedelta(days=27), d_to)
+        for c in _bs920_bt_range(key, token, "minutes/5", cur.strftime("%Y-%m-%d"), w_to.strftime("%Y-%m-%d")):
+            m5.setdefault(str(c[0])[:10], []).append(_bs920_candle(c))
+        cur = w_to + timedelta(days=1)
+        time.sleep(0.12)
+    daily = {str(c[0])[:10]: (float(c[2]), float(c[4])) for c in _bs920_bt_range(key, token, "days/1", buf_from, to)}
+    ddates = sorted(daily)
+    dates = sorted(m5)
+    out = []
+    for i, D in enumerate(dates):
+        if D < start:
+            continue
+        prev = [x for x in ddates if x < D][-2:]
+        if len(prev) < 2:
+            continue
+        pc, hi2 = daily[prev[-1]][1], max(daily[prev[0]][0], daily[prev[1]][0])
+        cs = sorted(m5[D], key=lambda c: c["hm"])
+        by = {c["hm"]: c for c in cs}
+        c1, c2 = by.get("09:15"), by.get("09:20")
+        if not c1 or not c2 or pc <= 0:
+            continue
+        gain = (c1["c"] - pc) / pc * 100.0
+        if gain < 0.5 or not (c1["c"] > hi2 and c2["c"] > hi2):
+            continue
+        rng1, rng2 = c1["h"] - c1["l"], c2["h"] - c2["l"]
+        if rng1 <= 0:
+            continue
+        tight = min(rng1 / rng2, 99.0) if rng2 > 0 else 99.0
+        base = [m5[x] for x in dates[max(0, i - 10):i]]
+        vols = [next((c["v"] for c in day if c["hm"] == "09:15"), 0.0) for day in base]
+        vols = [v for v in vols if v > 0]
+        vol_x = round(c1["v"] / (sum(vols) / len(vols)), 2) if len(vols) >= 5 and c1["v"] > 0 else None
+        trig, stop = c2["h"], c2["l"]
+        after = [c for c in cs if "09:25" <= c["hm"] < eod]
+        k = next((j for j, c in enumerate(after) if c["h"] > trig), None)
+        if k is None:
+            continue
+        entry = after[k]["o"] if after[k]["o"] > trig else trig
+        risk = entry - stop
+        if risk <= 0:
+            continue
+        target = entry + target_r * risk
+        exit_px, exit_hm, reason = after[-1]["c"], after[-1]["hm"], "EOD"
+        for c in after[k:]:
+            if c["c"] < stop:
+                exit_px, exit_hm, reason = c["c"], c["hm"], "STOP"
+                break
+            if c["h"] >= target:
+                exit_px, exit_hm, reason = target, c["hm"], "TARGET"
+                break
+        out.append([D, sym, round(gain, 2), round(tight, 1), vol_x, round(trig, 2), round(stop, 2), round(entry, 2), after[k]["hm"],
+                    round(exit_px, 2), exit_hm, reason, round((exit_px - entry) / risk, 2), round((exit_px - entry) / entry * 100.0, 2)])
+    return out
+
+
+def _bs920_bt_worker(token: str, symbols: list, start: str, buf_from: str, to: str, eod: str, target_r: float, days: int) -> None:
+    rows: list = []
+    try:
+        for n, sym in enumerate(symbols, 1):
+            key = get_instrument_key(sym)
+            try:
+                rows += _bs920_bt_stock(sym, key, token, start, buf_from, to, eod, target_r)
+            except Exception as e:
+                _bs920_bt_job["errors"] = _bs920_bt_job.get("errors", 0) + 1
+                print(f"[bs920-bt] {sym}: {type(e).__name__}: {e}", flush=True)
+            _bs920_bt_job.update(done=n, candidates=len(rows), last=sym)
+        rows.sort(key=lambda r: (r[0], r[8]))
+        res = {"ran_at": (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d %H:%M"), "days": days, "start": start, "end": to, "eod": eod,
+               "target_r": target_r, "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
+               "fields": BS920_BT_FIELDS, "rows": rows}
+        set_setting("bs920_bt_result", json.dumps(res, separators=(",", ":")))
+        _bs920_bt_job["state"] = "done"
+    except Exception as e:
+        _bs920_bt_job.update(state="error", error=f"{type(e).__name__}: {e}")
+        print(f"[bs920-bt] worker: {type(e).__name__}: {e}", flush=True)
+
+
+@app.route("/api/bs920/backtest/run", methods=["POST"])
+def api_bs920_bt_run():
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"status": "error", "message": "No Upstox token saved - log in to Upstox first"}), 400
+    b = request.get_json(silent=True) or {}
+    try:
+        days = max(5, min(BS920_BT_MAX_DAYS, int(float(b.get("days") or 20))))
+        eod = str(b.get("eod") or get_auto_exit_time() or "15:15")[:5]
+        target_r = float(b.get("target_r") or _bs920_cfg()["target_r"])
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "days / target must be numbers"}), 400
+    with _bs920_bt_lock:
+        if _bs920_bt_job.get("state") == "running":
+            return jsonify(dict(_bs920_bt_job))
+        today = datetime.utcnow() + IST_OFFSET
+        to = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+        start = (today - timedelta(days=int(days * 7 / 5) + 2)).strftime("%Y-%m-%d")
+        buf_from = (today - timedelta(days=int(days * 7 / 5) + 2 + 21)).strftime("%Y-%m-%d")
+        symbols = sorted(s for s in SECTOR_MAP if (get_instrument_key(s) or "").startswith("NSE_EQ|"))
+        _bs920_bt_job.clear()
+        _bs920_bt_job.update(state="running", total=len(symbols), done=0, candidates=0, errors=0, days=days, start=start, end=to)
+        threading.Thread(target=_bs920_bt_worker, args=(token, symbols, start, buf_from, to, eod, target_r, days), daemon=True, name="bs920-bt").start()
+        return jsonify(dict(_bs920_bt_job))
+
+
+@app.route("/api/bs920/backtest/status")
+def api_bs920_bt_status():
+    return jsonify(dict(_bs920_bt_job))
+
+
+@app.route("/api/bs920/backtest/result")
+def api_bs920_bt_result():
+    raw = get_setting("bs920_bt_result", "")
+    if not raw:
+        return jsonify({"status": "empty", "eod": get_auto_exit_time() or "15:15", "cutoff": get_entry_cutoff_time() or "15:00"})
+    try:
+        res = json.loads(raw)
+    except Exception:
+        return jsonify({"status": "empty"})
+    res["status"] = "ok"
+    res["cutoff"] = get_entry_cutoff_time() or "15:00"
+    return jsonify(res)
 
 
 
