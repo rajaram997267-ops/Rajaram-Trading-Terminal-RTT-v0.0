@@ -12842,15 +12842,20 @@ def api_lowvol():
 
 
 # ---------------------------------------------------------------------------
-# 9:20 BUY setup tab (page: /bs920). A rule-based Buy scan on the first two 5-min candles of the day:
-#   R1  the 09:15 candle CLOSES >= +1% above the previous day's close
-#   R2  the 09:15 AND the 09:20 candle both CLOSE above the highest high of the previous 2 trading days
-#   R3  the 09:20 candle is TIGHT: its high-low range is <= 1/2.5 of the 09:15 candle's range
-#   R4  entry = a 5-min candle trades above the 09:20 HIGH (after the 09:20 candle closes at 09:25) AND the 09:15
-#       volume is >= 1x its 10-session average (the same "9:15 vol" badge as the Dashboard)
-# Stop = the 09:20 candle's LOW, checked on a 5-min CLOSE below it. Target = entry + 2 x (entry - stop) (1:2).
+# 9:20 BUY setup tab (page: /bs920). Candle numbering for this setup (5-min candles):
+#   FIRST candle  = 09:15-09:20     SECOND candle = 09:20-09:25     THIRD candle = 09:25-09:30 (entry candle)
+#   FOURTH candle = 09:30-09:35 (the last candle that may still give the entry)
+# Rules:
+#   R1  the FIRST candle CLOSES >= +1% above the previous day's close
+#   R2  the FIRST and the SECOND candle both CLOSE above the highest high of the previous 2 trading days
+#   R3  the SECOND candle is TIGHT: its high-low range is <= 1/2.5 of the FIRST candle's range
+#   R4  the THIRD candle (09:25) or, at the latest, the FOURTH candle (09:30-09:35) trades above the SECOND candle's HIGH
+#       (= entry) AND the first-candle volume is >= 1x its 10-session avg (the "9:15 vol" badge). Entry window = those two
+#       candles only: if neither breaks the second candle's high, or the third candle already CLOSED below the second
+#       candle's low, there is no trade that day (the setup "expires").
+# Stop = the SECOND candle's LOW - it only counts when a 5-min candle CLOSES below it (never on a touch). Target = entry + 2 x (entry - stop) (1:2).
 # Rows carry every badge the Dashboard shows (they go through the same _attach_* functions). Read-only except the
-# Enter button, which uses the same entry path as the Low Volume tab's Enter (stop = 09:20 low).
+# Enter button, which uses the same entry path as the Low Volume tab's Enter (stop = second candle's low).
 # ---------------------------------------------------------------------------
 BS920_DEFAULTS = {"min_gain": 1.0, "tight_x": 2.5, "vol_x": 1.0, "target_r": 2.0}
 _bs920_first: dict = {}        # (date, symbol) -> {"c915": candle, "c920": candle} | None   (immutable once 09:20 closed)
@@ -12939,27 +12944,42 @@ def _bs920_eval(sym: str, today: str, pc: float, cfg: dict) -> dict | None:
 
 
 def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
-    """Walks the 5-min candles that closed after the 09:20 candle: first candle trading above the 09:20 high = entry;
-    afterwards a CLOSE below the 09:20 low = stopped, a high >= entry + 2R = target. Pure function."""
+    """Entry window = the THIRD (09:25) and FOURTH (09:30) candle. The first of them to trade above the SECOND candle's high
+    gives the entry (at that high, or at its open if it gapped above). 'expired' = no trade today: the window is over without a
+    break, or a candle in the window already CLOSED below the second candle's low before any break. 'watching' = still possible.
+    After an entry: a 5-min CLOSE below the second candle's low = stopped (never a touch), a high >= entry + 2R = target.
+    Pure function."""
     trig, stop = bs["trigger"], bs["stop"]
     out = {"state": "watching"}
     after = [c for c in (closed or []) if c["hm"] >= "09:25"]
-    for k, c in enumerate(after):
+    window = [c for c in after if c["hm"] in ("09:25", "09:30")]
+    k = None
+    for j, c in enumerate(window):
         if c["h"] > trig:
-            entry = max(trig, c["o"]) if c["o"] > trig else trig            # a gap above the trigger fills at the open
-            risk = entry - stop
-            out.update({"state": "entry", "entry": round(entry, 2), "entry_hm": c["hm"], "risk": round(risk, 2),
-                        "target": round(entry + cfg["target_r"] * risk, 2), "bo_ago": len(after) - 1 - k})
-            for c2 in after[k:]:
-                if c2["c"] < stop:
-                    out.update({"state": "stopped", "exit_hm": c2["hm"]})
-                    break
-                if c2["h"] >= out["target"]:
-                    out.update({"state": "target", "exit_hm": c2["hm"]})
-                    break
+            k = j
+            break
+        if c["c"] < stop:                            # closed below the stop without ever breaking out: setup is dead
+            out["state"] = "expired"
+            return out
+    if k is None:
+        if any(c["hm"] == "09:30" for c in window):  # the fourth candle has closed with no break
+            out["state"] = "expired"
+        return out
+    c0 = window[k]
+    entry = c0["o"] if c0["o"] > trig else trig      # a gap above the trigger fills at the open
+    risk = entry - stop
+    idx = after.index(c0)
+    out.update({"state": "entry", "entry": round(entry, 2), "entry_hm": c0["hm"], "risk": round(risk, 2),
+                "target": round(entry + cfg["target_r"] * risk, 2), "bo_ago": len(after) - 1 - idx})
+    for c in after[idx:]:
+        if c["c"] < stop:
+            out.update({"state": "stopped", "exit_hm": c["hm"]})
+            break
+        if c["h"] >= out["target"]:
+            out.update({"state": "target", "exit_hm": c["hm"]})
             break
     px = closed[-1]["c"] if closed else None
-    if px and out.get("entry") and out["state"] in ("entry",):
+    if px and out["state"] == "entry":
         out["live_pct"] = round((px - out["entry"]) / out["entry"] * 100.0, 2)
         out["live_r"] = round((px - out["entry"]) / out["risk"], 2) if out.get("risk") else None
     return out
@@ -12977,7 +12997,7 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         return {"status": "unavailable", "reason": "Previous closes are still loading - retrying"}
     if now_ist.strftime("%H:%M") < "09:25":
         return {"status": "ok", "waiting": True, "cfg": cfg, "entries": [], "watching": [], "scanned": 0, "total": len(prev_closes),
-                "note": "The 09:20 candle closes at 09:25 IST - the scan starts then."}
+                "note": "The second candle (09:20-09:25) closes at 09:25 IST - the scan starts then."}
     syms = sorted(s for s in prev_closes if (get_instrument_key(s) or "").startswith("NSE_EQ|"))
     with _bs920_lock:
         todo = [s for s in syms if (today, s) not in _bs920_first]
@@ -13028,23 +13048,26 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         pass
     except Exception as e:
         print(f"[bs920] attach failed: {type(e).__name__}: {e}", flush=True)
-    entries, watching = [], []
+    entries, watching, expired = [], [], []
     for a in rows:
         bs = a["bs"]
+        if bs["state"] == "expired":                  # third candle closed without breaking the second candle's high
+            expired.append(a["symbol"])
+            continue
         fr = (a.get("volume") or {}).get("first_ratio")
         bs["vol_x"] = fr
         bs["vol_ok"] = (fr is not None and fr >= cfg["vol_x"])
-        # R4 = breakout above the 09:20 high AND 9:15 volume >= 2x. Breakout without the volume stays in "watching".
+        # R4 = the third/fourth candle breaks the second candle's high AND first-candle volume >= vol_x. Breakout without the volume stays in "watching".
         if bs["state"] in ("entry", "stopped", "target") and bs["vol_ok"]:
             entries.append(a)
         else:
             if bs["state"] in ("entry", "stopped", "target"):
-                bs["note"] = "Broke the 09:20 high, but 09:15 volume is " + ("not loaded yet" if fr is None else f"only {fr}x (needs {cfg['vol_x']:g}x)")
+                bs["note"] = "Broke the second candle's high, but 09:15 volume is " + ("not loaded yet" if fr is None else f"only {fr}x (needs {cfg['vol_x']:g}x)")
             watching.append(a)
     entries.sort(key=lambda a: (a["bs"]["state"] != "entry", a["bs"].get("bo_ago", 99)))
     watching.sort(key=lambda a: -((a.get("volume") or {}).get("first_ratio") or 0))
     return {"status": "ok", "waiting": False, "cfg": cfg, "entries": entries, "watching": watching,
-            "scanned": scanned, "total": len(syms), "r123": len(rows), "as_of": now_ist.strftime("%H:%M:%S")}
+            "expired": sorted(expired), "scanned": scanned, "total": len(syms), "r123": len(rows), "as_of": now_ist.strftime("%H:%M:%S")}
 
 
 @app.route("/bs920")
@@ -13074,13 +13097,13 @@ def api_bs920_settings():
 
 @app.route("/api/bs920/enter", methods=["POST"])
 def api_bs920_enter():
-    """Enter button: same checks / entry path as the Low Volume Enter, with the 09:20 candle's low as the stop."""
+    """Enter button: same checks / entry path as the Low Volume Enter, with the second candle's low as the stop."""
     body = request.get_json(silent=True) or {}
     symbol = (body.get("symbol") or "").strip().upper()
     today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
     f = _bs920_first.get((today, symbol))
     if not symbol or not f:
-        return jsonify({"status": "error", "message": "No 09:20 candle for this stock yet"}), 400
+        return jsonify({"status": "error", "message": "No second candle for this stock yet"}), 400
     _auto_exit = get_auto_exit_time()
     if _auto_exit and _ist_hhmm() >= _auto_exit:
         return jsonify({"status": "error", "message": f"Auto-exit time ({_auto_exit} IST) has passed - a trade opened now would be closed again immediately."}), 409
@@ -13112,8 +13135,9 @@ def api_bs920_enter():
 
 
 # ---- 9:20 Buy AUTO-ENTRY (OFF by default; switch is on the 9:20 Buy page) ----
-# Takes a stock the moment it passes R1-R3 + the 9:15 volume check (R4 volume) AND trades above the 09:20 high, through the
-# same entry path as every other trade (paper or live per the current Setting): stop = 09:20 low. One signal per stock per
+# Takes a stock the moment it passes R1-R3 + the first-candle volume check AND the THIRD candle (09:25-09:30) trades above the
+# second candle's high (entry window = third or fourth candle, 09:25-09:35; after that an unbroken setup expires), through the
+# same entry path as every other trade (paper or live per the current Setting): stop = second candle's low. One signal per stock per
 # day (no re-entry after a stop), every signal logged taken / skipped with the reason.
 BS920_AUTO_DEFAULTS = {"max_age": 1.0, "max_chase_pct": 0.5}
 
@@ -13170,9 +13194,9 @@ def _bs920_auto_tick() -> None:
         if bs["state"] == "entry" and bs.get("bo_ago", 99) > cfg["max_age"]:
             why = f"Stale - the breakout candle was {bs.get('bo_ago')} candle(s) ago (max {cfg['max_age']:g})"
         elif chase is not None and chase > cfg["max_chase_pct"]:
-            why = f"Stretched - price is {chase}% above the 09:20 high (max {cfg['max_chase_pct']:g}%)"
+            why = f"Stretched - price is {chase}% above the second candle's high (max {cfg['max_chase_pct']:g}%)"
         elif price and price < bs["stop"]:
-            why = "Price is already below the 09:20 low (the stop)"
+            why = "Price is already below the second candle's low (the stop)"
         if not why:
             if not get_buy_alerts_enabled():
                 why = "Buy alerts are switched off in Settings"
@@ -13223,16 +13247,17 @@ def api_bs920_auto():
 
 # ---- 9:20 Buy BACKTEST (page section on /bs920) ----
 # Replays the four rules on past days from Upstox history (5-min + daily candles of today's F&O stocks) and simulates the
-# trade on the STOCK in R multiples (R = entry - stop): entry at the 09:20 high when a later 5-min candle trades above it
-# (the open if it gaps above), stop = a 5-min CLOSE below the 09:20 low (filled at that close), target = entry + 2R on a touch,
+# trade on the STOCK in R multiples (R = entry - stop): entry at the SECOND candle's high when the THIRD (09:25) or FOURTH (09:30) candle trades above it
+# (the open if it gaps above), stop = a 5-min CLOSE below the second candle's low (filled at that close), target = entry + 2R on a touch,
 # otherwise out at the last close before the end-of-day exit time. Stop is checked before target inside a candle (conservative).
 # R4 volume = 09:15 volume / the average 09:15 volume of the previous 10 sessions. Every candidate that passes R1(>=0.5%) + R2
-# and breaks the 09:20 high is stored WITH its R3 / volume readings, so the page can re-filter by any threshold instantly.
+# and whose third candle breaks the second candle's high is stored WITH its R3 / volume readings, so the page can re-filter by any threshold instantly.
 # Not option P&L, and only today's F&O list (stocks that left F&O are missing). Result is kept as one setting (no new table).
 _bs920_bt_job: dict = {"state": "idle"}
 _bs920_bt_lock = threading.Lock()
 BS920_BT_MAX_DAYS = 90
-BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct"]
+BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct",
+                   "e1", "e2", "e3"]   # e1/e2/e3 = 1st / 2nd / entry-candle volume above its 20-EMA of volume (1/0)
 
 
 def _bs920_bt_range(key: str, token: str, unit: str, frm: str, to: str) -> list:
@@ -13254,6 +13279,12 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
     daily = {str(c[0])[:10]: (float(c[2]), float(c[4])) for c in _bs920_bt_range(key, token, "days/1", buf_from, to)}
     ddates = sorted(daily)
     dates = sorted(m5)
+    ema: dict = {}                                       # (date, hm) -> EMA(20) of the 5-min volume over the continuous series
+    e_prev = None
+    for D0 in dates:
+        for c in sorted(m5[D0], key=lambda x: x["hm"]):
+            e_prev = c["v"] if e_prev is None else e_prev + (c["v"] - e_prev) * (2.0 / 21.0)
+            ema[(D0, c["hm"])] = e_prev
     out = []
     for i, D in enumerate(dates):
         if D < start:
@@ -13280,7 +13311,15 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
         vol_x = round(c1["v"] / (sum(vols) / len(vols)), 2) if len(vols) >= 5 and c1["v"] > 0 else None
         trig, stop = c2["h"], c2["l"]
         after = [c for c in cs if "09:25" <= c["hm"] < eod]
-        k = next((j for j, c in enumerate(after) if c["h"] > trig), None)
+        k = None
+        for j, c in enumerate(after[:2]):                # entry window = third (09:25) and fourth (09:30) candle
+            if c["hm"] not in ("09:25", "09:30"):
+                break
+            if c["h"] > trig:
+                k = j
+                break
+            if c["c"] < stop:                            # closed below the stop before any break: setup is dead
+                break
         if k is None:
             continue
         entry = after[k]["o"] if after[k]["o"] > trig else trig
@@ -13297,7 +13336,9 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
                 exit_px, exit_hm, reason = target, c["hm"], "TARGET"
                 break
         out.append([D, sym, round(gain, 2), round(tight, 1), vol_x, round(trig, 2), round(stop, 2), round(entry, 2), after[k]["hm"],
-                    round(exit_px, 2), exit_hm, reason, round((exit_px - entry) / risk, 2), round((exit_px - entry) / entry * 100.0, 2)])
+                    round(exit_px, 2), exit_hm, reason, round((exit_px - entry) / risk, 2), round((exit_px - entry) / entry * 100.0, 2),
+                    int(c1["v"] > ema.get((D, "09:15"), 1e18)), int(c2["v"] > ema.get((D, "09:20"), 1e18)),
+                    int(after[k]["v"] > ema.get((D, after[k]["hm"]), 1e18))])
     return out
 
 
@@ -13314,7 +13355,7 @@ def _bs920_bt_worker(token: str, symbols: list, start: str, buf_from: str, to: s
             _bs920_bt_job.update(done=n, candidates=len(rows), last=sym)
         rows.sort(key=lambda r: (r[0], r[8]))
         res = {"ran_at": (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d %H:%M"), "days": days, "start": start, "end": to, "eod": eod,
-               "target_r": target_r, "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
+               "target_r": target_r, "rule": "third4", "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
                "fields": BS920_BT_FIELDS, "rows": rows}
         set_setting("bs920_bt_result", json.dumps(res, separators=(",", ":")))
         _bs920_bt_job["state"] = "done"
