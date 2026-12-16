@@ -2741,7 +2741,7 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     spot_entry_candles = None
     spot_instrument_key = get_instrument_key(symbol) if access_token else None
     if spot_instrument_key:
-        if entry_strategy in ("JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C") or (entry_strategy == "LV_STOP" and _lv_target_cfg()["r"] > 0):
+        if entry_strategy in ("JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C") or (entry_strategy == "LV_STOP" and (_lv_target_cfg()["r"] > 0 or (lv_info and lv_info.get("target_r")))):
             spot_entry_price = get_ltp(spot_instrument_key, access_token)
         try:
             spot_entry_candles = get_5min_candles_with_warmup(spot_instrument_key, access_token)
@@ -2825,7 +2825,8 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
         with get_db() as conn:
             conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_level = ?, lv_candle_time = ?, lv_target = ? WHERE id = ?",
                          (float(lv_info["stop"]), lv_info.get("level"), lv_info.get("time"),
-                          _lv_target_price(category, spot_entry_price, float(lv_info["stop"])), row["id"]))
+                          (_r_target_price(category, spot_entry_price, float(lv_info["stop"]), lv_info["target_r"]) if lv_info.get("target_r")
+                           else _lv_target_price(category, spot_entry_price, float(lv_info["stop"]))), row["id"]))
             conn.commit()
     if auto_info:
         with get_db() as conn:
@@ -12543,6 +12544,23 @@ def _lv_target_price(side: str, entry: float | None, stop: float | None) -> floa
     return round(entry + cfg["r"] * risk if buy else entry - cfg["r"] * risk, 2)
 
 
+def _r_target_price(side: str, entry: float | None, stop: float | None, r: float | None) -> float | None:
+    """Target on the STOCK for a caller that brings its own R (the 9:20 setup tab's Target R): entry +/- r x (distance to the
+    stop). Ignores the Low Volume target Settings (on/off, side, stop band) - the tab's own Target R decides. None when r is not
+    positive, there is no entry price, or the stop is on the wrong side of the entry."""
+    try:
+        r = float(r or 0)
+    except (TypeError, ValueError):
+        return None
+    if r <= 0 or not entry or entry <= 0 or stop is None:
+        return None
+    buy = side == "Buy"
+    risk = (entry - stop) if buy else (stop - entry)
+    if risk <= 0:
+        return None
+    return round(entry + r * risk if buy else entry - r * risk, 2)
+
+
 _lv_tgt_px_cache: dict = {}
 
 
@@ -13166,7 +13184,7 @@ def api_bs920_enter():
     c2 = f["c920"]
     stop, level = (c2["l"], c2["h"]) if side == "Buy" else (c2["h"], c2["l"])
     created, skip_reason = _open_trade_if_free(symbol, side, price_val, alert_name=f"9:20 {side} setup", scan_name=f"9:20 {side}",
-                                               lv_info={"stop": round(stop, 2), "level": round(level, 2), "time": "09:20"})
+                                               lv_info={"stop": round(stop, 2), "level": round(level, 2), "time": "09:20", "target_r": _bs920_cfg()["target_r"]})
     if not created:
         return jsonify({"status": "error", "message": skip_reason or "Entry was skipped"}), 422
     return jsonify({"status": "ok", "symbol": symbol, "category": side})
@@ -13274,7 +13292,7 @@ def _bs920_auto_tick() -> None:
                     why = "No price available"
                 else:
                     taken, why = _open_trade_if_free(sym, side, price, alert_name=f"9:20 {side} setup", scan_name=f"9:20 {side}",
-                                                     lv_info={"stop": bs["stop"], "level": bs["trigger"], "time": "09:20"})
+                                                     lv_info={"stop": bs["stop"], "level": bs["trigger"], "time": "09:20", "target_r": _bs920_cfg()["target_r"]})
                     why = why or "Trade opened"
                     if vol_ctx:
                         _log_volume_alert(sym, side, price, vol_ctx[0], vol_ctx[1], vol_ctx[2], "ENTERED" if taken else "STRONG_NOT_TAKEN")
