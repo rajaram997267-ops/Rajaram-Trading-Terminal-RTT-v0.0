@@ -13066,7 +13066,13 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
             watching.append(a)
     entries.sort(key=lambda a: (a["bs"]["state"] != "entry", a["bs"].get("bo_ago", 99)))
     watching.sort(key=lambda a: -((a.get("volume") or {}).get("first_ratio") or 0))
-    return {"status": "ok", "waiting": False, "cfg": cfg, "entries": entries, "watching": watching,
+    sigs = _bs920_signals_load(today)
+    for a in entries + watching:
+        sg = sigs.get(a["symbol"])
+        if sg:
+            a["auto"] = {"decision": sg.get("decision"), "reason": sg.get("reason"), "at": sg.get("at"), "tries": sg.get("tries", 1)}
+    return {"status": "ok", "waiting": False, "cfg": cfg, "auto_enabled": _bs920_auto_cfg()["enabled"],
+            "auto_note": _bs920_auto_note.get("msg", ""), "entries": entries, "watching": watching,
             "expired": sorted(expired), "scanned": scanned, "total": len(syms), "r123": len(rows), "as_of": now_ist.strftime("%H:%M:%S")}
 
 
@@ -13159,15 +13165,24 @@ def _bs920_signals_load(date_str: str) -> dict:
         return {}
 
 
+_bs920_auto_note: dict = {"msg": ""}      # why the auto-entry tick is doing nothing right now (shown on the page)
+BS920_RETRY_SECONDS = 30
+
+
 def _bs920_auto_tick() -> None:
     cfg = _bs920_auto_cfg()
     if not cfg["enabled"]:
+        _bs920_auto_note["msg"] = ""
         return
     now = datetime.utcnow() + IST_OFFSET
     if now.weekday() >= 5 or not ("09:25" <= now.strftime("%H:%M") < DERIVATIVES_CLOSE_HHMM):
+        _bs920_auto_note["msg"] = ""
         return
-    if new_entry_blocked_by_clock():
+    blocked = new_entry_blocked_by_clock()
+    if blocked:
+        _bs920_auto_note["msg"] = f"Auto-entry paused: {blocked} (Settings)"
         return
+    _bs920_auto_note["msg"] = ""
     token = get_setting("upstox_access_token")
     d = _bs920_compute(token, light=True)
     if d.get("status") != "ok" or d.get("waiting"):
@@ -13175,52 +13190,60 @@ def _bs920_auto_tick() -> None:
     today = now.strftime("%Y-%m-%d")
     seen = _bs920_signals_load(today)
     changed = False
-    bcfg = d["cfg"]
     # candidates: rows already confirmed on a closed candle (state 'entry') AND rows still 'watching' whose volume is
     # already enough - for those the live price is checked, so the entry happens at the break, not a candle later.
     cands = [a for a in d["entries"] if a["bs"]["state"] == "entry"] + \
             [a for a in d["watching"] if a["bs"]["state"] == "watching" and a["bs"].get("vol_ok")]
     for a in cands:
         sym, bs = a["symbol"], a["bs"]
-        if sym in seen:
-            continue
-        key = get_instrument_key(sym)
-        ltp = get_ltp(key, token) if key else None
-        price = float(ltp) if ltp else float(a.get("trigger_price") or 0)
-        if bs["state"] == "watching" and not (price and price > bs["trigger"]):
-            continue                                   # not broken yet - check again on the next tick
-        why = None
-        chase = round((price - bs["trigger"]) / bs["trigger"] * 100.0, 2) if price and bs["trigger"] else None
-        if bs["state"] == "entry" and bs.get("bo_ago", 99) > cfg["max_age"]:
-            why = f"Stale - the breakout candle was {bs.get('bo_ago')} candle(s) ago (max {cfg['max_age']:g})"
-        elif chase is not None and chase > cfg["max_chase_pct"]:
-            why = f"Stretched - price is {chase}% above the second candle's high (max {cfg['max_chase_pct']:g}%)"
-        elif price and price < bs["stop"]:
-            why = "Price is already below the second candle's low (the stop)"
-        if not why:
-            if not get_buy_alerts_enabled():
+        prev = seen.get(sym) or {}
+        if prev.get("decision") == "TAKEN" or prev.get("final"):
+            continue                                   # done: taken, or rejected for a reason that cannot get better
+        if prev.get("retry_at", 0) > time.time():
+            continue                                   # a skip for a reason that can clear (volume, Settings, a trade open): retry shortly
+        taken, final, why, price, chase = False, False, None, 0.0, None
+        try:
+            key = get_instrument_key(sym)
+            ltp = get_ltp(key, token) if key else None
+            price = float(ltp) if ltp else float(a.get("trigger_price") or 0)
+            if bs["state"] == "watching" and not (price and price > bs["trigger"]):
+                continue                               # not broken yet - check again on the next tick
+            chase = round((price - bs["trigger"]) / bs["trigger"] * 100.0, 2) if price and bs["trigger"] else None
+            if bs["state"] == "entry" and bs.get("bo_ago", 99) > cfg["max_age"]:
+                why, final = f"Stale - the breakout candle was {bs.get('bo_ago')} candle(s) ago (max {cfg['max_age']:g})", True
+            elif chase is not None and chase > cfg["max_chase_pct"]:
+                why, final = f"Stretched - price is {chase}% above the second candle's high (max {cfg['max_chase_pct']:g}%)", True
+            elif price and price < bs["stop"]:
+                why, final = "Price is already below the second candle's low (the stop)", True
+            elif not get_buy_alerts_enabled():
                 why = "Buy alerts are switched off in Settings"
             elif not is_after_entry_time_filter():
-                why = "Before the entry-time filter in Settings"
-        vol_ctx = None
-        if not why and get_volume_entry_enabled():
-            why, vol_ctx = _lowvol_volume_rule(sym, "Buy", price, token)
-        taken = False
-        if not why:
-            if price <= 0:
-                why = "No price available"
-            else:
-                taken, why = _open_trade_if_free(sym, "Buy", price, alert_name="9:20 Buy setup", scan_name="9:20 Buy",
-                                                 lv_info={"stop": bs["stop"], "level": bs["trigger"], "time": "09:20"})
-                why = why or "Trade opened"
-                if vol_ctx:
-                    _log_volume_alert(sym, "Buy", price, vol_ctx[0], vol_ctx[1], vol_ctx[2], "ENTERED" if taken else "STRONG_NOT_TAKEN")
-                    _log_volume_entry_decision(sym, "Buy", "ENTERED" if taken else "skipped",
-                                               f"Strong {vol_ctx[1]}x as of {vol_ctx[2]}" + ("" if taken else f" but {why}"))
-        seen[sym] = {"at": now.strftime("%H:%M:%S"), "symbol": sym, "price": round(price, 2), "trigger": bs["trigger"], "stop": bs["stop"],
-                     "vol_x": bs.get("vol_x"), "chase_pct": chase, "decision": "TAKEN" if taken else "SKIPPED", "reason": why}
+                why = f"Before the entry-time filter in Settings ({get_entry_time_filter()})"
+            vol_ctx = None
+            if not why and get_volume_entry_enabled():
+                why, vol_ctx = _lowvol_volume_rule(sym, "Buy", price, token)
+            if not why:
+                if price <= 0:
+                    why = "No price available"
+                else:
+                    taken, why = _open_trade_if_free(sym, "Buy", price, alert_name="9:20 Buy setup", scan_name="9:20 Buy",
+                                                     lv_info={"stop": bs["stop"], "level": bs["trigger"], "time": "09:20"})
+                    why = why or "Trade opened"
+                    if vol_ctx:
+                        _log_volume_alert(sym, "Buy", price, vol_ctx[0], vol_ctx[1], vol_ctx[2], "ENTERED" if taken else "STRONG_NOT_TAKEN")
+                        _log_volume_entry_decision(sym, "Buy", "ENTERED" if taken else "skipped",
+                                                   f"Strong {vol_ctx[1]}x as of {vol_ctx[2]}" + ("" if taken else f" but {why}"))
+        except Exception as e:                          # never fail silently: the page shows this as the reason
+            why = f"Error: {type(e).__name__}: {e}"[:160]
+        rec = {"at": now.strftime("%H:%M:%S"), "symbol": sym, "price": round(price, 2), "trigger": bs["trigger"], "stop": bs["stop"],
+               "vol_x": bs.get("vol_x"), "chase_pct": chase, "decision": "TAKEN" if taken else "SKIPPED", "reason": why,
+               "final": bool(taken or final), "tries": int(prev.get("tries", 0)) + 1}
+        if not rec["final"]:
+            rec["retry_at"] = time.time() + BS920_RETRY_SECONDS
+        seen[sym] = rec
         changed = True
-        print(f"[bs920-auto] {sym}: {seen[sym]['decision']} - {why}", flush=True)
+        if taken or final or prev.get("reason") != why:    # one log line per change, not one per retry
+            print(f"[bs920-auto] {sym}: {rec['decision']} - {why}", flush=True)
     if changed:
         set_setting(f"bs920_signals_{today}", json.dumps(seen, separators=(",", ":")))
 
@@ -13242,7 +13265,7 @@ def api_bs920_auto():
                 set_setting(f"bs920_auto_{k}", str(v))
     today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
     sigs = sorted(_bs920_signals_load(today).values(), key=lambda x: x.get("at", ""), reverse=True)
-    return jsonify({"status": "ok", "config": _bs920_auto_cfg(), "signals": sigs})
+    return jsonify({"status": "ok", "config": _bs920_auto_cfg(), "signals": sigs, "note": _bs920_auto_note.get("msg", "")})
 
 
 # ---- 9:20 Buy BACKTEST (page section on /bs920) ----
