@@ -553,6 +553,14 @@
     .lv-chip.live { color:var(--gold); border-color:var(--gold); font-weight:600; }
     .lv-chip.wait { color:var(--text); }
     .lv-chip.ib { color:#fff; background:#7c3aed; border-color:#7c3aed; font-weight:600; }
+    .bs-tbl { border-collapse:collapse; width:100%; font-size:12px; }
+    .bs-tbl.auto { width:auto; margin-bottom:10px; }
+    .bs-tbl th, .bs-tbl td { border-bottom:1px solid var(--border); padding:7px 10px; text-align:left; white-space:nowrap; }
+    .bs-tbl th { color:var(--muted); font-size:11px; font-weight:600; text-transform:uppercase; position:sticky; top:0; background:var(--panel); }
+    .bs-tbl td.num, .bs-tbl th.num { text-align:right; font-variant-numeric:tabular-nums; }
+    .bs-tbl tr:last-child td { border-bottom:none; }
+    .bs-tbl tr.base td { font-weight:700; border-bottom:2px solid var(--border); }
+    .bs-tbl td.mut { color:var(--muted); }
     .side-btn { padding:5px 16px; border:1px solid var(--border); border-radius:8px; background:transparent; color:var(--muted); cursor:pointer; font-weight:600; }
     .side-btn.active.buy { border-color:var(--green); color:var(--green); }
     .side-btn.active.sell { border-color:var(--red); color:var(--red); }
@@ -1010,9 +1018,9 @@
         const anyOn = c.enabled || c.sell_enabled;
         document.getElementById("autoStatus").textContent = anyOn ? "ON (" + [c.enabled ? "Buy" : "", c.sell_enabled ? "Sell" : ""].filter(Boolean).join(" + ") + ")" + (d.note ? " - " + d.note : "") : "OFF";
         document.getElementById("autoStatus").style.color = anyOn ? "var(--green)" : "var(--muted)";
-        const rows = d.signals.map(s => `<tr><td>${escapeHtml(s.at)}</td><td>${escapeHtml(s.symbol)} ${s.side === "Sell" ? "(S)" : ""}</td><td>${s.price}</td><td>${s.trigger}</td><td>${s.stop}</td><td>${s.vol_x === null || s.vol_x === undefined ? "-" : s.vol_x + "&times;"}</td><td>${s.chase_pct === null || s.chase_pct === undefined ? "-" : s.chase_pct + "%"}</td><td style="color:${s.decision === "TAKEN" ? "var(--green)" : "var(--muted)"}">${s.decision}</td><td>${escapeHtml(s.reason)}</td></tr>`).join("");
+        const rows = d.signals.map(s => `<tr><td>${escapeHtml(s.at)}</td><td>${escapeHtml(s.symbol)} ${s.side === "Sell" ? "(S)" : ""}</td><td class="num">${s.price}</td><td class="num">${s.trigger}</td><td class="num">${s.stop}</td><td class="num">${s.vol_x === null || s.vol_x === undefined ? "-" : s.vol_x + "&times;"}</td><td class="num">${s.chase_pct === null || s.chase_pct === undefined ? "-" : s.chase_pct + "%"}</td><td class="${s.decision === "TAKEN" ? "pos" : "mut"}">${s.decision}</td><td>${escapeHtml(s.reason)}</td></tr>`).join("");
         document.getElementById("autoLog").innerHTML = rows
-          ? `<table style="width:100%; text-align:left;"><tr><th>Time</th><th>Stock</th><th>Price</th><th>Trigger</th><th>Stop</th><th>9:15 vol</th><th>Above high</th><th>Result</th><th>Reason</th></tr>${rows}</table>`
+          ? `<table class="bs-tbl"><thead><tr><th>Time</th><th>Stock</th><th class="num">Price</th><th class="num">Trigger</th><th class="num">Stop</th><th class="num">9:15 vol</th><th class="num">Past trigger</th><th>Result</th><th>Reason</th></tr></thead><tbody>${rows}</tbody></table>`
           : "No signals yet today.";
       } catch (e) { console.error(e); }
     }
@@ -1093,27 +1101,27 @@
       h += `</div>`;
       if (btHasEma()) {
         const lab = [[0, "No EMA check"], [2, "1st + 2nd candle volume above 20-EMA"], [3, "1st + 2nd + entry candle above 20-EMA"]];
-        h += `<div style="margin-bottom:4px; color:var(--muted);">20-EMA volume check, at the current R1/R3/R4 settings:</div><table style="text-align:left; border-collapse:collapse; margin-bottom:10px;">` +
+        h += `<div style="margin-bottom:4px; color:var(--muted);">20-EMA volume check, at the current R1/R3/R4 settings:</div><table class="bs-tbl auto"><tbody>` +
           lab.map(([m, name]) => { const g = btStats(btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff, m));
-            return `<tr><td style="padding:3px 10px 3px 0;"><b>${name}</b></td><td style="padding:3px 10px;">${g.n ? `${g.n} trades &middot; ${g.win.toFixed(0)}% win &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> avg &middot; ${g.tot.toFixed(1)}R total` : "-"}</td></tr>`; }).join("") + `</table>`;
+            return `<tr><td><b>${name}</b></td><td>${g.n ? `${g.n} trades &middot; ${g.win.toFixed(0)}% win &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> avg &middot; ${g.tot.toFixed(1)}R total` : "-"}</td></tr>`; }).join("") + `</tbody></table>`;
       } else {
         h += `<div style="color:var(--gold); margin-bottom:8px;">This saved run has no 20-EMA volume data - run the backtest again to enable the 20-EMA volume check.</div>`;
       }
       const vols = [0, 1, 1.5, 2], tights = [1.5, 2, 2.5, 3];
       h += `<div style="margin-bottom:4px; color:var(--muted);">Grid (trades &middot; win% &middot; avg R) at R1 &ge; ${cfg.min_gain}%. Rows = R4 volume, columns = R3 tight:</div>`;
-      h += `<table style="text-align:left; border-collapse:collapse; margin-bottom:10px;"><tr><th style="padding:3px 10px 3px 0;">9:15 vol / tight</th>${tights.map(t => `<th style="padding:3px 10px;">&ge; ${t}&times;</th>`).join("")}</tr>`;
+      h += `<table class="bs-tbl auto"><thead><tr><th>9:15 vol / tight</th>${tights.map(t => `<th class="num">&ge; ${t}&times;</th>`).join("")}</tr></thead><tbody>`;
       vols.forEach(v => {
-        h += `<tr><td style="padding:3px 10px 3px 0;"><b>${v === 0 ? "no volume filter" : "&ge; " + v + "&times;"}</b></td>`;
+        h += `<tr><td><b>${v === 0 ? "no volume filter" : "&ge; " + v + "&times;"}</b></td>`;
         tights.forEach(t => {
           const g = btStats(btRows(cfg.min_gain, t, v, cutoff));
-          h += `<td style="padding:3px 10px;">${g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b>` : "-"}</td>`;
+          h += `<td class="num">${g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b>` : "-"}</td>`;
         });
         h += `</tr>`;
       });
-      h += `</table>`;
+      h += `</tbody></table>`;
       const rows = btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff).slice().reverse().slice(0, 300);
-      h += `<div style="max-height:320px; overflow:auto;"><table style="width:100%; text-align:left; border-collapse:collapse;"><tr><th>Date</th><th>Stock</th><th>Side</th><th>1st candle %</th><th>Tight</th><th>9:15 vol</th><th title="1st / 2nd / entry candle volume above 20-EMA">&gt;EMA</th><th>Entry</th><th>Stop</th><th>Exit</th><th>Why</th><th>R</th><th>%</th></tr>` +
-        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td>${r.side === "S" ? "-" : "+"}${r.gain}%</td><td>${r.tight_x}&times;</td><td>${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td>${r.e1 === undefined ? "-" : (r.e1 ? "&#10003;" : "&middot;") + (r.e2 ? "&#10003;" : "&middot;") + (r.e3 ? "&#10003;" : "&middot;")}</td><td>${r.entry} @ ${r.entry_hm}</td><td>${r.stop}</td><td>${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</table></div>`;
+      h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">Tight</th><th class="num">9:15 vol</th><th title="1st / 2nd / entry candle volume above 20-EMA">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
+        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;</td><td class="num">${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td>${r.e1 === undefined ? "-" : (r.e1 ? "&#10003;" : "&middot;") + (r.e2 ? "&#10003;" : "&middot;") + (r.e3 ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
       out.innerHTML = h;
     }
 
