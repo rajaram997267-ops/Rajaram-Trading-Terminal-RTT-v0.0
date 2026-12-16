@@ -861,6 +861,9 @@
         if (b.live_pct !== undefined) h += `<span>Now <b class="${b.live_pct >= 0 ? "pos" : "neg"}">${b.live_pct > 0 ? "+" : ""}${b.live_pct}%</b> (${b.live_r}R)</span>`;
       }
       if (b.note) h += `<span style="color:var(--gold);">${escapeHtml(b.note)}</span>`;
+      const au = a.auto;
+      if (au) h += `<span style="color:${au.decision === "TAKEN" ? "var(--green)" : "var(--gold)"};" title="Auto-entry result for this stock (full list: Signal log)">Auto: ${au.decision === "TAKEN" ? "TAKEN" : "skipped"} @ ${escapeHtml(au.at || "")} - ${escapeHtml(au.reason || "")}${au.tries > 1 ? " (tried " + au.tries + "x)" : ""}</span>`;
+      else if (b.state === "entry" && LASTDATA && LASTDATA.auto_enabled) h += `<span style="color:var(--muted);">Auto: no attempt yet</span>`;
       return h + "</div>";
     }
 
@@ -936,6 +939,7 @@
         fillCfg(d.cfg);
         const parts = [];
         if (d.note) parts.push(d.note);
+        if (d.auto_note) parts.push(d.auto_note);
         if (d.expired && d.expired.length) parts.push("No entry (3rd/4th candle did not break the 2nd candle's high, or the 3rd closed below its low): " + d.expired.join(", ") + ".");
         if (!d.waiting && d.scanned < d.total) parts.push(`Scanning the first candles: ${d.scanned} of ${d.total} stocks done.`);
         noteEl.style.display = parts.length ? "block" : "none";
@@ -971,7 +975,7 @@
           document.getElementById("autoMaxAge").value = c.max_age;
           document.getElementById("autoChase").value = c.max_chase_pct;
         }
-        document.getElementById("autoStatus").textContent = c.enabled ? "ON" : "OFF";
+        document.getElementById("autoStatus").textContent = c.enabled ? "ON" + (d.note ? " - " + d.note : "") : "OFF";
         document.getElementById("autoStatus").style.color = c.enabled ? "var(--green)" : "var(--muted)";
         const rows = d.signals.map(s => `<tr><td>${escapeHtml(s.at)}</td><td>${escapeHtml(s.symbol)}</td><td>${s.price}</td><td>${s.trigger}</td><td>${s.stop}</td><td>${s.vol_x === null || s.vol_x === undefined ? "-" : s.vol_x + "&times;"}</td><td>${s.chase_pct === null || s.chase_pct === undefined ? "-" : s.chase_pct + "%"}</td><td style="color:${s.decision === "TAKEN" ? "var(--green)" : "var(--muted)"}">${s.decision}</td><td>${escapeHtml(s.reason)}</td></tr>`).join("");
         document.getElementById("autoLog").innerHTML = rows
