@@ -13427,8 +13427,9 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
         if strategy in ("LV_STOP", "IB_STOP"):
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
-                t["stop_info"] = (f"{'IB' if strategy == 'IB_STOP' else 'LV'} stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
-                                  f"({'low' if buy else 'high'} of {t.get('lv_candle_time') or '?'} candle)"
+                _is920 = str(t.get("scan_name") or "").startswith("9:20 ")
+                t["stop_info"] = (f"{'9:20' if _is920 else ('IB' if strategy == 'IB_STOP' else 'LV')} stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
+                                  f"({'low' if buy else 'high'} of {'the 2nd candle, ' if _is920 else ''}{t.get('lv_candle_time') or '?'} candle)"
                                   + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
             else:
                 t["stop_info"] = None
@@ -17485,7 +17486,15 @@ def _rule_note(t: dict) -> str:
         parts.insert(0, f"INSIDE-BAR TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if _buy else 'above'} it "
                         f"({'low' if _buy else 'high'} of the {t.get('lv_candle_time') or '?'} inside bar)"
                         + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
-    if t.get("scan_name") == "Low Volume Scanner":
+    if str(t.get("scan_name") or "").startswith("9:20 "):
+        buy = t.get("direction") == "Buy"
+        if t.get("lv_stop") is not None:
+            parts.insert(0, f"9:20 SETUP TRADE ({'Buy' if buy else 'Sell'}) - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if buy else 'above'} it "
+                            f"({'low' if buy else 'high'} of the 2nd candle, 09:20)"
+                            + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
+        else:
+            parts.insert(0, "9:20 SETUP TRADE")
+    elif t.get("scan_name") == "Low Volume Scanner":
         buy = t.get("direction") == "Buy"
         if t.get("lv_stop") is not None:
             parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if buy else 'above'} it "
