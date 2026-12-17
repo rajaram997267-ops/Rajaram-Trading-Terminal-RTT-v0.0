@@ -12973,7 +12973,8 @@ _bs920_bt_job: dict = {"state": "idle"}
 _bs920_bt_lock = threading.Lock()
 BS920_BT_MAX_DAYS = 90
 BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct",
-                   "e1", "e2", "e3", "side"]   # e1/e2/e3 = 1st / 2nd / entry-candle volume above its 20-EMA of volume (1/0); side B = Buy, S = Sell
+                   "e1", "e2", "e3", "side", "share"]   # e1/e2/e3 = 1st / 2nd / entry-candle volume above its 20-EMA of volume (1/0); side B = Buy, S = Sell;
+                                         # share = where the 1st candle closed in its range, in the trade direction (Buy: close near the high, Sell: near the low), 0-100 %
 
 
 def _bs920_bt_range(key: str, token: str, unit: str, frm: str, to: str) -> list:
@@ -13024,6 +13025,7 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
         vols = [v for v in vols if v > 0]
         vol_x = round(c1["v"] / (sum(vols) / len(vols)), 2) if len(vols) >= 5 and c1["v"] > 0 else None
         after = [c for c in cs if "09:25" <= c["hm"] < eod]
+        buy_share = (c1["c"] - c1["l"]) / rng1 * 100.0       # the app's "9:15 buy %" (rng1 > 0 is guaranteed above); sell % = 100 - this
         for side in ("B", "S"):                              # B = Buy, S = the mirrored Sell setup
             buy = side == "B"
             gain = (c1["c"] - pc) / pc * 100.0 if buy else (pc - c1["c"]) / pc * 100.0       # size of the move in the trade's direction
@@ -13064,7 +13066,8 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
             out.append([D, sym, round(gain, 2), round(tight, 1), vol_x, round(trig, 2), round(stop, 2), round(entry, 2), after[k]["hm"],
                         round(exit_px, 2), exit_hm, reason, round(mv / risk, 2), round(mv / entry * 100.0, 2),
                         int(c1["v"] > ema.get((D, "09:15"), 1e18)), int(c2["v"] > ema.get((D, "09:20"), 1e18)),
-                        int(after[k]["v"] > ema.get((D, after[k]["hm"]), 1e18)), side])
+                        int(after[k]["v"] > ema.get((D, after[k]["hm"]), 1e18)), side,
+                        round(buy_share if buy else 100.0 - buy_share, 1)])
     return out
 
 
