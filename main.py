@@ -4365,6 +4365,96 @@ def _attach_daily_ib(items: list, date_str: str, token: str | None) -> None:
             except Exception as e:
                 print(f"[ib-log] note failed: {type(e).__name__}: {e}", flush=True)
 
+# ---------------------------------------------------------------------------
+# DAILY 5-EMA TREND CHECK. A Buy alert is "with the trend" when its price is ABOVE the daily 5 EMA (uptrend confirmed),
+# a Sell alert when its price is BELOW it (downtrend confirmed). The EMA is the 5-period EMA of the daily CLOSES up to
+# the previous trading day (the same calculate_ema the rest of RTT uses). A chart that also draws today's forming candle
+# gives a slightly different EMA value, but the ABOVE / BELOW answer is identical: EMA_live = a*price + (1-a)*EMA_prev,
+# so price - EMA_live = (1-a) * (price - EMA_prev). Each alert row gets 'daily_ema5' (badge on the Dashboard, Low Volume,
+# 9:20 Setup and First Candle pages). The price compared is the price AT THE ALERT (trigger_price). Daily candles are
+# fetched in a background thread, once per stock per day, so a badge appears on a following refresh and never slows a page.
+# ---------------------------------------------------------------------------
+DAILY_EMA_PERIOD = 5
+DAILY_EMA_LOOKBACK_DAYS = 55          # calendar days of daily candles (about 37 sessions: plenty for a 5-period EMA to settle)
+_daily_ema5_cache: dict = {}          # (symbol, date) -> ("ok", info | None) or ("err", time)
+_daily_ema5_lock = threading.Lock()
+_daily_ema5_busy: set = set()
+
+
+def _daily_ema5_calc(candles: list, date_str: str, period: int = DAILY_EMA_PERIOD) -> dict | None:
+    """The 5 EMA of the daily closes of every candle dated BEFORE date_str. Needs at least period + 3 candles. Pure function."""
+    rows = sorted(({"d": c[0][:10], "c": float(c[4])} for c in candles if c[0][:10] < date_str and c[4] is not None),
+                  key=lambda r: r["d"])
+    if len(rows) < period + 3:
+        return None
+    ema = calculate_ema([r["c"] for r in rows], period)
+    if not ema or ema[-1] is None:
+        return None
+    return {"ema5": round(ema[-1], 2), "close": rows[-1]["c"], "date": rows[-1]["d"], "bars": len(rows)}
+
+
+def _daily_ema5_view(info: dict | None, category: str | None, price) -> dict | None:
+    """What one alert row shows: the EMA facts plus whether the alert price is WITH the trend (Buy above / Sell below).
+    ok is None when the alert has no usable price. Pure function."""
+    if not info or category not in ("Buy", "Sell"):
+        return None
+    out = dict(info)
+    try:
+        px = float(price) if price else None
+    except (TypeError, ValueError):
+        px = None
+    out["price"] = px
+    if not px or px <= 0 or not info.get("ema5"):
+        out.update({"ok": None, "gap_pct": None, "dir_gap_pct": None})
+        return out
+    gap = (px - info["ema5"]) / info["ema5"] * 100.0
+    out["gap_pct"] = round(gap, 2)
+    out["dir_gap_pct"] = round(gap if category == "Buy" else -gap, 2)       # + = with the trend, - = against it
+    out["ok"] = (px > info["ema5"]) if category == "Buy" else (px < info["ema5"])
+    return out
+
+
+def _daily_ema5_worker(symbols: list, date_str: str, token: str) -> None:
+    try:
+        day = datetime.strptime(date_str, "%Y-%m-%d")
+        to_d = (day - timedelta(days=1)).strftime("%Y-%m-%d")
+        from_d = (day - timedelta(days=DAILY_EMA_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        for sym in symbols:
+            key = get_instrument_key(sym)
+            if not key:
+                _daily_ema5_cache[(sym, date_str)] = ("ok", None)
+                continue
+            try:
+                raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{to_d}/{from_d}", token)
+                _daily_ema5_cache[(sym, date_str)] = ("ok", _daily_ema5_calc(raw or [], date_str))
+            except Exception:
+                _daily_ema5_cache[(sym, date_str)] = ("err", time.time())
+            time.sleep(0.12)
+    finally:
+        with _daily_ema5_lock:
+            _daily_ema5_busy.difference_update((s, date_str) for s in symbols)
+
+
+def _attach_daily_ema5(items: list, date_str: str, token: str | None) -> None:
+    """Adds 'daily_ema5' to every alert / row (None when not known yet). Uses the row's trigger_price (the price at the alert)."""
+    syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol")}
+    if token and syms:
+        with _daily_ema5_lock:
+            todo = []
+            for s_ in syms:
+                ent = _daily_ema5_cache.get((s_, date_str))
+                if ((ent is None) or (ent[0] == "err" and time.time() - ent[1] > 300)) and (s_, date_str) not in _daily_ema5_busy:
+                    todo.append(s_)
+            if todo:
+                _daily_ema5_busy.update((s_, date_str) for s_ in todo)
+                threading.Thread(target=_daily_ema5_worker, args=(todo, date_str, token), daemon=True, name="daily-ema5").start()
+    for a in items:
+        sym = (a.get("symbol") or "").strip().upper()
+        ent = _daily_ema5_cache.get((sym, date_str))
+        info = ent[1] if ent and ent[0] == "ok" else None
+        a["daily_ema5"] = _daily_ema5_view(info, a.get("category"), a.get("trigger_price"))
+
+
 
 _ib_log_state: dict = {}              # (date, symbol, category) -> live state of one noted break
 _ib_log_lock = threading.Lock()
@@ -6007,6 +6097,202 @@ def api_ib_backtest():
             threading.Thread(target=_ib_bt_worker, args=(days, token), daemon=True, name="ib-backtest").start()
         out = {k: v for k, v in st.items() if k not in ("started", "finished")}
     return jsonify(out)
+
+# ---------------------------------------------------------------------------
+# DAILY 5-EMA BACKTEST (Market EYE). For every Buy / Sell alert received so far - Dashboard (Chartink) alerts, Low Volume
+# signals and 9:20 Setup signals - was the alert price on the right side of the daily 5 EMA (Buy above, Sell below),
+# and how did the stock finish from the alert price. The EMA of each day uses only the closes BEFORE that day.
+# The Low Volume and 9:20 signals exist only for days the auto-entry logged them. "From the alert price" results use the
+# day's CLOSE (no intraday path after the alert is downloaded), so they say where the stock ended, not how far it ran.
+# ---------------------------------------------------------------------------
+EMA5_BT_GROUPS = [
+    ("all", "All alerts"),
+    ("with", "WITH the daily 5 EMA (Buy above / Sell below)"),
+    ("against", "AGAINST the daily 5 EMA (Buy below / Sell above)"),
+]
+EMA5_BT_SOURCES = (("All", "All sources"), ("idx", "Dashboard alerts"), ("lv", "Low Volume signals"), ("bs", "9:20 Setup signals"))
+
+
+def _ema5_trade_source(scan_name, alert_name) -> str:
+    sn, an = (scan_name or ""), (alert_name or "")
+    if sn == "Low Volume Scanner" or an == "Low Volume breakout":
+        return "lv"
+    if sn.startswith("9:20") or an.startswith("9:20"):
+        return "bs"
+    return "idx"
+
+
+def _ema5_bt_calc(daily_by_sym: dict, alerts_by_date: dict, trades: list) -> dict:
+    """daily_by_sym: {symbol: raw daily candles}; alerts_by_date: {date: [(symbol, 'Buy'|'Sell', price, source)]};
+    trades: [{d, sym, cat, src, pnl, pnl_pct}]. Pure function."""
+    prepared = {}
+    for sym, raw in daily_by_sym.items():
+        prepared[sym] = sorted(({"d": c[0][:10], "h": float(c[2]), "l": float(c[3]), "c": float(c[4])} for c in raw), key=lambda r: r["d"])
+    items, by_key, no_ema = [], {}, 0
+    for d, alerts in alerts_by_date.items():
+        seen = set()
+        for sym, cat, price, src in alerts:
+            if cat not in ("Buy", "Sell") or sym not in prepared or (sym, cat, src) in seen:
+                continue
+            seen.add((sym, cat, src))
+            cs = prepared[sym]
+            day = next((c for c in cs if c["d"] == d), None)
+            prev = [c for c in cs if c["d"] < d]
+            try:
+                px = float(price or 0)
+            except (TypeError, ValueError):
+                px = 0.0
+            info = _daily_ema5_calc(daily_by_sym[sym], d)
+            if not info or not day or not prev or prev[-1]["c"] <= 0 or px <= 0:
+                no_ema += 1
+                continue
+            view = _daily_ema5_view(info, cat, px)
+            sign = 1.0 if cat == "Buy" else -1.0
+            it = {"d": d, "sym": sym, "cat": cat, "src": src, "price": round(px, 2), "ema5": info["ema5"], "ok": bool(view["ok"]),
+                  "dir_gap_pct": view["dir_gap_pct"],
+                  "close_pct": round((day["c"] - px) / px * 100.0 * sign, 2),                        # alert price -> day close, in the alert's direction
+                  "day_pct": round((day["c"] / prev[-1]["c"] - 1.0) * 100.0 * sign, 2)}             # previous close -> day close, in the alert's direction
+            items.append(it)
+            by_key.setdefault((d, sym, cat, src), it)
+            by_key.setdefault((d, sym, cat, None), it)
+    preds = {"all": lambda r: True, "with": lambda r: r["ok"], "against": lambda r: not r["ok"]}
+
+    def avg_of(rows, k):
+        v = [r[k] for r in rows if r.get(k) is not None]
+        return round(sum(v) / len(v), 2) if v else None
+
+    def agg(rows):
+        n = len(rows)
+        return {"n": n, "avg_close_pct": avg_of(rows, "close_pct"), "avg_day_pct": avg_of(rows, "day_pct"),
+                "up_pct": round(sum(1 for r in rows if r["close_pct"] > 0) / n * 100, 1) if n else None}
+
+    def agg_trades(rows):
+        n = len(rows)
+        pc_ = [r["pnl_pct"] for r in rows if r.get("pnl_pct") is not None]
+        return {"n": n, "win_pct": round(sum(1 for r in rows if (r["pnl"] or 0) > 0) / n * 100, 1) if n else None,
+                "avg_pnl_pct": round(sum(pc_) / len(pc_), 2) if pc_ else None,
+                "total_pnl": round(sum((r["pnl"] or 0) for r in rows), 0) if n else 0}
+
+    trade_rows = []
+    for t in trades:
+        it = by_key.get((t["d"], t["sym"], t["cat"], t["src"])) or by_key.get((t["d"], t["sym"], t["cat"], None))
+        if it:
+            trade_rows.append({**t, "it": it})
+    groups = []
+    for key, label in EMA5_BT_GROUPS:
+        g = {"key": key, "label": label}
+        for src, _ in EMA5_BT_SOURCES:
+            g[src] = {}
+            for side in ("All", "Buy", "Sell"):
+                sel = [r for r in items if (src == "All" or r["src"] == src) and (side == "All" or r["cat"] == side) and preds[key](r)]
+                tsel = [t for t in trade_rows if (src == "All" or t["src"] == src) and (side == "All" or t["cat"] == side) and preds[key](t["it"])]
+                g[src][side] = {"alerts": agg(sel), "trades": agg_trades(tsel)}
+        groups.append(g)
+    latest = sorted(items, key=lambda r: (r["d"], r["sym"]), reverse=True)[:300]
+    return {"groups": groups, "alerts": len(items), "trades": len(trade_rows), "days": len({r["d"] for r in items}),
+            "no_ema": no_ema, "rows": latest}
+
+
+_ema5_bt: dict = {}
+_ema5_bt_lock = threading.Lock()
+
+
+def _ema5_bt_worker(days: int, token: str) -> None:
+    st = _ema5_bt[days]
+    try:
+        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
+        dates = []
+        while len(dates) < days:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+        dset, lo_d, hi_d = set(dates), min(dates), max(dates)
+        lo_t = (datetime.strptime(lo_d, "%Y-%m-%d") - IST_OFFSET).isoformat()
+        hi_t = (datetime.strptime(hi_d, "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+        alerts_by_date: dict = {}
+        with get_db() as conn:
+            # one ranged query with only the columns needed (low network transfer), bucketed by IST day below
+            arows = conn.execute("SELECT symbol, trigger_price, scan_name, alert_name, created_at FROM alerts "
+                                 "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC", (lo_t, hi_t)).fetchall()
+            trows = conn.execute("SELECT symbol, direction, entry_time, pnl, pnl_pct, scan_name, alert_name FROM paper_trades "
+                                 "WHERE pnl IS NOT NULL AND entry_time >= ? AND entry_time < ?", (lo_t, hi_t)).fetchall()
+            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'lowvol_signals_%' OR key LIKE 'bs920_signals_%'").fetchall()
+        for r in arows:
+            a = dict(r)
+            cat = categorize(a)
+            try:
+                dd = (datetime.fromisoformat(a["created_at"]) + IST_OFFSET).strftime("%Y-%m-%d")
+            except (TypeError, ValueError):
+                continue
+            sym = (a.get("symbol") or "").strip().upper()
+            if dd in dset and sym and cat in ("Buy", "Sell"):
+                alerts_by_date.setdefault(dd, []).append((sym, cat, a.get("trigger_price"), "idx"))
+        for r in srows:
+            key = r["key"] or ""
+            src = "lv" if key.startswith("lowvol_signals_") else "bs"
+            dd = key.split("_signals_", 1)[-1]
+            if dd not in dset:
+                continue
+            try:
+                sigs = json.loads(r["value"] or "{}")
+            except Exception:
+                continue
+            for sg in (sigs.values() if isinstance(sigs, dict) else []):
+                sym, side = (sg.get("symbol") or "").strip().upper(), sg.get("side")
+                if sym and side in ("Buy", "Sell"):
+                    alerts_by_date.setdefault(dd, []).append((sym, side, sg.get("price"), src))
+        trades = []
+        for r in trows:
+            try:
+                td = (datetime.fromisoformat(r["entry_time"]) + IST_OFFSET).strftime("%Y-%m-%d")
+            except (TypeError, ValueError):
+                continue
+            if r["direction"] in ("Buy", "Sell"):
+                trades.append({"d": td, "sym": (r["symbol"] or "").strip().upper(), "cat": r["direction"],
+                               "src": _ema5_trade_source(r["scan_name"], r["alert_name"]), "pnl": r["pnl"], "pnl_pct": r["pnl_pct"]})
+        syms = sorted({a[0] for al in alerts_by_date.values() for a in al})
+        st["total"] = len(syms)
+        first_alert_day = min(alerts_by_date) if alerts_by_date else lo_d
+        frm = (datetime.strptime(first_alert_day, "%Y-%m-%d") - timedelta(days=DAILY_EMA_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        daily: dict = {}
+        for sym in syms:
+            key = get_instrument_key(sym)
+            if key:
+                try:
+                    daily[sym] = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{hi_d}/{frm}", token) or []
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            st["done"] += 1
+        st["result"] = _ema5_bt_calc(daily, alerts_by_date, trades)
+        st["state"] = "done"
+    except Exception as e:
+        st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
+    finally:
+        st["finished"] = time.time()
+
+
+@app.route("/api/ema5-backtest")
+def api_ema5_backtest():
+    """?days=N (5-250, default 60) [&refresh=1] -> {state: running|done|error, done, total, result}. The daily candles are
+    downloaded in a background thread (one call per alerted stock), so the page polls this until state is done."""
+    try:
+        days = max(5, min(250, int(request.args.get("days", "60"))))
+    except ValueError:
+        days = 60
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved"}), 400
+    with _ema5_bt_lock:
+        st = _ema5_bt.get(days)
+        stale = (st is None or (st["state"] == "running" and time.time() - st["started"] > 1800)
+                 or (st["state"] != "running" and (request.args.get("refresh") or time.time() - (st.get("finished") or 0) > 1800)))
+        if stale:
+            st = _ema5_bt[days] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
+            threading.Thread(target=_ema5_bt_worker, args=(days, token), daemon=True, name="ema5-backtest").start()
+        out = {k: v for k, v in st.items() if k not in ("started", "finished")}
+    return jsonify(out)
+
 
 
 # ---------------------------------------------------------------------------
@@ -11625,6 +11911,7 @@ def index():
             _attach_sector_0925(_items, selected_date, access_token)
             _attach_sector_flow(_items, selected_date)
             _attach_daily_ib(_items, selected_date, access_token)
+            _attach_daily_ema5(_items, selected_date, access_token)
             _attach_ib5_lowvol(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
@@ -11718,6 +12005,7 @@ def api_alerts():
     _attach_sector_0925(merged_alerts, selected_date, access_token)
     _attach_sector_flow(merged_alerts, selected_date)
     _attach_daily_ib(merged_alerts, selected_date, access_token)
+    _attach_daily_ema5(merged_alerts, selected_date, access_token)
     _attach_ib5_lowvol(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
@@ -12455,6 +12743,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_sector_0925(both, today, token)
         _attach_sector_flow(both, today)
         _attach_daily_ib(both, today, token)
+        _attach_daily_ema5(both, today, token)
         _attach_ib5_lowvol(both, today, token)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
@@ -12757,6 +13046,7 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         _attach_sector_0925(rows, today, token)
         _attach_sector_flow(rows, today)
         _attach_daily_ib(rows, today, token)
+        _attach_daily_ema5(rows, today, token)
         _attach_ib5_lowvol(rows, today, token)
         _attach_fno_rank(rows, token, True)
         _attach_oi_trend(rows, token, True)
@@ -14908,9 +15198,17 @@ def api_first_candle_board():
         r["lot_value"] = round(_p * _lot) if _p and _lot else None
         r["sector"] = SECTOR_MAP.get(r["symbol"])
         r["sector_pct_0925"] = sec25.get(r["sector"]) if r["sector"] else None
+    for r in rows:                            # Daily 5 EMA column: the alert price vs the daily 5 EMA, in the alert's direction
+        r["trigger_price"] = r.get("alert_price")
+    try:
+        _ema_rows = [{"symbol": r["symbol"], "category": r.get("category"), "trigger_price": r.get("alert_price")} for r in rows]
+        _attach_daily_ema5(_ema_rows, date_str, token)
+        for r, e in zip(rows, _ema_rows):
+            r["daily_ema5"] = e.get("daily_ema5")
+            r["ema5_dir_gap"] = (e.get("daily_ema5") or {}).get("dir_gap_pct")      # + = with the trend; the column sorts on this
+    except Exception as e:
+        print(f"[ema5] first-candle attach failed: {type(e).__name__}: {e}", flush=True)
     if date_str == _ist_today_str():          # Rule-of-16 column (needs today's previous close and live IV)
-        for r in rows:
-            r["trigger_price"] = r.get("alert_price")
         _attach_range16(rows, token)
     return jsonify({"date": date_str, "state": st["state"], "total": st["total"], "done": st["done"],
                     "total_alerted": st.get("alerted", st["total"]), "error": st["error"], "rows": rows,
