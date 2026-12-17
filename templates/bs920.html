@@ -646,6 +646,7 @@
         <label style="font-size:12px;" title="Exit at the last close before this time if neither stop nor target was hit">Exit time <input type="text" id="btEod" value="15:15" style="width:56px;"></label>
                 <label style="font-size:12px;">Side <select id="btSide" onchange="renderBT()"><option value="B">Buy</option><option value="S">Sell</option><option value="BS">Both</option></select></label>
         <label style="font-size:12px;" title="Keep only trades whose candle volume is above the 20-EMA of volume (the blue line on the volume pane). 'Entry candle' = the 3rd/4th candle that gave the entry, whole-candle volume - only known when that candle closes.">20-EMA volume <select id="btEma" onchange="renderBT()"><option value="0">off</option><option value="2">1st + 2nd candle</option><option value="3">1st + 2nd + entry candle</option></select></label>
+        <label style="font-size:12px;" title="Keep only trades where the 1st candle closed this far toward the trade direction: Buy = close in the top x% of its range (buying share), Sell = close in the bottom x% (selling share). Same estimate as the 9:15 buy/sell % on the dashboard. 0 = off.">1st-candle share &ge; <input type="number" min="0" max="100" step="5" id="btShare" value="0" style="width:56px;" onchange="renderBT()">%</label>
         <button type="button" id="btRun" onclick="runBT()">Run backtest</button>
         <span id="btStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
@@ -1081,12 +1082,14 @@
                avgpct: sum(rows.map(r => r.pct)) / n };
     }
     function btHasEma() { return !!(BT && BT.fields && BT.fields.indexOf("e1") >= 0); }
-    function btRows(minGain, tight, vol, cutoff, ema) {
+    function btHasShare() { return !!(BT && BT.fields && BT.fields.indexOf("share") >= 0); }
+    function btRows(minGain, tight, vol, cutoff, ema, share) {
       if (ema === undefined) ema = btHasEma() ? parseInt(document.getElementById("btEma").value || "0", 10) : 0;
+      if (share === undefined) share = btHasShare() ? parseFloat(document.getElementById("btShare").value || "0") || 0 : 0;
       const sideSel = (document.getElementById("btSide") || { value: "B" }).value;
       return BT.rows.map(a => { const o = {}; BT.fields.forEach((f, i) => o[f] = a[i]); o.side = o.side || "B"; return o; })
         .filter(r => (sideSel === "BS" || r.side === sideSel) && r.gain >= minGain && r.tight_x >= tight && r.entry_hm <= cutoff && (vol <= 0 || (r.vol_x !== null && r.vol_x >= vol))
-          && (ema < 2 || (r.e1 === 1 && r.e2 === 1)) && (ema < 3 || r.e3 === 1));
+          && (ema < 2 || (r.e1 === 1 && r.e2 === 1)) && (ema < 3 || r.e3 === 1) && (share <= 0 || (r.share !== undefined && r.share >= share)));
     }
     function renderBT() {
       const out = document.getElementById("btOut");
@@ -1106,6 +1109,13 @@
       } else {
         h += `<div style="color:var(--gold); margin-bottom:8px;">This saved run has no 20-EMA volume data - run the backtest again to enable the 20-EMA volume check.</div>`;
       }
+      if (btHasShare()) {
+        h += `<div style="margin-bottom:4px; color:var(--muted);">1st-candle direction share (Buy: close near the high, Sell: close near the low), at the current settings and Side:</div><table class="bs-tbl auto"><tbody>` +
+          [0, 60, 70, 80, 90].map(m => { const g = btStats(btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff, undefined, m));
+            return `<tr><td><b>${m === 0 ? "No share filter" : "share &ge; " + m + "%"}</b></td><td>${g.n ? `${g.n} trades &middot; ${g.win.toFixed(0)}% win &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> avg &middot; ${g.tot.toFixed(1)}R total` : "-"}</td></tr>`; }).join("") + `</tbody></table>`;
+      } else {
+        h += `<div style="color:var(--gold); margin-bottom:8px;">This saved run has no 1st-candle share data - run the backtest again to enable the share filter.</div>`;
+      }
       const vols = [0, 1, 1.5, 2], tights = [1.5, 2, 2.5, 3];
       h += `<div style="margin-bottom:4px; color:var(--muted);">Grid (trades &middot; win% &middot; avg R) at R1 &ge; ${cfg.min_gain}%. Rows = R4 volume, columns = R3 tight:</div>`;
       h += `<table class="bs-tbl auto"><thead><tr><th>9:15 vol / tight</th>${tights.map(t => `<th class="num">&ge; ${t}&times;</th>`).join("")}</tr></thead><tbody>`;
@@ -1119,8 +1129,8 @@
       });
       h += `</tbody></table>`;
       const rows = btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff).slice().reverse().slice(0, 300);
-      h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">Tight</th><th class="num">9:15 vol</th><th title="1st / 2nd / entry candle volume above 20-EMA">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
-        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;</td><td class="num">${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td>${r.e1 === undefined ? "-" : (r.e1 ? "&#10003;" : "&middot;") + (r.e2 ? "&#10003;" : "&middot;") + (r.e3 ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
+      h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">Tight</th><th class="num">9:15 vol</th><th class="num" title="Where the 1st candle closed in its range, in the trade direction">Share</th><th title="1st / 2nd / entry candle volume above 20-EMA">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
+        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;</td><td class="num">${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td class="num">${r.share === undefined ? "-" : r.share + "%"}</td><td>${r.e1 === undefined ? "-" : (r.e1 ? "&#10003;" : "&middot;") + (r.e2 ? "&#10003;" : "&middot;") + (r.e3 ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
       out.innerHTML = h;
     }
 
