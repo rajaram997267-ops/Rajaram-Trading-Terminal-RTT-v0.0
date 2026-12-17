@@ -584,12 +584,12 @@
   <div class="topbar">
     <div>
       <h2><span class="pulse"></span>9:20 Setup <span style="color:var(--muted); font-weight:400; font-size:14px;">Buy &amp; Sell</span> <span style="color: var(--muted); font-weight: 400; font-size: 14px;">RTT v0.0</span></h2>
-      <div class="sub" id="lvSub">1st candle 9:15 &middot; 2nd 9:20 &middot; entry on the 3rd (9:25) or 4th (9:30) candle &middot; R1 +1% close &middot; R2 above 2-day high &middot; R3 tight 2nd candle &middot; R4 breaks 2nd high, volume &ge; 1x &middot; refreshes every 10s</div>
+      <div class="sub" id="lvSub">1st candle 9:15 &middot; 2nd 9:20 &middot; entry on the 3rd (9:25), 4th (9:30) or 5th (9:35) candle &middot; R1 +1% close &middot; R2 2nd candle tight or inside bar &middot; R3 2nd high above the 2-day high &middot; R4 breaks the 1st &amp; 2nd candle high &middot; refreshes every 10s</div>
     </div>
     <div class="controls lv-toolbar">
       <label style="font-size:12px;">R1 min % <input type="number" step="0.1" min="0.1" id="sMinGain" style="width:60px;" onchange="saveCfg()"></label>
-      <label style="font-size:12px;" title="First candle (9:15) range must be at least this many times the second candle (9:20) range">R3 tight &times; <input type="number" step="0.1" min="1" id="sTight" style="width:60px;" onchange="saveCfg()"></label>
-      <label style="font-size:12px;" title="First-candle (9:15) volume vs its 10-session average">R4 vol &times; <input type="number" step="0.1" min="0.1" id="sVol" style="width:60px;" onchange="saveCfg()"></label>
+      <label style="font-size:12px;" title="R2: the 2nd candle (9:20) counts as tight when the 1st candle (9:15) range is at least this many times its range. An inside bar (2nd high/low inside the 1st candle) also passes - either one is enough.">R2 tight &times; <input type="number" step="0.1" min="1" id="sTight" style="width:60px;" onchange="saveCfg()"></label>
+      <label style="font-size:12px;" title="Optional R4 volume rule: every candle from the 1st (9:15) up to the entry candle must have volume above its 20-EMA of 5-min volume. Off = no volume condition."><input type="checkbox" id="sVolEma" onchange="saveCfg()"> R4 vol &gt; 20-EMA</label>
       <label style="font-size:12px;" title="Used by the backtest AND by the real trades this tab opens (auto-entry and the Enter button, paper or live): target on the stock = entry +/- Target R x the distance to the stop. It overrides the Low Volume target in Settings for these trades. Read when a trade opens, so changing it never touches open trades.">Target R <input type="number" step="0.5" min="0.5" id="sTarget" style="width:60px;" onchange="saveCfg()"></label>
     </div>
   </div>
@@ -634,7 +634,7 @@
         <label style="font-size:12px;" title="Skip if the price is already this far past the second candle's high (Buy) / low (Sell)">Max % past trigger <input type="number" step="0.1" min="0" id="autoChase" style="width:60px;" onchange="saveAuto()"></label>
         <button type="button" onclick="document.getElementById('autoLog').style.display = document.getElementById('autoLog').style.display === 'none' ? 'block' : 'none'">Signal log</button>
       </div>
-      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Buy: enters when a stock that passed R1-R3 and the volume check trades above the 2nd candle's (9:20) high during the 3rd (09:25) or 4th (09:30) candle at the latest; stop = the 2nd candle's low. Sell is the mirror: below the 2nd candle's low, stop = the 2nd candle's high. If neither candle breaks the trigger, or the 3rd candle already closed beyond the stop, there is no trade that day. A stop only counts when a 5-min candle CLOSES beyond it. Target = entry +/- the Target R box (above) x the distance to the stop, on the stock, applied to the real trade (paper or live). Uses this tab's own entry time (not the Settings entry-time filter); the latest-entry/auto-exit times, Buy/Sell switches, Entry recipes, Volume rule, Live Confirmation Gate and the one-trade-at-a-time limit still apply. One signal per stock per day; every signal is logged as taken or skipped with the reason.</div>
+      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Buy: enters when a stock that passed R1-R3 (and the optional 20-EMA volume rule, if switched on) trades above the HIGHER of the 1st (9:15) and 2nd (9:20) candle highs during the 3rd (09:25), 4th (09:30) or 5th (09:35) candle at the latest; stop = the 2nd candle's low. Sell is the mirror: below the LOWER of the 1st and 2nd candle lows, stop = the 2nd candle's high. If none of those candles breaks the trigger, or one of them already closed beyond the stop, there is no trade that day. With the volume rule on, every candle from the 1st up to the entry candle must be above its 20-EMA (a break on a still-forming candle is judged on the candles closed so far). A stop only counts when a 5-min candle CLOSES beyond it. Target = entry +/- the Target R box (above) x the distance to the stop, on the stock, applied to the real trade (paper or live). Uses this tab's own entry time (not the Settings entry-time filter); the latest-entry/auto-exit times, Buy/Sell switches, Entry recipes, Volume rule, Live Confirmation Gate and the one-trade-at-a-time limit still apply. One signal per stock per day; every signal is logged as taken or skipped with the reason.</div>
       <div id="autoLog" style="display:none; margin-top:8px; font-size:12px;"></div>
     </div>
     <div id="lvNote" class="lv-note" style="display:none;"></div>
@@ -645,11 +645,11 @@
         <label style="font-size:12px;">Trading days <input type="number" min="5" max="90" step="5" id="btDays" value="20" style="width:60px;"></label>
         <label style="font-size:12px;" title="Exit at the last close before this time if neither stop nor target was hit">Exit time <input type="text" id="btEod" value="15:15" style="width:56px;"></label>
                 <label style="font-size:12px;">Side <select id="btSide" onchange="renderBT()"><option value="B">Buy</option><option value="S">Sell</option><option value="BS">Both</option></select></label>
-        <label style="font-size:12px;" title="Keep only trades whose candle volume is above the 20-EMA of volume (the blue line on the volume pane). 'Entry candle' = the 3rd/4th candle that gave the entry, whole-candle volume - only known when that candle closes.">20-EMA volume <select id="btEma" onchange="renderBT()"><option value="0">off</option><option value="2">1st + 2nd candle</option><option value="3">1st + 2nd + entry candle</option></select></label>
+
         <button type="button" id="btRun" onclick="runBT()">Run backtest</button>
         <span id="btStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
-      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Replays the 4 rules on past days for BOTH sides (today's F&amp;O stocks, Upstox history) and simulates the trade on the STOCK in R multiples (R = |entry - stop|). Buy: entry at the 2nd candle's high if the 3rd (09:25) or 4th (09:30) candle trades above it; stop = a 5-min CLOSE below the 2nd candle's low. Sell is the mirror: entry at the 2nd candle's low when it trades below it; stop = a 5-min CLOSE above the 2nd candle's high. A candle that gaps through the trigger fills at its open. Target = entry +/- target R; else out at the exit time. Stop is checked before target inside a candle. Not option P&amp;L. The thresholds above (R1 %, R3 tight, R4 vol), the Side and the 20-EMA selector re-filter the saved result instantly - no re-run needed. A run saved before the Sell side existed holds Buy trades only; run again to get Sell.</div>
+      <div style="font-size:11px; color:var(--muted); margin-top:4px;">Replays the rules on past days for BOTH sides (today's F&amp;O stocks, Upstox history) and simulates the trade on the STOCK in R multiples (R = |entry - stop|). Buy: entry at the higher of the 1st/2nd candle highs if the 3rd (09:25), 4th (09:30) or 5th (09:35) candle trades above it; stop = a 5-min CLOSE below the 2nd candle's low. Sell is the mirror: entry at the lower of the 1st/2nd candle lows; stop = a 5-min CLOSE above the 2nd candle's high. A candle that gaps through the trigger fills at its open. Target = entry +/- target R; else out at the exit time. Stop is checked before target inside a candle. Not option P&amp;L. The R1 %, R2 tight (or inside bar) and the 20-EMA volume switch above re-filter the saved result instantly - no re-run needed. A result saved under the older rules must be run again.</div>
       <div id="btOut" style="margin-top:10px; font-size:12px;"></div>
     </div>
   </div>
@@ -811,14 +811,19 @@
       const b = a.bs || {};
       const sell = b.side === "Sell";
       const dir = sell ? "below" : "above", hl = sell ? "low" : "high", stopHl = sell ? "high" : "low";
-      const ruleTip = `1st candle (9:15) closed ${b.c915_close} (${b.gain_915}% vs the previous close). Previous 2 days' ${sell ? "low" : "high"} ${b.lvl2}: the 1st-candle close ${b.c915_close} and the 2nd-candle (9:20) close ${b.c920_close} are both ${dir} it. The 2nd candle's range is ${b.tight_x}x smaller than the 1st candle's.`;
+      const trigTxt = sell ? "the lower of the 1st and 2nd candle lows" : "the higher of the 1st and 2nd candle highs";
+      const shape = (b.inside ? "an inside bar of the 1st candle" : "") + (b.inside && b.tight_ok ? " and " : "") + (b.tight_ok ? "tight (range " + b.tight_x + "x smaller than the 1st candle's)" : "");
+      const ruleTip = `1st candle (9:15) closed ${b.c915_close} (${b.gain_915}% vs the previous close). The 2nd candle (9:20) is ${shape}. Its ${hl} ${b.c920_extreme} is ${dir} the previous 2 days' ${hl} ${b.lvl2}.`;
       let h = `<span class="lv-chip rule" title="${escapeHtml(ruleTip)}">R1-R3 &#10003;</span>`;
       if (b.state === "target") h += `<span class="lv-chip target" title="${sell ? "Low" : "High"} reached the 1:${CFG ? CFG.target_r : 2} target ${b.target} at ${b.exit_hm}">Target &#10003; ${b.exit_hm}</span>`;
       else if (b.state === "stopped") h += `<span class="lv-chip stopped" title="A 5-min candle closed ${sell ? "above" : "below"} the 2nd candle's ${stopHl} (${b.stop}) at ${b.exit_hm}">Stopped ${b.exit_hm}</span>`;
-      else if (b.state === "entry") h += `<span class="lv-chip bo" title="The ${b.entry_hm} candle (3rd = 09:25, 4th = 09:30) traded ${dir} the 2nd candle's ${hl} (${b.trigger}). Entry ${b.entry}, stop ${b.stop} (2nd candle ${stopHl} - counts only on a 5-min close ${sell ? "above" : "below"} it), target ${b.target}.">R4 Entry ${sell ? "&#9660;" : "&#9650;"} ${b.entry_hm}</span>`;
-      else h += `<span class="lv-chip wait" title="Waiting for the 3rd (09:25) or 4th (09:30) candle to trade ${dir} the 2nd candle's ${hl} ${b.trigger} (and 1st-candle volume at least ${CFG ? CFG.vol_x : 1}x).">Wait ${sell ? "&lt;" : "&gt;"} ${b.trigger}</span>`;
-      if (b.vol_x !== null && b.vol_x !== undefined) h += `<span class="lv-chip ${b.vol_ok ? "rule" : "wait"}" title="9:15 volume vs its 10-session average (R4 needs ${CFG ? CFG.vol_x : 1}x)">${b.vol_ok ? "&#10003; " : ""}Vol ${b.vol_x}&times;</span>`;
-      else h += `<span class="lv-chip" title="9:15 volume reading is still loading">vol ...</span>`;
+      else if (b.state === "entry") h += `<span class="lv-chip bo" title="The ${b.entry_hm} candle (3rd = 09:25, 4th = 09:30, 5th = 09:35) traded ${dir} ${trigTxt} (${b.trigger}). Entry ${b.entry}, stop ${b.stop} (2nd candle ${stopHl} - counts only on a 5-min close ${sell ? "above" : "below"} it), target ${b.target}.">R4 Entry ${sell ? "&#9660;" : "&#9650;"} ${b.entry_hm}</span>`;
+      else h += `<span class="lv-chip wait" title="Waiting for the 3rd (09:25), 4th (09:30) or 5th (09:35) candle to trade ${dir} ${trigTxt} (${b.trigger})${CFG && CFG.vol_ema ? " with every candle so far above its 20-EMA volume" : ""}.">Wait ${sell ? "&lt;" : "&gt;"} ${b.trigger}</span>`;
+      if (CFG && CFG.vol_ema) {
+        if (b.ema_ok === true) h += `<span class="lv-chip rule" title="${escapeHtml(b.ema_note || "")}">&#10003; Vol &gt; EMA20</span>`;
+        else if (b.ema_ok === false) h += `<span class="lv-chip wait" title="${escapeHtml(b.ema_note || "")}">Vol &lt; EMA20</span>`;
+        else h += `<span class="lv-chip" title="${escapeHtml(b.ema_note || "")}">EMA20 ...</span>`;
+      } else if (b.vol_x !== null && b.vol_x !== undefined) h += `<span class="lv-chip" title="9:15 volume vs its 10-session average (information only - not a rule)">Vol ${b.vol_x}&times;</span>`;
       return h;
     }
 
@@ -938,12 +943,13 @@
       if (!c) return;
       CFG = c;
       const set = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v; };
-      set("sMinGain", c.min_gain); set("sTight", c.tight_x); set("sVol", c.vol_x); set("sTarget", c.target_r);
+      set("sMinGain", c.min_gain); set("sTight", c.tight_x); set("sTarget", c.target_r);
+      const ve = document.getElementById("sVolEma"); if (ve) ve.checked = !!c.vol_ema;
     }
 
     async function saveCfg() {
       const body = { min_gain: document.getElementById("sMinGain").value, tight_x: document.getElementById("sTight").value,
-        vol_x: document.getElementById("sVol").value, target_r: document.getElementById("sTarget").value };
+        vol_ema: document.getElementById("sVolEma").checked ? 1 : 0, target_r: document.getElementById("sTarget").value };
       const res = await fetch("/api/bs920/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
       if (!res.ok) alert((await res.json()).message || "Could not save");
       refreshBS(true);
@@ -971,12 +977,12 @@
         if (d.auto_note) parts.push(d.auto_note);
         ["Buy", "Sell"].forEach(sd => {
           const g = (d.sides || {})[sd];
-          if (g && g.expired && g.expired.length) parts.push(`${sd}: no entry (3rd/4th candle did not break the 2nd candle's ${sd === "Buy" ? "high" : "low"}, or the 3rd closed beyond its ${sd === "Buy" ? "low" : "high"}): ` + g.expired.join(", ") + ".");
+          if (g && g.expired && g.expired.length) parts.push(`${sd}: no entry (3rd/4th/5th candle did not break the ${sd === "Buy" ? "higher of the 1st/2nd candle highs" : "lower of the 1st/2nd candle lows"}, or a candle closed beyond the 2nd candle's ${sd === "Buy" ? "low" : "high"}): ` + g.expired.join(", ") + ".");
         });
         if (!d.waiting && d.scanned < d.total) parts.push(`Scanning the first candles: ${d.scanned} of ${d.total} stocks done.`);
         noteEl.style.display = parts.length ? "block" : "none";
         noteEl.textContent = parts.join(" ");
-        document.getElementById("lvSub").innerHTML = `1st candle 9:15 &middot; 2nd 9:20 &middot; entry on the 3rd (9:25) or 4th (9:30) candle &middot; R1 &plusmn;${d.cfg.min_gain}% close &middot; R2 beyond the 2-day high (Buy) / low (Sell) &middot; R3 2nd candle ${d.cfg.tight_x}&times; tighter &middot; R4 breaks the 2nd candle's high (Buy) / low (Sell), volume &ge; ${d.cfg.vol_x}&times; &middot; ${d.as_of ? "as of " + escapeHtml(d.as_of) + " &middot; " : ""}refreshes every 10s`;
+        document.getElementById("lvSub").innerHTML = `1st candle 9:15 &middot; 2nd 9:20 &middot; entry on the 3rd (9:25), 4th (9:30) or 5th (9:35) candle &middot; R1 &plusmn;${d.cfg.min_gain}% close &middot; R2 2nd candle ${d.cfg.tight_x}&times; tighter or an inside bar &middot; R3 2nd candle high above the 2-day high (Buy) / low below the 2-day low (Sell) &middot; R4 breaks the higher of the 1st/2nd candle highs (Buy) / lower of the lows (Sell)${d.cfg.vol_ema ? ", every candle up to entry above its 20-EMA volume" : ""} &middot; ${d.as_of ? "as of " + escapeHtml(d.as_of) + " &middot; " : ""}refreshes every 10s`;
         const cnt = sd => { const g = (d.sides || {})[sd] || {}; return (g.entries || []).length + (g.watching || []).length; };
         document.getElementById("sideBuy").textContent = `Buy (${cnt("Buy")})`;
         document.getElementById("sideSell").textContent = `Sell (${cnt("Sell")})`;
@@ -988,7 +994,7 @@
     function renderBS(d) {
       const g = ((d.sides || {})[SIDE]) || { entries: [], watching: [] };
       const hl = SIDE === "Buy" ? "high" : "low";
-      document.getElementById("alertsContainer").innerHTML = `<div class="categories-row">${columnHTML("Entry (R1-R4 done)", SIDE === "Buy" ? "buy" : "sell", g.entries || [], `3rd/4th candle broke the 2nd ${hl}, with volume`)}${columnHTML("Watching (R1-R3 done)", "wait", g.watching || [], "waiting for the 3rd/4th candle to break the 2nd " + hl + " / volume")}</div>`;
+      document.getElementById("alertsContainer").innerHTML = `<div class="categories-row">${columnHTML("Entry (R1-R4 done)", SIDE === "Buy" ? "buy" : "sell", g.entries || [], `3rd/4th/5th candle broke the 1st/2nd candle ${hl}${CFG && CFG.vol_ema ? ", volume above the 20-EMA" : ""}`)}${columnHTML("Watching (R1-R3 done)", "wait", g.watching || [], "waiting for the 3rd/4th/5th candle to break the 1st/2nd candle " + hl + (CFG && CFG.vol_ema ? " / volume above the 20-EMA" : ""))}</div>`;
     }
 
     async function enterBS(symbol, price, side) {
@@ -1038,7 +1044,7 @@
       try {
         const d = await (await fetch("/api/bs920/backtest/result")).json();
         if (d.eod && document.activeElement.id !== "btEod") document.getElementById("btEod").value = d.eod;
-        if (d.status === "ok" && (d.rule === "third4" || d.rule === "third4s")) { BT = d; renderBT(); }
+        if (d.status === "ok" && d.rule === "third5") { BT = d; renderBT(); }
         else if (d.status === "ok") document.getElementById("btOut").textContent = "The saved result used an older entry rule. Run the backtest again.";
         else document.getElementById("btOut").textContent = "No backtest run yet.";
       } catch (e) { console.error(e); }
@@ -1080,47 +1086,42 @@
                tgt: rows.filter(r => r.reason === "TARGET").length, stp: rows.filter(r => r.reason === "STOP").length, eod: rows.filter(r => r.reason === "EOD").length,
                avgpct: sum(rows.map(r => r.pct)) / n };
     }
-    function btHasEma() { return !!(BT && BT.fields && BT.fields.indexOf("e1") >= 0); }
-    function btRows(minGain, tight, vol, cutoff, ema) {
-      if (ema === undefined) ema = btHasEma() ? parseInt(document.getElementById("btEma").value || "0", 10) : 0;
+    function btHasEma() { return !!(BT && BT.fields && BT.fields.indexOf("ea") >= 0); }
+    function btRows(minGain, tight, cutoff, ema) {
       const sideSel = (document.getElementById("btSide") || { value: "B" }).value;
       return BT.rows.map(a => { const o = {}; BT.fields.forEach((f, i) => o[f] = a[i]); o.side = o.side || "B"; return o; })
-        .filter(r => (sideSel === "BS" || r.side === sideSel) && r.gain >= minGain && r.tight_x >= tight && r.entry_hm <= cutoff && (vol <= 0 || (r.vol_x !== null && r.vol_x >= vol))
-          && (ema < 2 || (r.e1 === 1 && r.e2 === 1)) && (ema < 3 || r.e3 === 1));
+        .filter(r => (sideSel === "BS" || r.side === sideSel) && r.gain >= minGain && (r.tight_x >= tight || r.ins === 1) && r.entry_hm <= cutoff
+          && (!ema || r.ea === 1));
     }
     function renderBT() {
       const out = document.getElementById("btOut");
       if (!BT) return;
-      const cfg = CFG || { min_gain: 1, tight_x: 2.5, vol_x: 1, target_r: 2 };
+      const cfg = CFG || { min_gain: 1, tight_x: 2.5, vol_ema: false, target_r: 2 };
       const cutoff = "23:59";
-      const s = btStats(btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff));
+      const ema = cfg.vol_ema ? 1 : 0;
+      const s = btStats(btRows(cfg.min_gain, cfg.tight_x, cutoff, ema));
       let h = `<div style="color:var(--muted); margin-bottom:6px;">Saved run ${escapeHtml(BT.ran_at)} &middot; ${escapeHtml(BT.start)} to ${escapeHtml(BT.end)} (${BT.days} trading days) &middot; ${BT.symbols} stocks${BT.errors ? ", " + BT.errors + " failed" : ""} &middot; exit ${escapeHtml(BT.eod)} &middot; target ${BT.target_r}R</div>`;
-      h += `<div style="margin-bottom:8px;"><b>With the current rules</b> (R1 &ge; ${cfg.min_gain}%, R3 &ge; ${cfg.tight_x}&times;, R4 vol &ge; ${cfg.vol_x}&times;): `;
+      h += `<div style="margin-bottom:8px;"><b>With the current rules</b> (R1 &ge; ${cfg.min_gain}%, R2 tight &ge; ${cfg.tight_x}&times; or inside bar, 20-EMA volume ${ema ? "on" : "off"}): `;
       h += s.n ? `<b>${s.n}</b> trades &middot; win <b>${s.win.toFixed(0)}%</b> &middot; avg <b class="${s.avg >= 0 ? "pos" : "neg"}">${s.avg.toFixed(2)}R</b> &middot; total <b class="${s.tot >= 0 ? "pos" : "neg"}">${s.tot.toFixed(1)}R</b> &middot; profit factor <b>${s.pf === null ? "-" : s.pf.toFixed(2)}</b> &middot; max drawdown <b>${s.dd.toFixed(1)}R</b> &middot; avg ${s.avgpct.toFixed(2)}% on the stock &middot; target ${s.tgt} / stop ${s.stp} / exit-time ${s.eod}` : "no trades";
       h += `</div>`;
-      if (btHasEma()) {
-        const lab = [[0, "No EMA check"], [2, "1st + 2nd candle volume above 20-EMA"], [3, "1st + 2nd + entry candle above 20-EMA"]];
-        h += `<div style="margin-bottom:4px; color:var(--muted);">20-EMA volume check, at the current R1/R3/R4 settings:</div><table class="bs-tbl auto"><tbody>` +
-          lab.map(([m, name]) => { const g = btStats(btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff, m));
-            return `<tr><td><b>${name}</b></td><td>${g.n ? `${g.n} trades &middot; ${g.win.toFixed(0)}% win &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> avg &middot; ${g.tot.toFixed(1)}R total` : "-"}</td></tr>`; }).join("") + `</tbody></table>`;
-      } else {
-        h += `<div style="color:var(--gold); margin-bottom:8px;">This saved run has no 20-EMA volume data - run the backtest again to enable the 20-EMA volume check.</div>`;
+      if (!btHasEma()) {
+        h += `<div style="color:var(--gold); margin-bottom:8px;">This saved run has no 20-EMA volume data - run the backtest again.</div>`;
       }
-      const vols = [0, 1, 1.5, 2], tights = [1.5, 2, 2.5, 3];
-      h += `<div style="margin-bottom:4px; color:var(--muted);">Grid (trades &middot; win% &middot; avg R) at R1 &ge; ${cfg.min_gain}%. Rows = R4 volume, columns = R3 tight:</div>`;
-      h += `<table class="bs-tbl auto"><thead><tr><th>9:15 vol / tight</th>${tights.map(t => `<th class="num">&ge; ${t}&times;</th>`).join("")}</tr></thead><tbody>`;
-      vols.forEach(v => {
-        h += `<tr><td><b>${v === 0 ? "no volume filter" : "&ge; " + v + "&times;"}</b></td>`;
+      const emas = [[0, "no volume condition"], [1, "all candles up to entry above 20-EMA"]], tights = [1.5, 2, 2.5, 3];
+      h += `<div style="margin-bottom:4px; color:var(--muted);">Grid (trades &middot; win% &middot; avg R) at R1 &ge; ${cfg.min_gain}%. Rows = R4 volume rule, columns = R2 tight (an inside bar always passes):</div>`;
+      h += `<table class="bs-tbl auto"><thead><tr><th>volume / tight</th>${tights.map(t => `<th class="num">&ge; ${t}&times;</th>`).join("")}</tr></thead><tbody>`;
+      emas.forEach(([m, name]) => {
+        h += `<tr><td><b>${name}</b></td>`;
         tights.forEach(t => {
-          const g = btStats(btRows(cfg.min_gain, t, v, cutoff));
+          const g = btStats(btRows(cfg.min_gain, t, cutoff, m));
           h += `<td class="num">${g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b>` : "-"}</td>`;
         });
         h += `</tr>`;
       });
       h += `</tbody></table>`;
-      const rows = btRows(cfg.min_gain, cfg.tight_x, cfg.vol_x, cutoff).slice().reverse().slice(0, 300);
-      h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">Tight</th><th class="num">9:15 vol</th><th title="1st / 2nd / entry candle volume above 20-EMA">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
-        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;</td><td class="num">${r.vol_x === null ? "-" : r.vol_x + "&times;"}</td><td>${r.e1 === undefined ? "-" : (r.e1 ? "&#10003;" : "&middot;") + (r.e2 ? "&#10003;" : "&middot;") + (r.e3 ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
+      const rows = btRows(cfg.min_gain, cfg.tight_x, cutoff, ema).slice().reverse().slice(0, 300);
+      h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">2nd candle</th><th title="every candle from 09:15 to the entry candle above its 20-EMA volume">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
+        rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;${r.ins ? " &middot; inside" : ""}</td><td>${r.ea === undefined ? "-" : (r.ea ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
       out.innerHTML = h;
     }
 
