@@ -12482,27 +12482,28 @@ def api_lowvol():
 
 # ---------------------------------------------------------------------------
 # 9:20 BUY setup tab (page: /bs920). Candle numbering for this setup (5-min candles):
-#   FIRST candle  = 09:15-09:20     SECOND candle = 09:20-09:25     THIRD candle = 09:25-09:30 (entry candle)
-#   FOURTH candle = 09:30-09:35 (the last candle that may still give the entry)
-# Rules:
-#   R1  the FIRST candle CLOSES >= +1% above the previous day's close
-#   R2  the FIRST and the SECOND candle both CLOSE above the highest high of the previous 2 trading days
-#   R3  the SECOND candle is TIGHT: its high-low range is <= 1/2.5 of the FIRST candle's range
-#   R4  the THIRD candle (09:25) or, at the latest, the FOURTH candle (09:30-09:35) trades above the SECOND candle's HIGH
-#       (= entry) AND the first-candle volume is >= 1x its 10-session avg (the "9:15 vol" badge). Entry window = those two
-#       candles only: if neither breaks the second candle's high, or the third candle already CLOSED below the second
-#       candle's low, there is no trade that day (the setup "expires").
-# Stop = the SECOND candle's LOW - it only counts when a 5-min candle CLOSES below it (never on a touch).
-# SELL side = the exact mirror: R1 first candle closes >= 1% BELOW the previous close; R2 first and second candle close BELOW the
-# previous 2 days' LOW; R3 same tight second candle; R4 the third/fourth candle trades BELOW the second candle's LOW (entry, at that
-# low or the open if it gaps below) with the same volume check; stop = the SECOND candle's HIGH, only on a 5-min CLOSE above it;
-# target = entry - 2 x (stop - entry). Target = entry + 2 x (entry - stop) (1:2).
+#   1st candle = 09:15-09:20   2nd = 09:20-09:25   3rd = 09:25-09:30   4th = 09:30-09:35   5th = 09:35-09:40
+# Rules (BUY):
+#   R1  the 1st candle CLOSES >= +1% above the previous day's close (so it also closes above that close)
+#   R2  the 2nd candle is TIGHT (its range <= 1/tight_x of the 1st candle's range, default 2.5x) OR it is an INSIDE BAR
+#       (2nd high <= 1st high and 2nd low >= 1st low) - either one is enough
+#   R3  the 2nd candle's HIGH is above the highest high of the previous 2 trading days
+#   R4  the 3rd, 4th or 5th candle trades above the HIGHER of the 1st and 2nd candle highs (= entry; a gap through it fills at the
+#       open). OPTIONAL volume condition (switch on the page, default OFF): every candle from the 1st up to the entry candle must have
+#       volume above its 20-EMA of 5-min volume. If no candle of the window breaks the trigger, or one of them already CLOSED
+#       below the 2nd candle's low, there is no trade that day (the setup "expires").
+#   R5  stop = the 2nd candle's LOW - it only counts when a 5-min candle CLOSES below it (never on a touch).
+# SELL side = the exact mirror: R1 first candle closes >= 1% BELOW the previous close; R2 same tight / inside-bar 2nd candle;
+# R3 the 2nd candle's LOW is below the previous 2 days' LOW; R4 the 3rd/4th/5th candle trades BELOW the LOWER of the 1st and 2nd candle
+# lows (entry; the open if it gaps below) with the same optional volume check; stop = the 2nd candle's HIGH, only on a 5-min CLOSE above it.
+# Target = entry +/- target_r x (distance to the stop), 1:2 by default.
 # Rows carry every badge the Dashboard shows (they go through the same _attach_* functions). Read-only except the
 # Enter button, which uses the same entry path as the Low Volume tab's Enter (stop = second candle's low).
 # ---------------------------------------------------------------------------
-BS920_DEFAULTS = {"min_gain": 1.0, "tight_x": 2.5, "vol_x": 1.0, "target_r": 2.0}
+BS920_DEFAULTS = {"min_gain": 1.0, "tight_x": 2.5, "vol_ema": 0.0, "target_r": 2.0}   # vol_ema: 1 = require volume above the 20-EMA (optional rule)
 _bs920_first: dict = {}        # (date, symbol) -> {"c915": candle, "c920": candle} | None   (immutable once 09:20 closed)
 _bs920_daily: dict = {}        # (date, symbol) -> highest high of the previous 2 trading days | None
+_bs920_seed: dict = {}         # (date, symbol) -> 20-EMA of the 5-min volume at the end of the previous session | None (immutable for the day)
 _bs920_busy = False
 _bs920_lock = threading.Lock()
 
@@ -12514,6 +12515,7 @@ def _bs920_cfg() -> dict:
             cfg[k] = float(get_setting(f"bs920_{k}", "") or d)
         except (TypeError, ValueError):
             cfg[k] = d
+    cfg["vol_ema"] = bool(cfg["vol_ema"])
     return cfg
 
 
@@ -12562,6 +12564,25 @@ def _bs920_worker(symbols: list, token: str, today: str, prev_closes: dict, cfg:
             except Exception as e:
                 print(f"[bs920] {sym}: daily failed: {type(e).__name__}: {e}", flush=True)
             time.sleep(0.12)
+        if cfg.get("vol_ema"):
+            # Stage 3 (only with the optional 20-EMA volume rule on): the 20-EMA of the 5-min volume at the end of the previous session,
+            # for the stocks that already passed R1-R3 on either side. Today's EMA values continue from this seed.
+            frm = (day - timedelta(days=10)).strftime("%Y-%m-%d")
+            for sym in symbols:
+                pc = prev_closes.get(sym)
+                if (today, sym) in _bs920_seed or not pc or not any(_bs920_eval(sym, today, pc, cfg, sd) for sd in ("Buy", "Sell")):
+                    continue
+                try:
+                    e = None
+                    for c in _bs920_bt_range(get_instrument_key(sym), token, "minutes/5", frm, to_d):
+                        if str(c[0])[:10] >= today:
+                            continue
+                        v = float(c[5] or 0)
+                        e = v if e is None else e + (v - e) * (2.0 / 21.0)
+                    _bs920_seed[(today, sym)] = e
+                except Exception as ex:
+                    print(f"[bs920] {sym}: volume EMA history failed: {type(ex).__name__}: {ex}", flush=True)
+                time.sleep(0.12)
     except Exception as e:
         print(f"[bs920] worker: {type(e).__name__}: {e}", flush=True)
     finally:
@@ -12571,8 +12592,11 @@ def _bs920_worker(symbols: list, token: str, today: str, prev_closes: dict, cfg:
 
 def _bs920_eval(sym: str, today: str, pc: float, cfg: dict, side: str = "Buy") -> dict | None:
     """R1-R3 for one stock and one side from the cached first candles + previous-2-day high/low. None = failed an early rule / no data.
-    Buy: first candle closes up >= min_gain, first AND second close above the 2-day high, trigger = second high, stop = second low.
-    Sell (mirror): closes down >= min_gain, both close below the 2-day LOW, trigger = second LOW, stop = second HIGH."""
+    Buy: R1 first candle closes up >= min_gain vs the previous close; R2 second candle tight (range <= 1/tight_x of the first) OR an
+    inside bar of the first; R3 second candle HIGH above the previous 2 days' high. Trigger = higher of the first and second candle
+    highs, stop = second low.
+    Sell (mirror): closes down >= min_gain; same R2; second candle LOW below the previous 2 days' low; trigger = LOWER of the first and
+    second candle lows, stop = second HIGH."""
     f = _bs920_first.get((today, sym))
     lv = _bs920_daily.get((today, sym))
     if not f or not pc or not lv:
@@ -12582,20 +12606,43 @@ def _bs920_eval(sym: str, today: str, pc: float, cfg: dict, side: str = "Buy") -
     chg = (c1["c"] - pc) / pc * 100.0                          # signed move of the first candle's close vs yesterday
     lvl = lv["hi2"] if buy else lv["lo2"]
     r1 = (chg >= cfg["min_gain"]) if buy else (-chg >= cfg["min_gain"])
-    r2 = (c1["c"] > lvl and c2["c"] > lvl) if buy else (c1["c"] < lvl and c2["c"] < lvl)
+    r3 = (c2["h"] > lvl) if buy else (c2["l"] < lvl)
     rng1, rng2 = c1["h"] - c1["l"], c2["h"] - c2["l"]
     ratio = (rng1 / rng2) if rng2 > 0 else 99.0
-    r3 = rng1 > 0 and ratio >= cfg["tight_x"]
-    if not (r1 and r2 and r3):
+    tight_ok = rng1 > 0 and ratio >= cfg["tight_x"]
+    inside = c2["h"] <= c1["h"] and c2["l"] >= c1["l"]
+    if not (r1 and r3 and (tight_ok or inside)):
         return None
+    trig = max(c1["h"], c2["h"]) if buy else min(c1["l"], c2["l"])
     return {"side": side, "gain_915": round(chg, 2), "lvl2": round(lvl, 2), "tight_x": round(min(ratio, 99.0), 1),
-            "trigger": round(c2["h"] if buy else c2["l"], 2), "stop": round(c2["l"] if buy else c2["h"], 2),
-            "c915_close": round(c1["c"], 2), "c920_close": round(c2["c"], 2)}
+            "tight_ok": bool(tight_ok), "inside": bool(inside),
+            "trigger": round(trig, 2), "stop": round(c2["l"] if buy else c2["h"], 2),
+            "c915_close": round(c1["c"], 2), "c920_close": round(c2["c"], 2),
+            "c920_extreme": round(c2["h"] if buy else c2["l"], 2)}
+
+
+def _bs920_vol_check(closed: list, seed, upto: str | None = None) -> dict:
+    """The optional 20-EMA volume rule: every closed 5-min candle from 09:15 up to `upto` (the entry candle; None = all closed
+    candles so far) must have volume ABOVE its 20-EMA of 5-min volume (the EMA continues from `seed`, the previous session's last
+    value, and includes the candle itself - the same series the backtest uses). ok = True / False / None (history not loaded yet)."""
+    if seed is None:
+        return {"ok": None, "note": "20-EMA volume history is still loading"}
+    cs = sorted((c for c in (closed or []) if upto is None or c["hm"] <= upto), key=lambda c: c["hm"])
+    if not cs or cs[0]["hm"] != "09:15":
+        return {"ok": None, "note": "first candle volume is not loaded yet"}
+    e, n = seed, 0
+    for c in cs:
+        e = e + (c["v"] - e) * (2.0 / 21.0)
+        n += 1
+        if not c["v"] > e:
+            return {"ok": False, "n": n, "note": f"{c['hm']} volume {int(c['v'])} is not above its 20-EMA {int(e)}"}
+    return {"ok": True, "n": n, "note": f"all {n} candle(s) so far are above the 20-EMA"}
 
 
 def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
-    """Entry window = the THIRD (09:25) and FOURTH (09:30) candle. The first of them to trade through the trigger (above the
-    SECOND candle's high for Buy, below its low for Sell) gives the entry (at the trigger, or at its open if it gapped through).
+    """Entry window = the THIRD (09:25), FOURTH (09:30) and FIFTH (09:35) candle. The first of them to trade through the trigger
+    (above the higher of the 1st/2nd candle highs for Buy, below the lower of their lows for Sell) gives the entry (at the trigger,
+    or at its open if it gapped through).
     'expired' = no trade today: the window is over without a break, or a candle in the window already CLOSED beyond the stop
     (below the second low for Buy, above the second high for Sell) before any break. 'watching' = still possible.
     After an entry: a 5-min CLOSE beyond the stop = stopped (never a touch), a touch of entry +/- 2R = target. Pure function."""
@@ -12603,7 +12650,7 @@ def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
     trig, stop = bs["trigger"], bs["stop"]
     out = {"state": "watching"}
     after = [c for c in (closed or []) if c["hm"] >= "09:25"]
-    window = [c for c in after if c["hm"] in ("09:25", "09:30")]
+    window = [c for c in after if c["hm"] in ("09:25", "09:30", "09:35")]
     k = None
     for j, c in enumerate(window):
         if (c["h"] > trig) if buy else (c["l"] < trig):
@@ -12613,7 +12660,7 @@ def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
             out["state"] = "expired"
             return out
     if k is None:
-        if any(c["hm"] == "09:30" for c in window):            # the fourth candle has closed with no break
+        if any(c["hm"] == "09:35" for c in window):            # the fifth candle has closed with no break
             out["state"] = "expired"
         return out
     c0 = window[k]
@@ -12678,11 +12725,21 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
             bs = _bs920_eval(s, today, prev_closes[s], cfg, side)
             if bs:
                 passed.append((s, side, bs))
+    if cfg["vol_ema"] and any((today, s) not in _bs920_seed for s, _, _ in passed):
+        with _bs920_lock:
+            if not _bs920_busy:
+                _bs920_busy = True
+                threading.Thread(target=_bs920_worker, args=(syms, token, today, prev_closes, cfg), daemon=True, name="bs920").start()
     rows = []
     for s, side, bs in passed:
         closed = _lowvol_closed_candles(s, token, slot, now_min, today)      # cached per 5-min slot (shared with Low Volume)
         st = _bs920_trade_state(closed or [], bs, cfg)
         bs.update(st)
+        if cfg["vol_ema"]:
+            # optional rule: all candles from the 1st up to the entry candle above their 20-EMA (while still watching: all closed candles so far)
+            upto = st.get("entry_hm") if st.get("state") in ("entry", "stopped", "target") else None
+            vc = _bs920_vol_check(closed or [], _bs920_seed.get((today, s)), upto)
+            bs["ema_ok"], bs["ema_note"] = vc["ok"], vc["note"]
         px = (closed[-1]["c"] if closed else bs["c920_close"])
         pc = prev_closes.get(s)
         t_hm = st.get("entry_hm") or "09:25"
@@ -12717,17 +12774,16 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         if bs["state"] == "expired":                  # the window passed without a break (or the stop was already closed through)
             grp["expired"].append(a["symbol"])
             continue
-        fr = (a.get("volume") or {}).get("first_ratio")
-        bs["vol_x"] = fr
-        bs["vol_ok"] = (fr is not None and fr >= cfg["vol_x"])
-        # R4 = the third/fourth candle breaks the second candle's high (Buy) / low (Sell) AND first-candle volume >= vol_x.
-        # A break without the volume stays in "watching".
+        bs["vol_x"] = (a.get("volume") or {}).get("first_ratio")     # information only (9:15 volume vs its 10-session average)
+        bs["vol_ok"] = (not cfg["vol_ema"]) or bs.get("ema_ok") is True
+        # R4 = the 3rd/4th/5th candle breaks the higher of the 1st/2nd highs (Buy) / lower of the lows (Sell) AND, only when the optional
+        # 20-EMA volume rule is on, every candle up to the entry candle has volume above its 20-EMA. A break without the volume stays in "watching".
         if bs["state"] in ("entry", "stopped", "target") and bs["vol_ok"]:
             grp["entries"].append(a)
         else:
             if bs["state"] in ("entry", "stopped", "target"):
-                bs["note"] = (f"Broke the second candle's {'high' if side == 'Buy' else 'low'}, but 09:15 volume is "
-                              + ("not loaded yet" if fr is None else f"only {fr}x (needs {cfg['vol_x']:g}x)"))
+                bs["note"] = (f"Broke the {'higher of the 1st/2nd candle highs' if side == 'Buy' else 'lower of the 1st/2nd candle lows'}, "
+                              f"but the 20-EMA volume rule is not met: {bs.get('ema_note')}")
             grp["watching"].append(a)
     sigs = _bs920_signals_load(today)
     for side in ("Buy", "Sell"):
@@ -12759,6 +12815,9 @@ def api_bs920():
 def api_bs920_settings():
     body = request.get_json(silent=True) or {}
     for k in BS920_DEFAULTS:
+        if k == "vol_ema" and k in body:
+            set_setting("bs920_vol_ema", "1" if str(body[k]).strip().lower() in ("1", "true", "on", "yes") else "0")
+            continue
         if k in body:
             try:
                 v = float(body[k])
@@ -12802,8 +12861,8 @@ def api_bs920_enter():
             price_val = 0.0
     if price_val <= 0:
         return jsonify({"status": "error", "message": "Could not get a price for this stock"}), 400
-    c2 = f["c920"]
-    stop, level = (c2["l"], c2["h"]) if side == "Buy" else (c2["h"], c2["l"])
+    c1, c2 = f["c915"], f["c920"]
+    stop, level = (c2["l"], max(c1["h"], c2["h"])) if side == "Buy" else (c2["h"], min(c1["l"], c2["l"]))
     created, skip_reason = _open_trade_if_free(symbol, side, price_val, alert_name=f"9:20 {side} setup", scan_name=f"9:20 {side}",
                                                lv_info={"stop": round(stop, 2), "level": round(level, 2), "time": "09:20", "target_r": _bs920_cfg()["target_r"]})
     if not created:
@@ -12812,8 +12871,8 @@ def api_bs920_enter():
 
 
 # ---- 9:20 Buy AUTO-ENTRY (OFF by default; switch is on the 9:20 Buy page) ----
-# Takes a stock the moment it passes R1-R3 + the first-candle volume check AND the THIRD candle (09:25-09:30) trades above the
-# second candle's high (entry window = third or fourth candle, 09:25-09:35; after that an unbroken setup expires), through the
+# Takes a stock the moment it passes R1-R3 (+ the optional 20-EMA volume rule) AND the 3rd/4th/5th candle (09:25-09:40) trades above
+# the higher of the 1st/2nd candle highs (entry window = 09:25-09:40; after that an unbroken setup expires), through the
 # same entry path as every other trade (paper or live per the current Setting): stop = second candle's low. One signal per stock per
 # day (no re-entry after a stop), every signal logged taken / skipped with the reason.
 BS920_AUTO_DEFAULTS = {"max_age": 1.0, "max_chase_pct": 0.5}
@@ -12962,18 +13021,19 @@ def api_bs920_auto():
 
 
 # ---- 9:20 Buy BACKTEST (page section on /bs920) ----
-# Replays the four rules (Buy AND the mirrored Sell setup) on past days from Upstox history (5-min + daily candles of today's F&O stocks) and simulates the
-# trade on the STOCK in R multiples (R = entry - stop): entry at the SECOND candle's high when the THIRD (09:25) or FOURTH (09:30) candle trades above it
-# (the open if it gaps above), stop = a 5-min CLOSE below the second candle's low (filled at that close), target = entry + 2R on a touch,
-# otherwise out at the last close before the end-of-day exit time. Stop is checked before target inside a candle (conservative).
-# R4 volume = 09:15 volume / the average 09:15 volume of the previous 10 sessions. Every candidate that passes R1(>=0.5%) + R2
-# and whose third candle breaks the second candle's high is stored WITH its R3 / volume readings, so the page can re-filter by any threshold instantly.
+# Replays the rules (Buy AND the mirrored Sell setup) on past days from Upstox history (5-min + daily candles of today's F&O stocks) and simulates the
+# trade on the STOCK in R multiples (R = entry - stop): entry at the higher of the 1st/2nd candle highs when the 3rd (09:25), 4th (09:30) or 5th (09:35)
+# candle trades above it (the open if it gaps above), stop = a 5-min CLOSE below the second candle's low (filled at that close), target = entry + 2R on a
+# touch, otherwise out at the last close before the end-of-day exit time. Stop is checked before target inside a candle (conservative).
+# R2 = 2nd candle tight (stored as tight_x, re-filtered on the page) OR an inside bar (stored as ins); R3 = 2nd candle high above the previous 2 days' high.
+# Optional volume rule: ea = every candle from 09:15 up to the entry candle has volume above its 20-EMA (1/0). Every candidate that passes R1(>=0.5%) + R3
+# and whose 3rd/4th/5th candle breaks the trigger is stored WITH its R2 / volume readings, so the page can re-filter by any threshold instantly.
 # Not option P&L, and only today's F&O list (stocks that left F&O are missing). Result is kept as one setting (no new table).
 _bs920_bt_job: dict = {"state": "idle"}
 _bs920_bt_lock = threading.Lock()
 BS920_BT_MAX_DAYS = 90
 BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct",
-                   "e1", "e2", "e3", "side", "share"]   # e1/e2/e3 = 1st / 2nd / entry-candle volume above its 20-EMA of volume (1/0); side B = Buy, S = Sell;
+                   "ins", "ea", "side", "share"]   # ins = 2nd candle is an inside bar of the 1st (1/0); ea = all candles from 09:15 to the entry candle above their 20-EMA of volume (1/0); side B = Buy, S = Sell;
                                          # share = where the 1st candle closed in its range, in the trade direction (Buy: close near the high, Sell: near the low), 0-100 %
 
 
@@ -13026,16 +13086,18 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
         vol_x = round(c1["v"] / (sum(vols) / len(vols)), 2) if len(vols) >= 5 and c1["v"] > 0 else None
         after = [c for c in cs if "09:25" <= c["hm"] < eod]
         buy_share = (c1["c"] - c1["l"]) / rng1 * 100.0       # the app's "9:15 buy %" (rng1 > 0 is guaranteed above); sell % = 100 - this
+        inside = int(c2["h"] <= c1["h"] and c2["l"] >= c1["l"])
         for side in ("B", "S"):                              # B = Buy, S = the mirrored Sell setup
             buy = side == "B"
             gain = (c1["c"] - pc) / pc * 100.0 if buy else (pc - c1["c"]) / pc * 100.0       # size of the move in the trade's direction
-            r2 = (c1["c"] > hi2 and c2["c"] > hi2) if buy else (c1["c"] < lo2 and c2["c"] < lo2)
-            if gain < 0.5 or not r2:
+            r3 = (c2["h"] > hi2) if buy else (c2["l"] < lo2)      # R3: the 2nd candle's high (low) beyond the previous 2 days' high (low)
+            if gain < 0.5 or not r3:
                 continue
-            trig, stop = (c2["h"], c2["l"]) if buy else (c2["l"], c2["h"])
+            trig = max(c1["h"], c2["h"]) if buy else min(c1["l"], c2["l"])      # the higher / lower of the 1st and 2nd candle
+            stop = c2["l"] if buy else c2["h"]
             k = None
-            for j, c in enumerate(after[:2]):                # entry window = third (09:25) and fourth (09:30) candle
-                if c["hm"] not in ("09:25", "09:30"):
+            for j, c in enumerate(after[:3]):                # entry window = 3rd (09:25), 4th (09:30) and 5th (09:35) candle
+                if c["hm"] not in ("09:25", "09:30", "09:35"):
                     break
                 if (c["h"] > trig) if buy else (c["l"] < trig):
                     k = j
@@ -13063,10 +13125,10 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
                     exit_px, exit_hm, reason = target, c["hm"], "TARGET"
                     break
             mv = (exit_px - entry) if buy else (entry - exit_px)
+            ea = int(cs[0]["hm"] == "09:15" and all(c["v"] > ema.get((D, c["hm"]), 1e18) for c in cs if c["hm"] <= after[k]["hm"]))
             out.append([D, sym, round(gain, 2), round(tight, 1), vol_x, round(trig, 2), round(stop, 2), round(entry, 2), after[k]["hm"],
                         round(exit_px, 2), exit_hm, reason, round(mv / risk, 2), round(mv / entry * 100.0, 2),
-                        int(c1["v"] > ema.get((D, "09:15"), 1e18)), int(c2["v"] > ema.get((D, "09:20"), 1e18)),
-                        int(after[k]["v"] > ema.get((D, after[k]["hm"]), 1e18)), side,
+                        inside, ea, side,
                         round(buy_share if buy else 100.0 - buy_share, 1)])
     return out
 
@@ -13084,7 +13146,7 @@ def _bs920_bt_worker(token: str, symbols: list, start: str, buf_from: str, to: s
             _bs920_bt_job.update(done=n, candidates=len(rows), last=sym)
         rows.sort(key=lambda r: (r[0], r[8]))
         res = {"ran_at": (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d %H:%M"), "days": days, "start": start, "end": to, "eod": eod,
-               "target_r": target_r, "rule": "third4s", "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
+               "target_r": target_r, "rule": "third5", "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
                "fields": BS920_BT_FIELDS, "rows": rows}
         set_setting("bs920_bt_result", json.dumps(res, separators=(",", ":")))
         _bs920_bt_job["state"] = "done"
