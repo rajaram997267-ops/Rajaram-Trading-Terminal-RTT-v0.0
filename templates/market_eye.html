@@ -6,6 +6,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RTT v0.0 - Market EYE</title>
   <style>
+    .ema-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; }
+    .ema-chip.ok { background: #0a6b3f; }
+    .ema-chip.bad { background: #c62839; }
     :root { --bg:#0b0e14; --panel:#131722; --border:#1e222d; --text:#e6e9f0; --muted:#6b7280; --green:#00c896; --gold:#ffb800; --red:#ff5370; }
     :root[data-theme="light-gray"] { --red:#dc2626; --bg:#e9ebee; --panel:#ffffff; --border:#d0d4da; --text:#1a1d23; --muted:#6b7280; --green:#0e9f6e; --gold:#b45309; }
     :root[data-theme="sky-blue"] { --red:#dc2626; --bg:#eaf4fb; --panel:#ffffff; --border:#bfe0f2; --text:#10222c; --muted:#4a6572; --green:#0e9f6e; --gold:#b45309; }
@@ -128,6 +131,15 @@
     <button id="ibRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
     <span id="ibStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="ibOut"></div>
+
+  <h3>Daily 5 EMA trend check &mdash; did it work? <span class="fam">(backtest)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">For every Buy / Sell alert received so far (Dashboard alerts, Low Volume signals and 9:20 Setup signals): was the <b>alert price on the right side of the daily 5 EMA</b> (Buy above it = uptrend, Sell below it = downtrend), and how did the stock finish from that price. The EMA of each day uses only the closes <b>before</b> that day. <b>Alerts</b> = every alerted stock-day; <b>Trades</b> = your closed paper trades on those stock-days. Limits: results are measured from the alert price to the day's <b>close</b> (not how far the stock ran), and Low Volume / 9:20 signals exist only for the days auto-entry logged them. A row with only a handful of alerts is noise.</div>
+  <div class="ctl">Last <select id="emDays" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>20</option><option selected>60</option><option>120</option><option value="250">250 (all so far)</option></select> trading days
+    &nbsp; Source <select id="emSrc" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">All sources</option><option value="idx">Dashboard alerts</option><option value="lv">Low Volume signals</option><option value="bs">9:20 Setup signals</option></select>
+    &nbsp; Show <select id="emSide" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select>
+    <button id="emRun" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
+    <span id="emStatus" class="mut" style="margin-left:10px;"></span></div>
+  <div id="emOut"></div>
 
   <h3>Change in Open Interest (OI)</h3>
   <div class="sub" style="margin-bottom:8px;">Nearest stock future of each stock that had a Buy or Sell alert on the date. Today = live from Upstox; earlier days = the ~09:26 snapshot logged each morning (it cannot be backfilled, so days before logging started stay empty). Same idea as NSE's OI Spurts page, built from Upstox data because NSE blocks cloud servers.</div>
@@ -458,6 +470,48 @@
     }
     let ibForce = false;
     document.addEventListener("DOMContentLoaded", () => { $("ibRun").onclick = () => { ibForce = false; ibPoll(); }; $("ibSide").onchange = ibRender; });
+
+
+    // ---------- Daily 5 EMA backtest ----------
+    let emLast = null, emTimer = null, emForce = false;
+    const EM_SRC = { idx: "Dashboard", lv: "Low Volume", bs: "9:20 Setup" };
+    function emRender() {
+      if (!emLast) return;
+      const side = $("emSide").value, src = $("emSrc").value;
+      const f = (v, suf) => v == null ? '<span class="mut">-</span>' : v + (suf || "");
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const money = v => v == null ? "-" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString("en-IN");
+      const rows = emLast.groups.map(g => {
+        const a = g[src][side].alerts, t = g[src][side].trades;
+        return '<tr' + (g.key === "with" ? ' style="background:rgba(10,107,63,.10)"' : "") + "><td><b>" + esc(g.label) + "</b></td><td>" + a.n + "</td>" +
+          '<td class="' + cls(a.avg_close_pct) + '">' + f(a.avg_close_pct, "%") + "</td><td>" + f(a.up_pct, "%") + '</td><td class="' + cls(a.avg_day_pct) + '">' + f(a.avg_day_pct, "%") + "</td>" +
+          "<td>" + t.n + "</td><td>" + f(t.win_pct, "%") + '</td><td class="' + cls(t.avg_pnl_pct) + '">' + f(t.avg_pnl_pct, "%") + '</td><td class="' + cls(t.total_pnl) + '">' + money(t.total_pnl) + "</td></tr>";
+      }).join("");
+      const list = (emLast.rows || []).filter(r => (src === "All" || r.src === src) && (side === "All" || r.cat === side));
+      const srt = $("emSort") ? $("emSort").value : "with";
+      const ordered = srt === "new" ? list : list.slice().sort((x, y) => (srt === "with" ? (y.ok - x.ok) : (x.ok - y.ok)) || (y.dir_gap_pct - x.dir_gap_pct));
+      const chip = r => '<span class="ema-chip ' + (r.ok ? "ok" : "bad") + '" title="Alert price ' + r.price + ' vs daily 5 EMA ' + r.ema5 + '. ' + (r.ok ? "With the trend." : "Against the trend.") + '">' + (r.ok ? "&#10003;" : "&#10007;") + " 5EMA " + (r.price > r.ema5 ? "&#9650;" : "&#9660;") + "</span>";
+      const lrows = ordered.slice(0, 150).map(r => "<tr><td>" + r.d + "</td><td><b>" + esc(r.sym) + "</b></td><td>" + r.cat + "</td><td>" + (EM_SRC[r.src] || r.src) + "</td><td>" + r.price + "</td><td>" + r.ema5 + "</td>" +
+        '<td class="' + cls(r.dir_gap_pct) + '">' + f(r.dir_gap_pct, "%") + "</td><td>" + chip(r) + '</td><td class="' + cls(r.close_pct) + '">' + f(r.close_pct, "%") + "</td></tr>").join("");
+      $("emOut").innerHTML = '<div class="wrap"><table><thead><tr><th>Group</th><th>Alerts</th><th>Avg alert price &rarr; close % (in direction)</th><th>Closed in direction</th><th>Avg day % from prev close</th><th>Trades</th><th>Win rate</th><th>Avg P&amp;L %</th><th>Total P&amp;L (&#8377;)</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '<div class="sub" style="margin-top:6px;">Green row = with the daily 5 EMA. If it clearly beats the red-trend row below it on avg % and win rate over a decent number of alerts, the EMA badge is worth using as a filter. ' + (emLast.no_ema ? emLast.no_ema + " alert(s) skipped (no daily history or no price)." : "") + '</div>' +
+        '<h4 style="margin:14px 0 4px;">Latest alerts <span class="mut">(up to 150 shown)</span> &nbsp; <select id="emSort" onchange="emRender()" ' + 'style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;">' +
+        '<option value="with"' + (srt === "with" ? " selected" : "") + '>Sort: with the trend first</option><option value="against"' + (srt === "against" ? " selected" : "") + '>Sort: against the trend first</option><option value="new"' + (srt === "new" ? " selected" : "") + '>Sort: newest first</option></select></h4>' +
+        '<div class="wrap"><table><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th>Source</th><th>Alert price</th><th>Daily 5 EMA</th><th>Distance (in direction)</th><th>Badge</th><th>Alert &rarr; close %</th></tr></thead><tbody>' + (lrows || '<tr><td colspan="9" class="mut">No alerts for this selection.</td></tr>') + "</tbody></table></div>";
+    }
+    async function emPoll() {
+      clearTimeout(emTimer);
+      try {
+        const d = await (await fetch("/api/ema5-backtest?days=" + $("emDays").value + (emForce ? "&refresh=1" : ""))).json();
+        emForce = false;
+        if (d.error) { $("emStatus").textContent = d.error; return; }
+        if (d.state === "running") { $("emStatus").textContent = "Downloading daily candles: " + d.done + " of " + (d.total || "?") + " stocks..."; emTimer = setTimeout(emPoll, 2000); return; }
+        if (d.state === "error") { $("emStatus").textContent = "Failed: " + d.error; return; }
+        emLast = d.result; emRender();
+        $("emStatus").textContent = d.result.days + " day(s), " + d.result.alerts + " alert stock-days, " + d.result.trades + " closed paper trades.";
+      } catch (e) { $("emStatus").textContent = "Could not load the backtest."; }
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("emRun").onclick = () => { emForce = false; emPoll(); }; $("emSide").onchange = emRender; $("emSrc").onchange = emRender; });
 
     // ---------- Gate comparison backtest ----------
     let gbLast = null;

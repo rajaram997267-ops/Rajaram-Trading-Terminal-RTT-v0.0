@@ -205,7 +205,7 @@
 
 <script>
   const COLS = [
-    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["prev_day_ib", "Prev-day inside bar"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
+    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["prev_day_ib", "Prev-day inside bar"], ["ema5_dir_gap", "Daily 5 EMA"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
     ["pct_of_avg_day_volume", "9:15 % of day"], ["first_candle_body_pct", "9:15 body %"], ["gap_open_pct", "Gap %"],
     ["day_volume_ratio", "Day vol"], ["below_20d_high_pct", "Below 20d high %"],
     ["day_high_vs_prev_close_pct", "Day high %"], ["last_close_vs_prev_close_pct", "Last %"],
@@ -254,6 +254,14 @@
         tip += " The day broke it" + (r.ib_vol_ok === 1 ? " with day volume at or above the average daily volume." : " but day volume stayed below the average daily volume.");
       } else if (r.ib_broke === 0) { tip += " Not broken that day."; }
       return '<span style="background:' + col + ';color:#fff;font-size:10px;font-weight:700;padding:1px 7px;border-radius:8px;white-space:nowrap;cursor:help;' + (r.ib_broke === 1 && r.ib_vol_ok !== 1 ? "opacity:.65;" : "") + '" title="' + tip + '">' + txt + '</span>';
+    }
+    if (k === "ema5_dir_gap") {
+      const e = r.daily_ema5;
+      if (!e || e.ok === null || e.ok === undefined) return '<span class="mut">-</span>';
+      const buy = r.category !== "Sell", f2 = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 2 }), above = e.price > e.ema5;
+      const tip = "Daily 5 EMA " + f2(e.ema5) + " (closes up to " + esc(e.date || "") + "). Alert price " + f2(e.price) + " is " + (above ? "ABOVE" : "BELOW") + " it (" + (e.gap_pct > 0 ? "+" : "") + e.gap_pct + "%). " +
+        (e.ok ? (buy ? "Uptrend confirmed for this Buy." : "Downtrend confirmed for this Sell.") : (buy ? "Below the daily 5 EMA - against this Buy." : "Above the daily 5 EMA - against this Sell.")) + " The column sorts by the distance in the alert's direction (+ = with the trend).";
+      return '<span style="background:' + (e.ok ? "#0a6b3f" : "#c62839") + ';color:#fff;font-size:10px;font-weight:700;padding:1px 7px;border-radius:8px;white-space:nowrap;cursor:help;" title="' + tip + '">' + (e.ok ? "&#10003; " : "&#10007; ") + (above ? "&#9650; " : "&#9660; ") + (e.dir_gap_pct > 0 ? "+" : "") + e.dir_gap_pct + '%</span>';
     }
     if (k === "fno_mover") {
       const m = r.fno_info;

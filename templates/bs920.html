@@ -229,6 +229,9 @@
     .ib-chip.brk.up { background: #0a6b3f; border-color: #0a6b3f; }
     .ib-chip.brk.dn { background: #c62839; border-color: #c62839; }
     .ib-chip.brk.weak { opacity: .65; }
+    .ema-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; }
+    .ema-chip.ok { background: #0a6b3f; border: 1px solid #0a6b3f; }
+    .ema-chip.bad { background: #c62839; border: 1px solid #c62839; }
     .sec-chip.neg { color: #ff5370; }
     .row-top .sym {
       font-size: 14px;
@@ -587,6 +590,11 @@
       <div class="sub" id="lvSub">1st candle 9:15 &middot; 2nd 9:20 &middot; entry on the 3rd (9:25), 4th (9:30) or 5th (9:35) candle &middot; R1 +1% close &middot; R2 2nd candle tight or inside bar &middot; R3 2nd high above the 2-day high &middot; R4 breaks the 1st &amp; 2nd candle high &middot; refreshes every 10s</div>
     </div>
     <div class="controls lv-toolbar">
+      <select id="sortSelect" title="Order inside each column. Daily 5 EMA = the alert price vs the daily 5 EMA: with the trend (Buy above / Sell below) first, or against it first. Alerts with no reading yet go last." onchange="SORT_MODE=this.value; if (LASTBS) renderBS(LASTBS);">
+        <option value="status">Sort: default order</option>
+        <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
+        <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
+      </select>
       <label style="font-size:12px;">R1 min % <input type="number" step="0.1" min="0.1" id="sMinGain" style="width:60px;" onchange="saveCfg()"></label>
       <label style="font-size:12px;" title="R2: the 2nd candle (9:20) counts as tight when the 1st candle (9:15) range is at least this many times its range. An inside bar (2nd high/low inside the 1st candle) also passes - either one is enough.">R2 tight &times; <input type="number" step="0.1" min="1" id="sTight" style="width:60px;" onchange="saveCfg()"></label>
       <label style="font-size:12px;" title="Optional R4 volume rule: every candle from the 1st (9:15) up to the entry candle must have volume above its 20-EMA of 5-min volume. Off = no volume condition."><input type="checkbox" id="sVolEma" onchange="saveCfg()"> R4 vol &gt; 20-EMA</label>
@@ -687,6 +695,23 @@
 
     // DAILY inside bar of the previous trading day (blue). Turns green (Buy) / red (Sell) when today's price has broken the
     // inside bar's high (Buy) / low (Sell); "+vol" = day volume is already at or above the average daily volume.
+    // DAILY 5 EMA trend check: green tick = the alert price is WITH the daily 5 EMA (Buy above it = uptrend confirmed,
+    // Sell below it = downtrend confirmed); red cross = against it. Price = the price at the alert.
+    function dailyEmaChipHtml(a) {
+      const d = a && a.daily_ema5;
+      if (!d || d.ok === null || d.ok === undefined) return "";
+      const buy = a.category === "Buy";
+      const fmt = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+      const above = d.price > d.ema5;
+      const day = d.date ? d.date.slice(8, 10) + "-" + d.date.slice(5, 7) : "";
+      const tip = "Daily 5 EMA " + fmt(d.ema5) + " (from closes up to " + day + "). Alert price " + fmt(d.price) + " is " + (above ? "ABOVE" : "BELOW") + " it (" + (d.gap_pct > 0 ? "+" : "") + d.gap_pct + "%). " +
+        (d.ok ? (buy ? "Uptrend confirmed for this Buy." : "Downtrend confirmed for this Sell.") : (buy ? "Price is below the daily 5 EMA - no uptrend, against this Buy." : "Price is above the daily 5 EMA - no downtrend, against this Sell."));
+      return `<span class="ema-chip ${d.ok ? "ok" : "bad"}" title="${escapeHtml(tip)}">${d.ok ? "&#10003;" : "&#10007;"} 5EMA ${above ? "&#9650;" : "&#9660;"}</span>`;
+    }
+    // Sort keys: 1 = with the trend, 0 = against it, null (no reading yet) always last.
+    function emaKey(a) { const d = a && a.daily_ema5; return (d && d.ok !== null && d.ok !== undefined) ? (d.ok ? 1 : 0) : null; }
+    function emaKeyAgainst(a) { const d = a && a.daily_ema5; return (d && d.ok !== null && d.ok !== undefined) ? (d.ok ? 0 : 1) : null; }
+
     function dailyIbChipHtml(a) {
       const d = a && a.daily_ib;
       if (!d || !d.is_ib) return "";
@@ -909,7 +934,7 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${bsBadgeHtml(a)}${secChipHtml(a)}${flowChipHtml(a)}${ibLvChipHtml(a)}${dailyIbChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${r16BadgeHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${bsBadgeHtml(a)}${secChipHtml(a)}${flowChipHtml(a)}${ibLvChipHtml(a)}${dailyIbChipHtml(a)}${dailyEmaChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${r16BadgeHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${bsLineHtml(a)}
@@ -926,7 +951,14 @@
         </div>`;
     }
 
+    let SORT_MODE = "status", LASTBS = null;
+    function sortBsItems(items) {
+      if (SORT_MODE !== "ema5" && SORT_MODE !== "ema5x") return items;
+      const kf = SORT_MODE === "ema5" ? emaKey : emaKeyAgainst;
+      return items.map((a, i) => [a, i]).sort((x, y) => { const kx = kf(x[0]), ky = kf(y[0]); return ((ky === null ? -1 : ky) - (kx === null ? -1 : kx)) || (x[1] - y[1]); }).map(p => p[0]);
+    }
     function columnHTML(title, cls, items, tip) {
+      items = sortBsItems(items);
       return `
         <div class="category-column" data-category="${title}">
           <div class="section-header ${cls}">
@@ -992,6 +1024,7 @@
     }
 
     function renderBS(d) {
+      LASTBS = d;
       const g = ((d.sides || {})[SIDE]) || { entries: [], watching: [] };
       const hl = SIDE === "Buy" ? "high" : "low";
       document.getElementById("alertsContainer").innerHTML = `<div class="categories-row">${columnHTML("Entry (R1-R4 done)", SIDE === "Buy" ? "buy" : "sell", g.entries || [], `3rd/4th/5th candle broke the 1st/2nd candle ${hl}${CFG && CFG.vol_ema ? ", volume above the 20-EMA" : ""}`)}${columnHTML("Watching (R1-R3 done)", "wait", g.watching || [], "waiting for the 3rd/4th/5th candle to break the 1st/2nd candle " + hl + (CFG && CFG.vol_ema ? " / volume above the 20-EMA" : ""))}</div>`;
