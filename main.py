@@ -6102,7 +6102,7 @@ def api_ib_backtest():
 # BACKTEST MARKET-HOURS LOCK. Backtests, research runs and replays download history and crunch numbers on the SAME server
 # that streams live prices and manages open trades, so they can delay ticks and exits. From 09:15 to 16:00 IST on weekdays
 # every endpoint below that STARTS such a run answers HTTP 423 instead - unless the person unlocked backtests for TODAY
-# (the pill at the top right of every page). The unlock is stored with today's IST date, so it lapses by itself at midnight.
+# (the pill at the top middle of every page). The unlock is stored with today's IST date, so it lapses by itself at midnight.
 # Reading finished results (status / result / data endpoints) stays open. A run already in progress when 09:15 arrives is
 # not stopped: start runs before the open. NSE holidays are not known, so the lock also applies on a holiday (unlock it then).
 # ---------------------------------------------------------------------------
@@ -6140,7 +6140,7 @@ def _bt_market_hours_guard():
             unlocked = False                                  # cannot read the setting: stay locked (fail safe)
         if not unlocked:
             return jsonify({"locked": True, "error": "Backtests are locked from 09:15 to 16:00 IST so they cannot slow live prices "
-                            "and open trades. Click the lock pill at the top right of the page to unlock them for today."}), 423
+                            "and open trades. Click the lock pill at the top middle of the page to unlock them for today."}), 423
 
 
 @app.route("/api/backtest-lock", methods=["GET", "POST"])
