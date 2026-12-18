@@ -6099,6 +6099,61 @@ def api_ib_backtest():
     return jsonify(out)
 
 # ---------------------------------------------------------------------------
+# BACKTEST MARKET-HOURS LOCK. Backtests, research runs and replays download history and crunch numbers on the SAME server
+# that streams live prices and manages open trades, so they can delay ticks and exits. From 09:15 to 16:00 IST on weekdays
+# every endpoint below that STARTS such a run answers HTTP 423 instead - unless the person unlocked backtests for TODAY
+# (the pill at the top right of every page). The unlock is stored with today's IST date, so it lapses by itself at midnight.
+# Reading finished results (status / result / data endpoints) stays open. A run already in progress when 09:15 arrives is
+# not stopped: start runs before the open. NSE holidays are not known, so the lock also applies on a holiday (unlock it then).
+# ---------------------------------------------------------------------------
+BT_LOCK_START = (9, 15)
+BT_LOCK_END = (16, 0)
+BT_LOCKED_PATHS = frozenset({
+    "/api/movers-autopsy", "/api/ib-backtest", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
+    "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/bs920/backtest/run",
+    "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
+    "/api/gate-backtest/grid", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
+})
+
+
+def _bt_market_hours(now_ist: datetime | None = None) -> bool:
+    """True Monday-Friday from 09:15 up to (not including) 16:00 IST. Pure function."""
+    n = now_ist or (datetime.utcnow() + IST_OFFSET)
+    return n.weekday() < 5 and BT_LOCK_START <= (n.hour, n.minute) < BT_LOCK_END
+
+
+def _bt_lock_status() -> dict:
+    mh = _bt_market_hours()
+    unlocked = bool(mh and get_setting("backtest_unlock_date") == _ist_today_str())     # the DB is read only during market hours
+    return {"market_hours": mh, "unlocked": unlocked, "locked": mh and not unlocked,
+            "window": "Mon-Fri 09:15-16:00 IST"}
+
+
+@app.before_request
+def _bt_market_hours_guard():
+    if request.path == "/api/movers-autopsy" and not request.args.get("run"):
+        return None                                           # only ?run=1 starts the job; plain calls just read its progress / result
+    if request.path in BT_LOCKED_PATHS and _bt_market_hours():
+        try:
+            unlocked = get_setting("backtest_unlock_date") == _ist_today_str()
+        except Exception:
+            unlocked = False                                  # cannot read the setting: stay locked (fail safe)
+        if not unlocked:
+            return jsonify({"locked": True, "error": "Backtests are locked from 09:15 to 16:00 IST so they cannot slow live prices "
+                            "and open trades. Click the lock pill at the top right of the page to unlock them for today."}), 423
+
+
+@app.route("/api/backtest-lock", methods=["GET", "POST"])
+def api_backtest_lock():
+    """GET -> {market_hours, unlocked, locked, window}. POST {unlock: true|false} unlocks backtests for today only / locks them again."""
+    if request.method == "POST":
+        want = bool((request.get_json(silent=True) or {}).get("unlock"))
+        set_setting("backtest_unlock_date", _ist_today_str() if want else "-")
+    return jsonify(_bt_lock_status())
+
+
+
+# ---------------------------------------------------------------------------
 # DAILY 5-EMA BACKTEST (Market EYE). For every Buy / Sell alert received so far - Dashboard (Chartink) alerts, Low Volume
 # signals and 9:20 Setup signals - was the alert price on the right side of the daily 5 EMA (Buy above, Sell below),
 # and how did the stock finish from the alert price. The EMA of each day uses only the closes BEFORE that day.
