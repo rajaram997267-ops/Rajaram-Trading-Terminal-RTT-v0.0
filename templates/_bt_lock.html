@@ -1,0 +1,39 @@
+{# Backtest lock pill (top right of every page). Locked 09:15-16:00 IST on weekdays; click to unlock for today. The server enforces
+   the lock (HTTP 423) - this only shows the state and turns a refused run into a clear message. #}
+<style>
+  #btLock { position: fixed; top: 6px; right: 12px; z-index: 60; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 6px; border: 1px solid; cursor: pointer; white-space: nowrap; background: var(--panel, #11161f); }
+  #btLock.locked { color: #ff6b7a; border-color: #c62839; }
+  #btLock.warn { color: #ffb347; border-color: #d98a1a; }
+  #btLock.open { color: #00c896; border-color: #1f5f4d; cursor: default; }
+  #btToast { position: fixed; top: 40px; right: 12px; z-index: 70; max-width: 360px; font-size: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid #c62839; background: #2a0f15; color: #ffd0d5; display: none; }
+</style>
+<button id="btLock" type="button" class="open">Backtests</button>
+<div id="btToast"></div>
+<script>
+  (function () {
+    const pill = document.getElementById("btLock"), toast = document.getElementById("btToast");
+    let st = null, toastTimer = null;
+    function show(msg) { toast.textContent = msg; toast.style.display = "block"; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.style.display = "none"; }, 9000); }
+    function paint() {
+      if (!st) return;
+      if (st.locked) { pill.className = "locked"; pill.textContent = "\uD83D\uDD12 Backtests"; pill.title = "Locked " + st.window + " so backtests cannot slow live prices or open trades. Click to unlock for today."; }
+      else if (st.market_hours) { pill.className = "warn"; pill.textContent = "\u26A0 BT unlocked"; pill.title = "Backtests are unlocked for today during market hours. Click to lock them again."; }
+      else { pill.className = "open"; pill.textContent = "Backtests open"; pill.title = "Backtests are open (market closed). They lock automatically " + st.window + "."; }
+    }
+    async function load() { try { st = await (await origFetch("/api/backtest-lock")).json(); paint(); } catch (e) {} }
+    pill.onclick = async () => {
+      if (!st || !st.market_hours) return;
+      const want = st.locked;
+      if (want && !confirm("Unlock backtests for today?\n\nA backtest running during market hours can delay live prices and the exit of open trades. Only do this when you accept that.")) return;
+      try { st = await (await origFetch("/api/backtest-lock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ unlock: want }) })).json(); paint(); } catch (e) { show("Could not change the lock."); }
+    };
+    // Every page: a run refused by the lock (HTTP 423) shows one clear message. The response is passed on unchanged.
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async function () {
+      const r = await origFetch.apply(window, arguments);
+      if (r.status === 423) { show("Backtests are locked from 09:15 to 16:00 IST so they cannot slow live prices and open trades. Click the lock pill (top right) to unlock for today."); load(); }
+      return r;
+    };
+    load(); setInterval(load, 60000);
+  })();
+</script>
