@@ -1,11 +1,11 @@
-{# Backtest lock pill (top right of every page). Locked 09:15-16:00 IST on weekdays; click to unlock for today. The server enforces
+{# Backtest lock pill (top middle of every page). Locked 09:15-16:00 IST on weekdays; click to unlock for today. The server enforces
    the lock (HTTP 423) - this only shows the state and turns a refused run into a clear message. #}
 <style>
-  #btLock { position: fixed; top: 6px; right: 12px; z-index: 60; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 6px; border: 1px solid; cursor: pointer; white-space: nowrap; background: var(--panel, #11161f); }
+  #btLock { position: fixed; top: 6px; left: 50%; transform: translateX(-50%); z-index: 60; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 6px; border: 1px solid; cursor: pointer; white-space: nowrap; background: var(--panel, #11161f); }
   #btLock.locked { color: #ff6b7a; border-color: #c62839; }
   #btLock.warn { color: #ffb347; border-color: #d98a1a; }
   #btLock.open { color: #00c896; border-color: #1f5f4d; cursor: default; }
-  #btToast { position: fixed; top: 40px; right: 12px; z-index: 70; max-width: 360px; font-size: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid #c62839; background: #2a0f15; color: #ffd0d5; display: none; }
+  #btToast { position: fixed; top: 40px; left: 50%; transform: translateX(-50%); z-index: 70; width: max-content; max-width: min(420px, 90vw); font-size: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid #c62839; background: #2a0f15; color: #ffd0d5; display: none; }
 </style>
 <button id="btLock" type="button" class="open">Backtests</button>
 <div id="btToast"></div>
@@ -31,7 +31,7 @@
     const origFetch = window.fetch.bind(window);
     window.fetch = async function () {
       const r = await origFetch.apply(window, arguments);
-      if (r.status === 423) { show("Backtests are locked from 09:15 to 16:00 IST so they cannot slow live prices and open trades. Click the lock pill (top right) to unlock for today."); load(); }
+      if (r.status === 423) { show("Backtests are locked from 09:15 to 16:00 IST so they cannot slow live prices and open trades. Click the lock pill (top middle) to unlock for today."); load(); }
       return r;
     };
     load(); setInterval(load, 60000);
