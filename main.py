@@ -13700,7 +13700,7 @@ def _bs920_bt_trail(cand: list, buckets: dict, buy: bool, entry: float, stop: fl
         if armed:
             s = T15_FIRST_MIN + 15 * ((mins - T15_FIRST_MIN) // 15)
             b, p = buckets.get(s), buckets.get(s - 15)
-            if b and p and b["last"] == mins and mins >= s + 10 and ((b["c"] < p["l"]) if buy else (b["c"] > p["h"])):
+            if b and p and p["last"] >= s - 5 and b["last"] == mins and mins >= s + 10 and ((b["c"] < p["l"]) if buy else (b["c"] > p["h"])):
                 return b["c"], c["hm"], "TRAIL15"
     return cand[-1]["c"], cand[-1]["hm"], "EOD"
 
@@ -15647,7 +15647,7 @@ _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not e
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v6"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v7"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -15787,11 +15787,12 @@ def _ec_book(entry_price, qty, price, when, reason):
             "pnl": round((price - entry_price) * qty, 2), "reason": reason}
 
 
-def _ec_trail15_time(buckets: list, direction: str, entry_ist: datetime, eod: datetime) -> datetime | None:
-    """When the universal 15-minute trail would have fired for this trade (the END of the 15-minute candle that triggered it), else None.
-    buckets = [(5-min bucket start IST, (o, h, l, c))]. 15-minute candles start at 09:15; only a COMPLETE candle (its 09:xx+10 slot present)
-    that closes after entry and by the exit time counts; a Buy fires when its close is below the previous 15-minute candle's low, a Sell
-    when above its high; the day's first candle is never judged. The live rule also waits for a second read (~11 s) - not modelled. Pure function."""
+def _ec_trail15_time(buckets: list, direction: str, entry_ist: datetime, eod: datetime) -> dict | None:
+    """The universal 15-minute trail for one replayed trade: {end, start, close, level, prev_start} of the 15-minute candle that triggered it
+    (end = when the exit is priced), else None. buckets = [(5-min bucket start IST, (o, h, l, c))]. 15-minute candles start at 09:15. Same rules
+    as the live exit: both the candle and the one before it must be COMPLETE (all three 5-minute slots present), the candle must close after
+    entry and by the exit time, a Buy fires when it closes below the previous candle's low and a Sell when above its high, and the day's first
+    candle is never judged. The live rule also waits for a second read (~11 s) - not modelled. Pure function."""
     buy = direction == "Buy"
     b15: dict = {}
     for start, v in buckets:
@@ -15807,13 +15808,14 @@ def _ec_trail15_time(buckets: list, direction: str, entry_ist: datetime, eod: da
     day0 = entry_ist.replace(hour=0, minute=0, second=0, microsecond=0)
     for s in sorted(b15):
         b, p = b15[s], b15.get(s - 15)
-        if p is None or b["last"] < s + 10:
+        if p is None or b["last"] < s + 10 or p["last"] < s - 5:
             continue
         end = day0 + timedelta(minutes=s + 15)
         if end <= entry_ist or end > eod:
             continue
         if (b["c"] < p["l"]) if buy else (b["c"] > p["h"]):
-            return end
+            return {"end": end, "start": day0 + timedelta(minutes=s), "close": b["c"],
+                    "level": p["l"] if buy else p["h"], "prev_start": day0 + timedelta(minutes=s - 15)}
     return None
 
 
@@ -15951,9 +15953,13 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
             out[key] = dict(none)
 
     # ---- Universal 15-minute trail (v6): the stock's 15-min candle closes beyond the previous one; priced at the option.
-    T15 = _ec_trail15_time(buckets, direction, entry_ist, eod)
-    out["TRAIL15"] = (_ec_book(entry_price, qty, price_at(T15), T15, "15-min candle closed beyond the previous 15-min candle") if T15
-                      else hold_to_eod("15-min trail never fired - held to end of day"))
+    T15i = _ec_trail15_time(buckets, direction, entry_ist, eod)
+    T15 = T15i["end"] if T15i else None
+    out["TRAIL15"] = (_ec_book(entry_price, qty, price_at(T15), T15,
+                               f"STOCK 15-min candle {T15i['start']:%H:%M}-{T15i['end']:%H:%M} closed {T15i['close']:g} "
+                               f"{'below' if direction == 'Buy' else 'above'} the previous candle's ({T15i['prev_start']:%H:%M}) "
+                               f"{'low' if direction == 'Buy' else 'high'} {T15i['level']:g}; option priced at {T15:%H:%M}") if T15i
+                      else hold_to_eod("15-min trail never fired between entry and the exit time - held to end of day"))
     out["TRAIL15_STOP"] = with_stop(out["TRAIL15"], T15)
 
     # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
