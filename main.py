@@ -6110,7 +6110,7 @@ BT_LOCK_START = (9, 15)
 BT_LOCK_END = (16, 0)
 BT_LOCKED_PATHS = frozenset({
     "/api/movers-autopsy", "/api/ib-backtest", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
-    "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/bs920/backtest/run",
+    "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/trail15-backtest", "/api/bs920/backtest/run",
     "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
     "/api/gate-backtest/grid", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
 })
@@ -6345,6 +6345,175 @@ def api_ema5_backtest():
         if stale:
             st = _ema5_bt[days] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
             threading.Thread(target=_ema5_bt_worker, args=(days, token), daemon=True, name="ema5-backtest").start()
+        out = {k: v for k, v in st.items() if k not in ("started", "finished")}
+    return jsonify(out)
+
+
+
+# ---------------------------------------------------------------------------
+# 15-MINUTE TRAIL BACKTEST FOR ALL ALERTS (Market EYE). Every Buy / Sell alert received so far - Dashboard (Chartink) alerts,
+# Low Volume signals and 9:20 Setup signals - is entered on the STOCK at its alert price on the 5-minute candle of the alert, then
+# exited three ways: HOLD (no exit rule: out at the exit time), TRAIL (a 15-minute candle closes beyond the previous 15-minute
+# candle's low for a Buy / high for a Sell, on for the whole trade) and HYBRID (the same trail, switched on only after the stock
+# has moved X% in favour). Results are % moves on the stock in the alert's direction, not option P&L, with no costs and no stop.
+# The 9:20 Setup page's own backtest (R multiples with the 2nd-candle stop) stays the place to judge 9:20 trades with their stop.
+# ---------------------------------------------------------------------------
+T15_BT_MODES = (("hold", "Hold to the exit time (no exit rule)"), ("trail", "15-min trail from entry"), ("hyb", "Hybrid: 15-min trail after +{arm}%"))
+T15_BT_SOURCES = (("All", "All sources"), ("idx", "Dashboard alerts"), ("lv", "Low Volume signals"), ("bs", "9:20 Setup signals"))
+
+
+def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: float) -> dict:
+    """days_candles: {symbol: {date: [5-minute candle dicts hm/o/h/l/c]}}; alerts: [{d, sym, cat, src, hm 'HH:MM[:SS]', price}]. Pure function."""
+    items, no_data = [], 0
+    for a in alerts:
+        cs = sorted(days_candles.get(a["sym"], {}).get(a["d"], []), key=lambda c: c["hm"])
+        try:
+            mm = int(a["hm"][:2]) * 60 + int(a["hm"][3:5])
+        except (TypeError, ValueError):
+            continue
+        start = f"{(mm // 5 * 5) // 60:02d}:{(mm // 5 * 5) % 60:02d}"
+        cand = [c for c in cs if start <= c["hm"] < eod_hm]
+        if not cand or a["cat"] not in ("Buy", "Sell") or start < "09:15":
+            no_data += 1
+            continue
+        buy = a["cat"] == "Buy"
+        try:
+            entry = float(a.get("price") or 0)
+        except (TypeError, ValueError):
+            entry = 0.0
+        if entry <= 0:
+            entry = cand[0]["o"]
+        sign = 1.0 if buy else -1.0
+        bk = _bs920_bt_buckets(cs)
+        no_stop = 0.0 if buy else 1e18                                   # these alerts have no stop of their own here: only the trail can exit early
+        def pct(px):
+            return round((px - entry) / entry * 100.0 * sign, 3)
+        tr = _bs920_bt_trail(cand, bk, buy, entry, no_stop, entry * arm_pct / 100.0, False)
+        hy = _bs920_bt_trail(cand, bk, buy, entry, no_stop, entry * arm_pct / 100.0, True) if arm_pct > 0 else tr
+        items.append({"d": a["d"], "sym": a["sym"], "cat": a["cat"], "src": a["src"], "hm": a["hm"][:5], "entry": round(entry, 2),
+                      "hold": pct(cand[-1]["c"]), "trail": pct(tr[0]), "hyb": pct(hy[0]),
+                      "fired_trail": 1 if tr[2] == "TRAIL15" else 0, "fired_hyb": 1 if hy[2] == "TRAIL15" else 0,
+                      "x_trail": tr[1], "x_hyb": hy[1]})
+
+    def agg(rows, key):
+        n = len(rows)
+        if not n:
+            return {"n": 0}
+        v = [r[key] for r in rows]
+        gain, loss = sum(x for x in v if x > 0), -sum(x for x in v if x < 0)
+        out = {"n": n, "win_pct": round(sum(1 for x in v if x > 0) / n * 100, 1), "avg_pct": round(sum(v) / n, 3),
+               "total_pct": round(sum(v), 1), "pf": round(gain / loss, 2) if loss > 0 else None}
+        if key != "hold":
+            out["fired"] = sum(r["fired_" + key] for r in rows)
+            out["beat_pct"] = round(sum(1 for r in rows if r[key] > r["hold"]) / n * 100, 1)       # trades where this exit beat just holding
+        return out
+    table = {}
+    for src, _ in T15_BT_SOURCES:
+        table[src] = {}
+        for side in ("All", "Buy", "Sell"):
+            sel = [r for r in items if (src == "All" or r["src"] == src) and (side == "All" or r["cat"] == side)]
+            table[src][side] = {k: agg(sel, k) for k in ("hold", "trail", "hyb")}
+    latest = sorted(items, key=lambda r: (r["d"], r["hm"]), reverse=True)[:200]
+    return {"table": table, "alerts": len(items), "days": len({r["d"] for r in items}), "no_data": no_data, "arm_pct": arm_pct, "eod": eod_hm, "rows": latest}
+
+
+_t15_bt: dict = {}
+_t15_bt_lock = threading.Lock()
+
+
+def _t15_bt_worker(key: tuple, token: str) -> None:
+    days, arm_pct = key
+    st = _t15_bt[key]
+    try:
+        eod_hm = (get_auto_exit_time() or "15:15")[:5]
+        d = datetime.strptime(_ist_today_str(), "%Y-%m-%d")
+        dates = []
+        while len(dates) < days:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+        dset, lo_d, hi_d = set(dates), min(dates), max(dates)
+        lo_t = (datetime.strptime(lo_d, "%Y-%m-%d") - IST_OFFSET).isoformat()
+        hi_t = (datetime.strptime(hi_d, "%Y-%m-%d") + timedelta(days=1) - IST_OFFSET).isoformat()
+        alerts, seen = [], set()
+        with get_db() as conn:
+            arows = conn.execute("SELECT symbol, trigger_price, scan_name, alert_name, created_at FROM alerts "
+                                 "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC", (lo_t, hi_t)).fetchall()
+            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'lowvol_signals_%' OR key LIKE 'bs920_signals_%'").fetchall()
+        for r in arows:
+            a = dict(r)
+            cat = categorize(a)
+            try:
+                ist = datetime.fromisoformat(a["created_at"]) + IST_OFFSET
+            except (TypeError, ValueError):
+                continue
+            sym, dd = (a.get("symbol") or "").strip().upper(), ist.strftime("%Y-%m-%d")
+            if dd in dset and sym and cat in ("Buy", "Sell") and (dd, sym, cat, "idx") not in seen:
+                seen.add((dd, sym, cat, "idx"))
+                alerts.append({"d": dd, "sym": sym, "cat": cat, "src": "idx", "hm": ist.strftime("%H:%M:%S"), "price": a.get("trigger_price")})
+        for r in srows:
+            k = r["key"] or ""
+            src = "lv" if k.startswith("lowvol_signals_") else "bs"
+            dd = k.split("_signals_", 1)[-1]
+            if dd not in dset:
+                continue
+            try:
+                sigs = json.loads(r["value"] or "{}")
+            except Exception:
+                continue
+            for sg in (sigs.values() if isinstance(sigs, dict) else []):
+                sym, side = (sg.get("symbol") or "").strip().upper(), sg.get("side")
+                if sym and side in ("Buy", "Sell") and sg.get("at") and (dd, sym, side, src) not in seen:
+                    seen.add((dd, sym, side, src))
+                    alerts.append({"d": dd, "sym": sym, "cat": side, "src": src, "hm": sg["at"], "price": sg.get("price")})
+        syms = sorted({a["sym"] for a in alerts})
+        st["total"] = len(syms)
+        first_d = min((a["d"] for a in alerts), default=lo_d)
+        daily: dict = {}
+        for sym in syms:
+            ikey = get_instrument_key(sym)
+            if ikey:
+                bydate: dict = {}
+                cur, d_to = datetime.strptime(first_d, "%Y-%m-%d"), datetime.strptime(hi_d, "%Y-%m-%d")
+                while cur <= d_to:                                   # 5-minute history: windows of at most 28 days
+                    w_to = min(cur + timedelta(days=27), d_to)
+                    try:
+                        for c in _bs920_bt_range(ikey, token, "minutes/5", cur.strftime("%Y-%m-%d"), w_to.strftime("%Y-%m-%d")) or []:
+                            bydate.setdefault(str(c[0])[:10], []).append(_bs920_candle(c))
+                    except Exception:
+                        pass
+                    cur = w_to + timedelta(days=1)
+                    time.sleep(0.12)
+                daily[sym] = bydate
+            st["done"] += 1
+        st["result"] = _trail15_bt_calc(daily, alerts, eod_hm, arm_pct)
+        st["state"] = "done"
+    except Exception as e:
+        st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
+    finally:
+        st["finished"] = time.time()
+
+
+@app.route("/api/trail15-backtest")
+def api_trail15_backtest():
+    """?days=N (5-250, default 60) &arm=X (hybrid arms after +X %, default 0.5) [&refresh=1] -> {state: running|done|error, done, total, result}.
+    The 5-minute candles of every alerted stock are downloaded in a background thread; the page polls until state is done."""
+    try:
+        days = max(5, min(250, int(request.args.get("days", "60"))))
+        arm = max(0.0, min(5.0, float(request.args.get("arm", "0.5"))))
+    except ValueError:
+        days, arm = 60, 0.5
+    token = get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved"}), 400
+    key = (days, round(arm, 2))
+    with _t15_bt_lock:
+        st = _t15_bt.get(key)
+        stale = (st is None or (st["state"] == "running" and time.time() - st["started"] > 3600)
+                 or (st["state"] != "running" and (request.args.get("refresh") or time.time() - (st.get("finished") or 0) > 1800)))
+        if stale:
+            st = _t15_bt[key] = {"state": "running", "done": 0, "total": 0, "started": time.time()}
+            threading.Thread(target=_t15_bt_worker, args=(key, token), daemon=True, name="trail15-backtest").start()
         out = {k: v for k, v in st.items() if k not in ("started", "finished")}
     return jsonify(out)
 
@@ -13492,7 +13661,7 @@ _bs920_bt_job: dict = {"state": "idle"}
 _bs920_bt_lock = threading.Lock()
 BS920_BT_MAX_DAYS = 90
 BS920_BT_FIELDS = ["date", "symbol", "gain", "tight_x", "vol_x", "trigger", "stop", "entry", "entry_hm", "exit", "exit_hm", "reason", "r", "pct",
-                   "ins", "ea", "side", "share", "rng_x", "v2_x", "r_t15", "hm_t15", "r_hyb", "hm_hyb"]   # rng_x / v2_x: see _bs920_bt_stock (effort vs result). ins = 2nd candle is an inside bar of the 1st (1/0); ea = all candles from 09:15 to the entry candle above their 20-EMA of volume (1/0); side B = Buy, S = Sell;
+                   "ins", "ea", "side", "share", "rng_x", "v2_x", "r_t15", "hm_t15", "r_hyb", "hm_hyb", "x_t15", "x_hyb"]   # rng_x / v2_x: see _bs920_bt_stock (effort vs result). ins = 2nd candle is an inside bar of the 1st (1/0); ea = all candles from 09:15 to the entry candle above their 20-EMA of volume (1/0); side B = Buy, S = Sell;
                                          # share = where the 1st candle closed in its range, in the trade direction (Buy: close near the high, Sell: near the low), 0-100 %
 
 
@@ -13636,7 +13805,7 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
             out.append([D, sym, round(gain, 2), round(tight, 1), vol_x, round(trig, 2), round(stop, 2), round(entry, 2), after[k]["hm"],
                         round(exit_px, 2), exit_hm, reason, round(mv / risk, 2), round(mv / entry * 100.0, 2),
                         inside, ea, side,
-                        round(buy_share if buy else 100.0 - buy_share, 1), rng_x, v2_x, _rt, _t[1], _rh, _h[1]])
+                        round(buy_share if buy else 100.0 - buy_share, 1), rng_x, v2_x, _rt, _t[1], _rh, _h[1], 1 if _t[2] == "TRAIL15" else 0, 1 if _h[2] == "TRAIL15" else 0])
     return out
 
 
@@ -15466,6 +15635,9 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               ("VOL_FADE", "Volume leaves Strong"), ("VOL_FADE_STOP", "Volume leaves Strong + -2% stop"),
               ("VOL_FADE2", "Volume not Strong 2 candles"), ("VOL_FADE2_STOP", "Volume not Strong 2 candles + -2% stop"),
               ("VOL_WEAK", "Volume turns Weak (live rule)"),
+              # Added in v6: the universal 15-minute trail (Settings): exit when a 15-min candle of the stock closes below the previous
+              # 15-min candle's low (Buy) / above its high (Sell), priced at the option; plus the same with the -2% stop underneath.
+              ("TRAIL15", "15-min trail (all trades)"), ("TRAIL15_STOP", "15-min trail + -2% stop"),
               # Added in v5: the Inside-bar and Low Volume CANDLE stops (the stop is on the STOCK: a 5-min close beyond the
               # inside bar's / low-volume candle's low (Buy) or high (Sell)), with and without a target of _EC_CANDLE_R x the
               # stock stop distance. They only exist on trades where that candle was there at entry (see _EC_PARTIAL).
@@ -15475,7 +15647,7 @@ _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not e
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v5"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v6"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -15615,6 +15787,36 @@ def _ec_book(entry_price, qty, price, when, reason):
             "pnl": round((price - entry_price) * qty, 2), "reason": reason}
 
 
+def _ec_trail15_time(buckets: list, direction: str, entry_ist: datetime, eod: datetime) -> datetime | None:
+    """When the universal 15-minute trail would have fired for this trade (the END of the 15-minute candle that triggered it), else None.
+    buckets = [(5-min bucket start IST, (o, h, l, c))]. 15-minute candles start at 09:15; only a COMPLETE candle (its 09:xx+10 slot present)
+    that closes after entry and by the exit time counts; a Buy fires when its close is below the previous 15-minute candle's low, a Sell
+    when above its high; the day's first candle is never judged. The live rule also waits for a second read (~11 s) - not modelled. Pure function."""
+    buy = direction == "Buy"
+    b15: dict = {}
+    for start, v in buckets:
+        mins = start.hour * 60 + start.minute
+        if mins < T15_FIRST_MIN:
+            continue
+        s = T15_FIRST_MIN + 15 * ((mins - T15_FIRST_MIN) // 15)
+        b = b15.get(s)
+        if b is None:
+            b15[s] = {"h": v[1], "l": v[2], "c": v[3], "last": mins}
+        else:
+            b["h"], b["l"], b["c"], b["last"] = max(b["h"], v[1]), min(b["l"], v[2]), v[3], mins
+    day0 = entry_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+    for s in sorted(b15):
+        b, p = b15[s], b15.get(s - 15)
+        if p is None or b["last"] < s + 10:
+            continue
+        end = day0 + timedelta(minutes=s + 15)
+        if end <= entry_ist or end > eod:
+            continue
+        if (b["c"] < p["l"]) if buy else (b["c"] > p["h"]):
+            return end
+    return None
+
+
 def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, params: dict) -> dict:
     """Pure calculation (no network, no DB). trade needs: direction, entry_ist,
     entry_price, qty, strike. spot_1m / opt_1m are raw 1-minute candles
@@ -15747,6 +15949,12 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
         none = _ec_book(entry_price, qty, None, None, "no volume baseline for this stock/day")
         for key in ("VOL_FADE", "VOL_FADE_STOP", "VOL_FADE2", "VOL_FADE2_STOP", "VOL_WEAK"):
             out[key] = dict(none)
+
+    # ---- Universal 15-minute trail (v6): the stock's 15-min candle closes beyond the previous one; priced at the option.
+    T15 = _ec_trail15_time(buckets, direction, entry_ist, eod)
+    out["TRAIL15"] = (_ec_book(entry_price, qty, price_at(T15), T15, "15-min candle closed beyond the previous 15-min candle") if T15
+                      else hold_to_eod("15-min trail never fired - held to end of day"))
+    out["TRAIL15_STOP"] = with_stop(out["TRAIL15"], T15)
 
     # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
     out.update(_ec_candle_rules(direction, entry_ist, entry_price, qty, spot_1m, opt_1m, eod))
