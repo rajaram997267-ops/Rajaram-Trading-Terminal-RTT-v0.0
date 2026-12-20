@@ -1162,11 +1162,12 @@
           const rowsX = btRows(cfg.min_gain, cfg.tight_x, LIVE, ema);
           const f3 = g => g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> &middot; <b class="${g.tot >= 0 ? "pos" : "neg"}">${g.tot.toFixed(1)}R</b> &middot; PF ${g.pf === null ? "-" : g.pf.toFixed(2)}` : "-";
           const as = key => btStats(rowsX.map(r => Object.assign({}, r, { r: r[key] })));
-          const early = (hmKey) => rowsX.filter(r => r[hmKey] < BT.eod).length;
+          const hasX = BT.fields.indexOf("x_t15") >= 0;
+          const early = (xKey) => hasX ? rowsX.filter(r => r[xKey] === 1).length : "?";
           h += `<table class="bs-tbl auto"><thead><tr><th>Exit mode</th><th>result</th></tr></thead><tbody>`;
           h += `<tr><td><b>Current</b> <span style="color:var(--muted);">stop = close beyond the 2nd candle, target ${BT.target_r}R, else the exit time</span></td><td class="num">${f3(btStats(rowsX))}</td></tr>`;
-          h += `<tr><td><b>15-min trail</b> <span style="color:var(--muted);">same stop, NO target, exit when a 15-min candle closes beyond the previous one (${early("hm_t15")} of ${rowsX.length} exits came before the exit time)</span></td><td class="num">${f3(as("r_t15"))}</td></tr>`;
-          h += `<tr><td><b>Hybrid</b> <span style="color:var(--muted);">same stop, NO target, 15-min trail switched on only after +1R (${early("hm_hyb")} of ${rowsX.length} exits before the exit time)</span></td><td class="num">${f3(as("r_hyb"))}</td></tr>`;
+          h += `<tr><td><b>15-min trail</b> <span style="color:var(--muted);">same stop, NO target, exit when a 15-min candle closes beyond the previous one (${early("x_t15")} of ${rowsX.length} exits were the 15-min trail itself; the rest hit the stop or ran to the exit time)</span></td><td class="num">${f3(as("r_t15"))}</td></tr>`;
+          h += `<tr><td><b>Hybrid</b> <span style="color:var(--muted);">same stop, NO target, 15-min trail switched on only after +1R (${early("x_hyb")} of ${rowsX.length} exits were the 15-min trail itself)</span></td><td class="num">${f3(as("r_hyb"))}</td></tr>`;
           h += `</tbody></table>`;
         }
       }

@@ -141,6 +141,16 @@
     <span id="emStatus" class="mut" style="margin-left:10px;"></span></div>
   <div id="emOut"></div>
 
+  <h3>15-minute trail exit &mdash; all alerts <span class="fam">(backtest)</span></h3>
+  <div class="sub" style="margin-bottom:8px;">Every Buy / Sell alert received so far (Dashboard alerts, Low Volume signals, 9:20 Setup signals) is entered on the <b>stock</b> at its alert price, then exited three ways: <b>Hold</b> (no exit rule, out at the exit time), <b>15-min trail</b> (a 15-minute candle closes below the previous 15-minute candle's low for a Buy, above its high for a Sell) and <b>Hybrid</b> (the trail switched on only after the stock has moved the chosen % in favour). Results are % moves on the stock in the alert's direction: no costs, no stop, not option P&amp;L. &ldquo;Beat hold&rdquo; = the share of alerts where that exit did better than just holding. The 9:20 Setup page's own backtest (with the 2nd-candle stop, in R) is still the best place to judge 9:20 trades. Rows with fewer than ~30 alerts are noise.</div>
+  <div class="ctl">Last <select id="t15Days" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option>20</option><option selected>60</option><option>120</option><option value="250">250 (all so far)</option></select> trading days
+    &nbsp; Hybrid arms after <input id="t15Arm" type="number" min="0" max="5" step="0.1" value="0.5" style="width:56px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;"> % in favour
+    &nbsp; Source <select id="t15Src" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">All sources</option><option value="idx">Dashboard alerts</option><option value="lv">Low Volume signals</option><option value="bs">9:20 Setup signals</option></select>
+    &nbsp; Show <select id="t15Side" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select>
+    <button id="t15Run" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
+    <span id="t15Status" class="mut" style="margin-left:10px;"></span></div>
+  <div id="t15Out"></div>
+
   <h3>Change in Open Interest (OI)</h3>
   <div class="sub" style="margin-bottom:8px;">Nearest stock future of each stock that had a Buy or Sell alert on the date. Today = live from Upstox; earlier days = the ~09:26 snapshot logged each morning (it cannot be backfilled, so days before logging started stay empty). Same idea as NSE's OI Spurts page, built from Upstox data because NSE blocks cloud servers.</div>
   <div class="wrap"><table><thead><tr>
@@ -512,6 +522,47 @@
       } catch (e) { $("emStatus").textContent = "Could not load the backtest."; }
     }
     document.addEventListener("DOMContentLoaded", () => { $("emRun").onclick = () => { emForce = false; emPoll(); }; $("emSide").onchange = emRender; $("emSrc").onchange = emRender; });
+
+
+    // ---------- 15-minute trail backtest (all alerts) ----------
+    let t15Last = null, t15Timer = null, t15Force = false;
+    function t15Render() {
+      if (!t15Last) return;
+      const side = $("t15Side").value, src = $("t15Src").value, arm = t15Last.arm_pct;
+      const cls = v => v == null ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : "");
+      const f = (v, suf) => v == null ? '<span class="mut">-</span>' : v + (suf || "");
+      const modeRow = (label, g, key) => g.n ?
+        "<tr><td><b>" + label + "</b></td><td>" + g.n + "</td><td>" + f(g.win_pct, "%") + '</td><td class="' + cls(g.avg_pct) + '">' + f(g.avg_pct, "%") + '</td><td class="' + cls(g.total_pct) + '">' + f(g.total_pct, "%") + "</td><td>" + f(g.pf) + "</td><td>" + (key === "hold" ? '<span class="mut">-</span>' : g.fired + " of " + g.n) + "</td><td>" + (key === "hold" ? '<span class="mut">-</span>' : g.beat_pct + "%") + "</td></tr>"
+        : "<tr><td><b>" + label + '</b></td><td colspan="7" class="mut">no alerts</td></tr>';
+      const lab = { hold: "Hold to the exit time (" + t15Last.eod + ")", trail: "15-min trail from entry", hyb: "Hybrid: trail after +" + arm + "%" };
+      const mk = (g) => ["hold", "trail", "hyb"].map(k => modeRow(lab[k], g[k], k)).join("");
+      const head = "<thead><tr><th>Exit</th><th>Alerts</th><th>Win</th><th>Avg % / alert</th><th>Total %</th><th>Profit factor</th><th>Trail exits</th><th>Beat hold</th></tr></thead>";
+      let h = '<div class="wrap"><table>' + head + "<tbody>" + mk(t15Last.table[src][side]) + "</tbody></table></div>";
+      h += '<h4 style="margin:12px 0 4px;">By source <span class="mut">(' + (side === "All" ? "Buy + Sell" : side + " only") + ")</span></h4><div class=\"wrap\"><table>" + head + "<tbody>";
+      [["idx", "Dashboard alerts"], ["lv", "Low Volume signals"], ["bs", "9:20 Setup signals"]].forEach(([s, name]) => {
+        h += '<tr><td colspan="8" style="background:rgba(255,255,255,.04);"><b>' + name + "</b></td></tr>" + mk(t15Last.table[s][side]);
+      });
+      h += "</tbody></table></div>";
+      const rows = (t15Last.rows || []).filter(r => (src === "All" || r.src === src) && (side === "All" || r.cat === side)).slice(0, 100);
+      const SN = { idx: "Dashboard", lv: "Low Volume", bs: "9:20" };
+      h += '<h4 style="margin:12px 0 4px;">Latest alerts <span class="mut">(up to 100 shown; % on the stock in the alert direction)</span></h4><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Stock</th><th>Side</th><th>Source</th><th>Entry</th><th>Hold %</th><th>Trail %</th><th>Trail exit</th><th>Hybrid %</th></tr></thead><tbody>' +
+        (rows.map(r => "<tr><td>" + r.d + "</td><td>" + r.hm + "</td><td><b>" + esc(r.sym) + "</b></td><td>" + r.cat + "</td><td>" + (SN[r.src] || r.src) + "</td><td>" + r.entry + '</td><td class="' + cls(r.hold) + '">' + r.hold + '</td><td class="' + cls(r.trail) + '">' + r.trail + "</td><td>" + (r.fired_trail ? r.x_trail : '<span class="mut">held</span>') + '</td><td class="' + cls(r.hyb) + '">' + r.hyb + "</td></tr>").join("") || '<tr><td colspan="10" class="mut">No alerts for this selection.</td></tr>') + "</tbody></table></div>";
+      $("t15Out").innerHTML = h;
+    }
+    async function t15Poll() {
+      clearTimeout(t15Timer);
+      try {
+        const arm = Math.max(0, Math.min(5, parseFloat($("t15Arm").value) || 0));
+        const d = await (await fetch("/api/trail15-backtest?days=" + $("t15Days").value + "&arm=" + arm + (t15Force ? "&refresh=1" : ""))).json();
+        t15Force = false;
+        if (d.error) { $("t15Status").textContent = d.error; return; }
+        if (d.state === "running") { $("t15Status").textContent = "Downloading 5-minute candles: " + d.done + " of " + (d.total || "?") + " stocks..."; t15Timer = setTimeout(t15Poll, 2500); return; }
+        if (d.state === "error") { $("t15Status").textContent = "Failed: " + d.error; return; }
+        t15Last = d.result; t15Render();
+        $("t15Status").textContent = d.result.days + " day(s), " + d.result.alerts + " alerts tested" + (d.result.no_data ? " (" + d.result.no_data + " skipped: no candles)" : "") + ".";
+      } catch (e) { $("t15Status").textContent = "Could not load the backtest."; }
+    }
+    document.addEventListener("DOMContentLoaded", () => { $("t15Run").onclick = () => { t15Force = false; t15Poll(); }; $("t15Side").onchange = t15Render; $("t15Src").onchange = t15Render; });
 
     // ---------- Gate comparison backtest ----------
     let gbLast = null;
