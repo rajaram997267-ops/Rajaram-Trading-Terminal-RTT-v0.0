@@ -506,6 +506,16 @@
     <span class="token-status">"Strong" and "Weak" are the badge labels on the dashboard (directional volume vs the usual level for that time of day). The exit rule is added on top of the selected strategy, so any stop that strategy has keeps working; with RSI Momentum there is no broker-side stop, and a live position is still only closed by this app. Both switches only affect trades opened or checked from now on.</span>
   </div>
 
+  <div class="settings-box">
+    <label class="switch">
+      <input type="checkbox" id="trail15Toggle" {% if trail15_exit_enabled %}checked{% endif %} onchange="toggleTrail15()">
+      <span class="slider"></span>
+    </label>
+    <span>15-minute trail exit (all trades): exit when a 15-minute candle closes beyond the previous one</span>
+    <span class="token-status" id="trail15Status">{% if trail15_exit_enabled %}ON - every open trade (Dashboard, Low Volume and 9:20, paper and live) is closed when the stock's 15-minute candle closes below the previous 15-minute candle's low (Buy) or above its high (Sell), in addition to its strategy's own exits{% else %}OFF - open trades are closed only by their strategy's own exit rules{% endif %}</span>
+    <span class="token-status">Works on the stock's 15-minute candles. A breach must be confirmed on a second read before it exits, and only candles that close after the trade opened count. It is added on top of the strategy's own exits (whichever fires first) and only affects trades checked from now on. Test it in the 9:20 backtest (Exit mode comparison) before relying on it.</span>
+  </div>
+
   <div class="settings-box" style="flex-direction: column; align-items: stretch;">
     <span style="font-weight: 600;">Recent volume-entry decisions <button class="secondary" onclick="loadVolumeLog()" style="margin-left: 8px;">Refresh</button></span>
     <div id="volumeLog" class="token-status">Loading...</div>
@@ -1025,6 +1035,17 @@
       } catch (err) {
         checkbox.checked = !enabled;
       }
+    }
+
+    async function toggleTrail15() {
+      const checkbox = document.getElementById("trail15Toggle"), statusEl = document.getElementById("trail15Status"), enabled = checkbox.checked;
+      try {
+        const res = await fetch("/api/paper-trading/trail15-exit-toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
+        const result = await res.json();
+        statusEl.textContent = result.trail15_exit_enabled
+          ? "ON - every open trade (Dashboard, Low Volume and 9:20, paper and live) is closed when the stock's 15-minute candle closes below the previous 15-minute candle's low (Buy) or above its high (Sell), in addition to its strategy's own exits"
+          : "OFF - open trades are closed only by their strategy's own exit rules";
+      } catch (err) { checkbox.checked = !enabled; }
     }
 
     async function loadVolumeLog() {

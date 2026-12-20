@@ -654,6 +654,7 @@
         <label style="font-size:12px;" title="Exit at the last close before this time if neither stop nor target was hit">Exit time <input type="text" id="btEod" value="15:15" style="width:56px;"></label>
                 <label style="font-size:12px;">Side <select id="btSide" onchange="renderBT()"><option value="B">Buy</option><option value="S">Sell</option><option value="BS">Both</option></select></label>
 
+        <label style="font-size:12px;" title="Latest candle a breakout may still be entered on. 09:35 = the live rule (3rd to 5th candle). Later options only change the backtest, never the live auto-entry.">Latest entry <select id="btUntil"><option value="09:35">09:35 (5th candle, live rule)</option><option value="09:50">09:50 (8th)</option><option value="10:00">10:00</option><option value="10:30">10:30</option><option value="11:00" selected>11:00</option></select></label>
         <button type="button" id="btRun" onclick="runBT()">Run backtest</button>
         <span id="btStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
@@ -1083,7 +1084,7 @@
       } catch (e) { console.error(e); }
     }
     async function runBT() {
-      const body = { days: document.getElementById("btDays").value, eod: document.getElementById("btEod").value, target_r: CFG ? CFG.target_r : 2 };
+      const body = { days: document.getElementById("btDays").value, eod: document.getElementById("btEod").value, target_r: CFG ? CFG.target_r : 2, entry_until: document.getElementById("btUntil").value };
       const res = await fetch("/api/bs920/backtest/run", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
       const r = await res.json();
       if (!res.ok) { alert(r.message || "Could not start"); return; }
@@ -1130,9 +1131,9 @@
       const out = document.getElementById("btOut");
       if (!BT) return;
       const cfg = CFG || { min_gain: 1, tight_x: 2.5, vol_ema: false, target_r: 2 };
-      const cutoff = "23:59";
+      const cutoff = "23:59", LIVE = "09:35";               // headline + grid use the LIVE entry window only; the entry-timing table below shows later entries
       const ema = cfg.vol_ema ? 1 : 0;
-      const s = btStats(btRows(cfg.min_gain, cfg.tight_x, cutoff, ema));
+      const s = btStats(btRows(cfg.min_gain, cfg.tight_x, LIVE, ema));
       let h = `<div style="color:var(--muted); margin-bottom:6px;">Saved run ${escapeHtml(BT.ran_at)} &middot; ${escapeHtml(BT.start)} to ${escapeHtml(BT.end)} (${BT.days} trading days) &middot; ${BT.symbols} stocks${BT.errors ? ", " + BT.errors + " failed" : ""} &middot; exit ${escapeHtml(BT.eod)} &middot; target ${BT.target_r}R</div>`;
       h += `<div style="margin-bottom:8px;"><b>With the current rules</b> (R1 &ge; ${cfg.min_gain}%, R2 tight &ge; ${cfg.tight_x}&times; or inside bar, 20-EMA volume ${ema ? "on" : "off"}): `;
       h += s.n ? `<b>${s.n}</b> trades &middot; win <b>${s.win.toFixed(0)}%</b> &middot; avg <b class="${s.avg >= 0 ? "pos" : "neg"}">${s.avg.toFixed(2)}R</b> &middot; total <b class="${s.tot >= 0 ? "pos" : "neg"}">${s.tot.toFixed(1)}R</b> &middot; profit factor <b>${s.pf === null ? "-" : s.pf.toFixed(2)}</b> &middot; max drawdown <b>${s.dd.toFixed(1)}R</b> &middot; avg ${s.avgpct.toFixed(2)}% on the stock &middot; target ${s.tgt} / stop ${s.stp} / exit-time ${s.eod}` : "no trades";
@@ -1146,12 +1147,67 @@
       emas.forEach(([m, name]) => {
         h += `<tr><td><b>${name}</b></td>`;
         tights.forEach(t => {
-          const g = btStats(btRows(cfg.min_gain, t, cutoff, m));
+          const g = btStats(btRows(cfg.min_gain, t, LIVE, m));
           h += `<td class="num">${g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b>` : "-"}</td>`;
         });
         h += `</tr>`;
       });
       h += `</tbody></table>`;
+      // ---- Exit mode comparison: the SAME entries, three ways of getting out (live entry window, current rule filters). ----
+      {
+        const has = BT.fields.indexOf("r_t15") >= 0;
+        h += `<div style="margin:12px 0 4px;"><b>Exit mode comparison</b> (same trades) <span style="color:var(--muted);">cells: trades &middot; win% &middot; avg R &middot; total R &middot; PF</span></div>`;
+        if (!has) { h += `<div style="color:var(--gold); margin-bottom:6px;">This saved run has no exit-mode data. Run the backtest again.</div>`; }
+        else {
+          const rowsX = btRows(cfg.min_gain, cfg.tight_x, LIVE, ema);
+          const f3 = g => g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> &middot; <b class="${g.tot >= 0 ? "pos" : "neg"}">${g.tot.toFixed(1)}R</b> &middot; PF ${g.pf === null ? "-" : g.pf.toFixed(2)}` : "-";
+          const as = key => btStats(rowsX.map(r => Object.assign({}, r, { r: r[key] })));
+          const early = (hmKey) => rowsX.filter(r => r[hmKey] < BT.eod).length;
+          h += `<table class="bs-tbl auto"><thead><tr><th>Exit mode</th><th>result</th></tr></thead><tbody>`;
+          h += `<tr><td><b>Current</b> <span style="color:var(--muted);">stop = close beyond the 2nd candle, target ${BT.target_r}R, else the exit time</span></td><td class="num">${f3(btStats(rowsX))}</td></tr>`;
+          h += `<tr><td><b>15-min trail</b> <span style="color:var(--muted);">same stop, NO target, exit when a 15-min candle closes beyond the previous one (${early("hm_t15")} of ${rowsX.length} exits came before the exit time)</span></td><td class="num">${f3(as("r_t15"))}</td></tr>`;
+          h += `<tr><td><b>Hybrid</b> <span style="color:var(--muted);">same stop, NO target, 15-min trail switched on only after +1R (${early("hm_hyb")} of ${rowsX.length} exits before the exit time)</span></td><td class="num">${f3(as("r_hyb"))}</td></tr>`;
+          h += `</tbody></table>`;
+        }
+      }
+      // ---- Effort vs result: does a big first candle on thin volume (a "stretch" with no participation) do worse? ----
+      {
+        const has = BT.fields.indexOf("rng_x") >= 0;
+        const num = (id, d) => { const e = document.getElementById(id); const v = e ? parseFloat(e.value) : NaN; return isNaN(v) ? d : v; };
+        const W = num("evrW", 1.5), LO = num("evrLo", 0.8), HI = num("evrHi", 1.5);
+        const base = btRows(cfg.min_gain, cfg.tight_x, LIVE, ema);
+        const fmt2 = g => g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> &middot; <b class="${g.tot >= 0 ? "pos" : "neg"}">${g.tot.toFixed(1)}R</b> &middot; PF ${g.pf === null ? "-" : g.pf.toFixed(2)}` : "-";
+        h += `<div style="margin:12px 0 4px;"><b>Effort vs result</b> (live entry window) &mdash; wide = 1st candle range &ge; <input id="evrW" type="number" step="0.1" value="${W}" style="width:48px;" onchange="renderBT()">&times; its usual size &middot; low volume = &lt; <input id="evrLo" type="number" step="0.1" value="${LO}" style="width:48px;" onchange="renderBT()">&times; &middot; high volume = &ge; <input id="evrHi" type="number" step="0.1" value="${HI}" style="width:48px;" onchange="renderBT()">&times; (volume and range vs the average 09:15 candle of the last 10 days, same stock)</div>`;
+        if (!has) { h += `<div style="color:var(--gold); margin-bottom:6px;">This saved run has no effort-vs-result data. Run the backtest again.</div>`; }
+        else {
+          const k = r => (r.rng_x == null || r.vol_x == null) ? "na" : (r.rng_x >= W && r.vol_x < LO) ? "thin" : (r.rng_x >= W && r.vol_x >= HI) ? "real" : (r.rng_x < W && r.vol_x >= HI) ? "churn" : "mid";
+          const k2 = r => r.v2_x == null ? "na" : r.v2_x >= HI ? "churn" : r.v2_x < LO ? "quiet" : "mid";
+          const names = { thin: "Wide + LOW volume (thin move)", real: "Wide + HIGH volume (real breakout)", churn: "Not wide + HIGH volume (churn)", mid: "Everything else", na: "No 10-day history" };
+          h += `<table class="bs-tbl auto"><thead><tr><th>1st candle (09:15)</th><th>trades &middot; win% &middot; avg R &middot; total R &middot; PF</th></tr></thead><tbody>`;
+          ["real", "thin", "churn", "mid", "na"].forEach(c => { h += `<tr><td><b>${names[c]}</b></td><td class="num">${fmt2(btStats(base.filter(r => k(r) === c)))}</td></tr>`; });
+          h += `</tbody></table>`;
+          const n2 = { churn: "2nd candle HIGH volume (absorption / churn)", mid: "2nd candle normal volume", quiet: "2nd candle LOW volume (dried up)", na: "No 10-day history" };
+          h += `<table class="bs-tbl auto" style="margin-top:6px;"><thead><tr><th>2nd candle (09:20, the tight one)</th><th>trades &middot; win% &middot; avg R &middot; total R &middot; PF</th></tr></thead><tbody>`;
+          ["churn", "mid", "quiet", "na"].forEach(c => { h += `<tr><td><b>${n2[c]}</b></td><td class="num">${fmt2(btStats(base.filter(r => k2(r) === c)))}</td></tr>`; });
+          h += `</tbody></table>`;
+        }
+      }
+      // ---- Entry timing: does entering LATER than the 5th candle still work? Same stocks, same rules, same stop and target. ----
+      {
+        const mg = Number((document.getElementById("btMov") || {}).value) || cfg.min_gain;
+        const all = btRows(mg, cfg.tight_x, "23:59", ema);
+        const fmt = g => g.n ? `${g.n} &middot; ${g.win.toFixed(0)}% &middot; <b class="${g.avg >= 0 ? "pos" : "neg"}">${g.avg.toFixed(2)}R</b> &middot; <b class="${g.tot >= 0 ? "pos" : "neg"}">${g.tot.toFixed(1)}R</b> &middot; PF ${g.pf === null ? "-" : g.pf.toFixed(2)}` : "-";
+        const late = all.filter(r => r.entry_hm > LIVE).length;
+        h += `<div style="margin:12px 0 4px;"><b>Entry timing</b> &mdash; 1st candle &ge; <select id="btMov" onchange="renderBT()"><option value="" ${mg === cfg.min_gain ? "selected" : ""}>${cfg.min_gain}% (rule R1)</option><option value="2" ${mg === 2 ? "selected" : ""}>2% (bigger movers)</option><option value="3" ${mg === 3 ? "selected" : ""}>3% (top movers)</option></select> <span style="color:var(--muted);">cells: trades &middot; win% &middot; avg R &middot; total R &middot; profit factor. Fewer than ~30 trades in a row is noise.</span></div>`;
+        if (!late) h += `<div style="color:var(--gold); margin-bottom:6px;">No entries after 09:35 in this saved run. Set <b>Latest entry</b> to 11:00 and run the backtest again (after 16:00).</div>`;
+        const buckets = [["09:25", "09:35", "3rd-5th candle (live rule)"], ["09:40", "09:50", "6th-8th candle"], ["09:55", "10:10", "9th-12th candle"], ["10:15", "11:00", "13th-20th candle"]];
+        h += `<table class="bs-tbl auto"><thead><tr><th>Entry candle</th><th>Entries in this slot only</th></tr></thead><tbody>`;
+        buckets.forEach(([a, b, name]) => { h += `<tr><td><b>${name}</b> <span style="color:var(--muted);">${a}-${b}</span></td><td class="num">${fmt(btStats(all.filter(r => r.entry_hm >= a && r.entry_hm <= b)))}</td></tr>`; });
+        h += `</tbody></table>`;
+        h += `<table class="bs-tbl auto" style="margin-top:6px;"><thead><tr><th>If the window ended at</th><th>All entries up to then</th></tr></thead><tbody>`;
+        ["09:35", "09:50", "10:00", "10:30", "11:00"].forEach(u => { h += `<tr><td><b>${u}</b></td><td class="num">${fmt(btStats(all.filter(r => r.entry_hm <= u)))}</td></tr>`; });
+        h += `</tbody></table>`;
+      }
       const rows = btRows(cfg.min_gain, cfg.tight_x, cutoff, ema).slice().reverse().slice(0, 300);
       h += `<div style="max-height:320px; overflow:auto;"><table class="bs-tbl"><thead><tr><th>Date</th><th>Stock</th><th>Side</th><th class="num">1st candle %</th><th class="num">2nd candle</th><th title="every candle from 09:15 to the entry candle above its 20-EMA volume">&gt;EMA</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Exit</th><th>Why</th><th class="num">R</th><th class="num">%</th></tr></thead><tbody>` +
         rows.map(r => `<tr><td>${r.date}</td><td>${escapeHtml(r.symbol)}</td><td>${r.side === "S" ? "Sell" : "Buy"}</td><td class="num">${r.side === "S" ? "-" : "+"}${r.gain}%</td><td class="num">${r.tight_x}&times;${r.ins ? " &middot; inside" : ""}</td><td>${r.ea === undefined ? "-" : (r.ea ? "&#10003;" : "&middot;")}</td><td class="num">${r.entry} @ ${r.entry_hm}</td><td class="num">${r.stop}</td><td class="num">${r.exit} @ ${r.exit_hm}</td><td>${r.reason}</td><td class="num ${r.r >= 0 ? "pos" : "neg"}"><b>${r.r}</b></td><td class="num ${r.pct >= 0 ? "pos" : "neg"}">${r.pct}%</td></tr>`).join("") + `</tbody></table></div>`;
