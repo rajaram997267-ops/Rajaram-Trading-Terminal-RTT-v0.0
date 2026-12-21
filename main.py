@@ -6593,6 +6593,19 @@ def _opt_bt_close(candles: list, hm: str) -> float | None:
     return best
 
 
+def _opt_bt_balance(events: list, base: float, when_utc: str) -> float:
+    """Paper account balance at a moment: starting capital plus every closed trade's P&L and top-up / withdrawal up to then. Pure."""
+    return base + sum(amount for at, amount in events if at <= when_utc)
+
+
+def _opt_bt_paper_events() -> list:
+    """[(UTC ISO time, amount)] of everything that has changed the paper balance."""
+    with get_db() as conn:
+        rows = conn.execute("SELECT exit_time, pnl FROM paper_trades WHERE status = 'CLOSED' AND pnl IS NOT NULL").fetchall()
+    events = [(str(r["exit_time"] or ""), float(r["pnl"])) for r in rows]
+    return events + [(str(a["created_at"] or ""), float(a["amount"] or 0)) for a in get_capital_adjustments()]
+
+
 def _opt_bt_table(rows: list) -> dict:
     out: dict = {}
     for side in ("All", "Buy", "Sell"):
@@ -6621,6 +6634,7 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
     rows, trades = [], []
     no_contract = no_price = 0
     st["total"], st["done"] = len(items), 0
+    events, base = _opt_bt_paper_events(), get_capital()
     for r in items:
         st["done"] += 1
         opt = _opt_bt_contract(_option_chain_cache.get(r["sym"]) or [], "CE" if r["cat"] == "Buy" else "PE", r["entry"], r["d"], theta)
@@ -6642,7 +6656,8 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
             no_price += 1
             continue
         lot = opt.get("lot_size") or 0
-        trades.append({"d": r["d"], "hm": r["hm"], "sym": r["sym"], "cat": r["cat"], "buy": buy_px, "lot": lot,
+        when = (datetime.strptime(f'{r["d"]} {r["hm"][:5]}', "%Y-%m-%d %H:%M") - IST_OFFSET).isoformat()
+        trades.append({"funds": round(_opt_bt_balance(events, base, when), 2), "d": r["d"], "hm": r["hm"], "sym": r["sym"], "cat": r["cat"], "buy": buy_px, "lot": lot,
                        **{m: [exits[m], r["x_" + m]] for m in exits}})
         rows.append({"cat": r["cat"], "cost": buy_px * lot, **{m: (round((v - buy_px) / buy_px * 100, 2), (v - buy_px) * lot) for m, v in exits.items()}})
     return {"table": _opt_bt_table(rows), "priced": len(rows), "total": len(items), "no_contract": no_contract, "no_price": no_price,
