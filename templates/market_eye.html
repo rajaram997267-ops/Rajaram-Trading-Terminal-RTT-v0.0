@@ -547,6 +547,12 @@
       const SN = { idx: "Dashboard", lv: "Low Volume", lv15: "Low Volume 15m", bs: "9:20" };
       h += '<h4 style="margin:12px 0 4px;">Latest alerts <span class="mut">(up to 100 shown; % on the stock in the alert direction)</span></h4><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Stock</th><th>Side</th><th>Source</th><th>Entry</th><th>Hold %</th><th>Trail %</th><th>Trail exit</th><th>Hybrid %</th></tr></thead><tbody>' +
         (rows.map(r => "<tr><td>" + r.d + "</td><td>" + r.hm + "</td><td><b>" + esc(r.sym) + "</b></td><td>" + r.cat + "</td><td>" + (SN[r.src] || r.src) + "</td><td>" + r.entry + '</td><td class="' + cls(r.hold) + '">' + r.hold + '</td><td class="' + cls(r.trail) + '">' + r.trail + "</td><td>" + (r.fired_trail ? r.x_trail : r.stopped ? "stop " + r.x_trail : '<span class="mut">held</span>') + '</td><td class="' + cls(r.hyb) + '">' + r.hyb + "</td></tr>").join("") || '<tr><td colspan="10" class="mut">No alerts for this selection.</td></tr>') + "</tbody></table></div>";
+      const op = t15Last.options;
+      if (op) {
+        const money = v => (v < 0 ? "-Rs " : "Rs ") + Math.abs(v).toLocaleString("en-IN");
+        h = '<h4 style="margin:12px 0 4px;">Low Volume 15-min in OPTION PREMIUM <span class="mut">(' + (side === "All" ? "Buy + Sell" : side + " only") + ", 1 lot per trade, before charges; " + op.priced + " of " + op.total + ' trades priced)</span></h4><div class="wrap"><table><thead><tr><th>Exit</th><th>Trades</th><th>Win</th><th>Avg premium %</th><th>Avg P&amp;L</th><th>Total P&amp;L</th><th>Profit factor</th></tr></thead><tbody>' +
+          ["hold", "trail", "hyb"].map(k => { const g = op.table[side][k]; return g.n ? "<tr><td><b>" + lab[k] + "</b></td><td>" + g.n + "</td><td>" + g.win_pct + '%</td><td class="' + cls(g.avg_pct) + '">' + g.avg_pct + '%</td><td class="' + cls(g.avg_rs) + '">' + money(g.avg_rs) + '</td><td class="' + cls(g.total_rs) + '">' + money(g.total_rs) + "</td><td>" + f(g.pf) + "</td></tr>" : "<tr><td><b>" + lab[k] + '</b></td><td colspan="6" class="mut">no priced trades</td></tr>'; }).join("") + "</tbody></table></div>" + h;
+      } else if (t15Last.options_error) h = '<div class="mut">Option pricing failed: ' + esc(t15Last.options_error) + "</div>" + h;
       $("t15Out").innerHTML = h;
     }
     async function t15Poll() {
@@ -556,7 +562,7 @@
         const d = await (await fetch("/api/trail15-backtest?days=" + $("t15Days").value + "&arm=" + arm + (t15Force ? "&refresh=1" : ""))).json();
         t15Force = false;
         if (d.error) { $("t15Status").textContent = d.error; return; }
-        if (d.state === "running") { $("t15Status").textContent = "Downloading 5-minute candles: " + d.done + " of " + (d.total || "?") + " stocks..."; t15Timer = setTimeout(t15Poll, 2500); return; }
+        if (d.state === "running") { $("t15Status").textContent = "Downloading 5-minute candles: " + d.done + " of " + (d.total || "?") + " (stocks, then option contracts)..."; t15Timer = setTimeout(t15Poll, 2500); return; }
         if (d.state === "error") { $("t15Status").textContent = "Failed: " + d.error; return; }
         t15Last = d.result; t15Render();
         $("t15Status").textContent = d.result.days + " day(s), " + d.result.alerts + " alerts tested" + (d.result.no_data ? " (" + d.result.no_data + " skipped: no candles)" : "") + ".";
