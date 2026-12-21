@@ -554,9 +554,13 @@
   </div>
 
   <div class="settings-box">
+    <label class="switch">
+      <input type="checkbox" id="lvTargetToggle" {% if lv_target.enabled %}checked{% endif %} onchange="saveLvTarget()">
+      <span class="slider"></span>
+    </label>
     <span style="font-weight: 600;">Low Volume target</span>
     <span>Target</span>
-    <input type="text" id="lvTargetR" value="{{ '%g' % lv_target.r }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveLvTarget()" title="Target as a multiple of the stop distance (R) on the STOCK. 2 = reward is 2x the risk. 0 = OFF.">
+    <input type="text" id="lvTargetR" value="{{ '%g' % lv_target.set_r }}" style="flex: none; min-width: 0; width: 48px; text-align: center;" onchange="saveLvTarget()" title="Target as a multiple of the stop distance (R) on the STOCK. 2 = reward is 2x the risk. 0 = OFF.">
     <span>x stop distance</span>
     <select id="lvTargetSides" onchange="saveLvTarget()" title="Which Low Volume trades get the target. The research so far favours Sell only.">
       <option value="sell" {% if lv_target.sides == 'sell' %}selected{% endif %}>Sell only</option>
@@ -1290,8 +1294,12 @@
 
     async function saveLvTarget() {
       const statusEl = document.getElementById("lvTargetStatus");
+      const toggle = document.getElementById("lvTargetToggle");
+      const rBox = document.getElementById("lvTargetR");
+      if (toggle.checked && !(parseFloat(rBox.value) > 0)) rBox.value = 2;   // switched on with no multiple yet
       const body = {
-        r: parseFloat(document.getElementById("lvTargetR").value) || 0,
+        enabled: toggle.checked,
+        r: parseFloat(rBox.value) || 0,
         sides: document.getElementById("lvTargetSides").value,
         min_stop: parseFloat(document.getElementById("lvTargetMin").value) || 0,
         max_stop: parseFloat(document.getElementById("lvTargetMax").value) || 0,
@@ -1299,7 +1307,8 @@
       try {
         const res = await fetch("/api/paper-trading/lv-target", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
         const d = await res.json();
-        document.getElementById("lvTargetR").value = d.r;
+        document.getElementById("lvTargetR").value = d.set_r;
+        toggle.checked = d.enabled;
         document.getElementById("lvTargetMin").value = d.min_stop;
         document.getElementById("lvTargetMax").value = d.max_stop;
         statusEl.textContent = d.r > 0
