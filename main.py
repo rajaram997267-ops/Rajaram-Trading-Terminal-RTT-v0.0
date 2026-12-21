@@ -12862,7 +12862,9 @@ def _lv_target_cfg() -> dict:
         except (TypeError, ValueError):
             return 0.0
     sides = get_setting("lv_target_sides", "sell") or "sell"
-    return {"r": min(10.0, num("lv_target_r")), "sides": sides if sides in ("both", "buy", "sell") else "sell",
+    set_r = min(10.0, num("lv_target_r"))                  # the multiple typed in Settings, kept while switched off
+    enabled = (get_setting("lv_target_enabled", "true") or "true") == "true" and set_r > 0
+    return {"enabled": enabled, "set_r": set_r, "r": set_r if enabled else 0.0, "sides": sides if sides in ("both", "buy", "sell") else "sell",
             "min_stop": num("lv_target_min_stop"), "max_stop": num("lv_target_max_stop")}
 
 
@@ -19418,6 +19420,8 @@ def paper_trading_lv_target():
         except (TypeError, ValueError):
             return "0"
     set_setting("lv_target_r", num("r", 10.0))
+    if "enabled" in data:
+        set_setting("lv_target_enabled", "true" if data.get("enabled") else "false")
     if data.get("sides") in ("both", "buy", "sell"):
         set_setting("lv_target_sides", data["sides"])
     set_setting("lv_target_min_stop", num("min_stop", 5.0))
