@@ -10856,7 +10856,8 @@ def _run_paper_trade_check_impl() -> dict:
                                                          trade["lv_candle_time"], access_token,
                                                          datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET,
                                                          what="inside-bar candle" if _ib_trade else "low-volume candle",
-                                                         tag="Inside-bar stop" if _ib_trade else "Low Volume stop")
+                                                         tag="Inside-bar stop" if _ib_trade else "Low Volume stop",
+                                                     tf=15 if trade["scan_name"] == "Low Volume Scanner" else 5)   # 15-min: Low Volume page only
                 except Exception:
                     lv_stop_reason = None
             # Optional Low Volume target (a multiple of the stop distance, fixed at entry; Settings). The stop wins a tie.
@@ -13069,14 +13070,13 @@ def _lv_15m_closes(closes: list) -> list:
 
 def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None,
                         entry_ist: datetime | None = None, what: str = "low-volume candle",
-                        tag: str = "Low Volume stop") -> str | None:
+                        tag: str = "Low Volume stop", tf: int = 5) -> str | None:
     """Exit reason when a 5-minute candle of the STOCK has CLOSED beyond the Low Volume stop - below it for a Buy, above it
     for a Sell - among the candles that closed after the trade opened. A price that only touches the level inside a
     candle does not exit. None otherwise."""
     if not token:
         return None
     buy = direction == "Buy"
-    tf = 5 if what == "inside-bar candle" else 15
     candles = _lv_closed_5m(symbol, token)
     if tf == 15:
         candles = _lv_15m_closes(candles)
@@ -14364,7 +14364,7 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
                 _is920 = str(t.get("scan_name") or "").startswith("9:20 ")
-                t["stop_info"] = (f"{'9:20' if _is920 else ('IB' if strategy == 'IB_STOP' else 'LV')} stop: exit if a 5m candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
+                t["stop_info"] = (f"{'9:20' if _is920 else ('IB' if strategy == 'IB_STOP' else 'LV')} stop: exit if a {'15m' if t.get('scan_name') == 'Low Volume Scanner' else '5m'} candle closes {'below' if buy else 'above'} {t['lv_stop']:g} "
                                   f"({'low' if buy else 'high'} of {'the 2nd candle, ' if _is920 else ''}{t.get('lv_candle_time') or '?'} candle)"
                                   + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
             else:
