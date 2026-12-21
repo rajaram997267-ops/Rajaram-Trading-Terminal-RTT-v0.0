@@ -6496,7 +6496,7 @@ def api_ema5_backtest():
 # The 9:20 Setup page's own backtest (R multiples with the 2nd-candle stop) stays the place to judge 9:20 trades with their stop.
 # ---------------------------------------------------------------------------
 T15_BT_MODES = (("hold", "Hold to the exit time (no exit rule)"), ("trail", "15-min trail from entry"), ("hyb", "Hybrid: 15-min trail after +{arm}%"))
-T15_BT_SOURCES = (("All", "All sources"), ("idx", "Dashboard alerts"), ("lv", "Low Volume signals"), ("bs", "9:20 Setup signals"))
+T15_BT_SOURCES = (("All", "All sources"), ("idx", "Dashboard alerts"), ("lv", "Low Volume signals"), ("lv15", "Low Volume 15-min (replayed)"), ("bs", "9:20 Setup signals"))
 
 
 def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: float) -> dict:
@@ -6525,12 +6525,16 @@ def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: flo
         no_stop = 0.0 if buy else 1e18                                   # these alerts have no stop of their own here: only the trail can exit early
         def pct(px):
             return round((px - entry) / entry * 100.0 * sign, 3)
-        tr = _bs920_bt_trail(cand, bk, buy, entry, no_stop, entry * arm_pct / 100.0, False)
-        hy = _bs920_bt_trail(cand, bk, buy, entry, no_stop, entry * arm_pct / 100.0, True) if arm_pct > 0 else tr
+        stop, stop_tf = (float(a["stop"]), 15) if a.get("stop") is not None else (no_stop, 5)    # replayed Low Volume keeps its stop
+        tr = _bs920_bt_trail(cand, bk, buy, entry, stop, entry * arm_pct / 100.0, False, stop_tf)
+        hy = _bs920_bt_trail(cand, bk, buy, entry, stop, entry * arm_pct / 100.0, True, stop_tf) if arm_pct > 0 else tr
+        if stop_tf == 15:                                                # "hold" = the 15-minute stop only
+            held = next(((b["c"], "", "STOP") for s, b in sorted(bk.items()) if s >= mm - mm % 5 and s + 15 <= int(eod_hm[:2]) * 60 + int(eod_hm[3:])
+                         and b["last"] >= s + 10 and ((b["c"] < stop) if buy else (b["c"] > stop))), (cand[-1]["c"], "", "EOD"))
         items.append({"d": a["d"], "sym": a["sym"], "cat": a["cat"], "src": a["src"], "hm": a["hm"][:5], "entry": round(entry, 2),
-                      "hold": pct(cand[-1]["c"]), "trail": pct(tr[0]), "hyb": pct(hy[0]),
+                      "hold": pct(held[0] if stop_tf == 15 else cand[-1]["c"]), "trail": pct(tr[0]), "hyb": pct(hy[0]),
                       "fired_trail": 1 if tr[2] == "TRAIL15" else 0, "fired_hyb": 1 if hy[2] == "TRAIL15" else 0,
-                      "x_trail": tr[1], "x_hyb": hy[1]})
+                      "x_trail": tr[1], "x_hyb": hy[1], "stopped": 1 if tr[2] == "STOP" else 0})
 
     def agg(rows, key):
         n = len(rows)
@@ -6548,7 +6552,7 @@ def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: flo
     for src, _ in T15_BT_SOURCES:
         table[src] = {}
         for side in ("All", "Buy", "Sell"):
-            sel = [r for r in items if (src == "All" or r["src"] == src) and (side == "All" or r["cat"] == side)]
+            sel = [r for r in items if ((src == "All" and r["src"] != "lv15") or r["src"] == src) and (side == "All" or r["cat"] == side)]
             table[src][side] = {k: agg(sel, k) for k in ("hold", "trail", "hyb")}
     latest = sorted(items, key=lambda r: (r["d"], r["hm"]), reverse=True)[:200]
     return {"table": table, "alerts": len(items), "days": len({r["d"] for r in items}), "no_data": no_data, "arm_pct": arm_pct, "eod": eod_hm, "rows": latest}
@@ -6603,9 +6607,14 @@ def _t15_bt_worker(key: tuple, token: str) -> None:
                 if sym and side in ("Buy", "Sell") and sg.get("at") and (dd, sym, side, src) not in seen:
                     seen.add((dd, sym, side, src))
                     alerts.append({"d": dd, "sym": sym, "cat": side, "src": src, "hm": sg["at"], "price": sg.get("price")})
-        syms = sorted({a["sym"] for a in alerts})
+        setups = []                                                  # stored 09:30 lists, replayed with the 15-minute rule below
+        for dd in dates:
+            snap = _lowvol_load_snapshot(dd) or {}
+            for listname, side in (("gainers", "Buy"), ("losers", "Sell")):
+                setups += [(dd, r["symbol"], side) for r in snap.get(listname, [])]
+        syms = sorted({a["sym"] for a in alerts} | {s[1] for s in setups})
         st["total"] = len(syms)
-        first_d = min((a["d"] for a in alerts), default=lo_d)
+        first_d = min([a["d"] for a in alerts] + [s[0] for s in setups], default=lo_d)
         daily: dict = {}
         for sym in syms:
             ikey = get_instrument_key(sym)
@@ -6623,6 +6632,11 @@ def _t15_bt_worker(key: tuple, token: str) -> None:
                     time.sleep(0.12)
                 daily[sym] = bydate
             st["done"] += 1
+        for dd, sym, side in setups:
+            cs = sorted(daily.get(sym, {}).get(dd, []), key=lambda c: c["hm"])
+            res = _lv_replay(cs, side) if len(cs) >= 5 else None
+            if res:
+                alerts.append({"d": dd, "sym": sym, "cat": side, "src": "lv15", "hm": res["signal"], "price": res["entry"], "stop": res["stop"]})
         st["result"] = _trail15_bt_calc(daily, alerts, eod_hm, arm_pct)
         st["state"] = "done"
     except Exception as e:
@@ -13883,15 +13897,20 @@ def _bs920_bt_buckets(cs: list) -> dict:
     return out
 
 
-def _bs920_bt_trail(cand: list, buckets: dict, buy: bool, entry: float, stop: float, risk: float, hybrid: bool) -> tuple:
+def _bs920_bt_trail(cand: list, buckets: dict, buy: bool, entry: float, stop: float, risk: float, hybrid: bool, stop_tf: int = 5) -> tuple:
     """Exit of one backtest trade under the 15-minute trail. cand = the 5-minute candles from the entry candle to the exit time.
     The initial stop still applies (a 5-minute close beyond it exits); there is no fixed target. hybrid=False: the trail is on from entry.
     hybrid=True: the trail switches on only after the trade has reached +1R. Returns (exit price, exit hm, reason). Pure function."""
     armed = not hybrid
     for c in cand:
         mins = int(c["hm"][:2]) * 60 + int(c["hm"][3:5])
-        if (c["c"] < stop) if buy else (c["c"] > stop):
-            return c["c"], c["hm"], "STOP"
+        stop_close = c["c"]
+        if stop_tf == 15:                                                # judged only on the completed 15-minute candle
+            s15 = mins - (mins - T15_FIRST_MIN) % 15
+            b15 = buckets.get(s15)
+            stop_close = b15["c"] if b15 and b15["last"] == mins and mins >= s15 + 10 else None
+        if stop_close is not None and ((stop_close < stop) if buy else (stop_close > stop)):
+            return stop_close, c["hm"], "STOP"
         if not armed and ((c["h"] >= entry + risk) if buy else (c["l"] <= entry - risk)):
             armed = True
         if armed:
