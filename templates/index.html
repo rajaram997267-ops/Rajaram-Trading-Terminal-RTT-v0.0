@@ -233,6 +233,9 @@
     .ema-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; }
     .ema-chip.ok { background: #0a6b3f; border: 1px solid #0a6b3f; }
     .ema-chip.bad { background: #c62839; border: 1px solid #c62839; }
+    .sf-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; border: 1px solid; background: transparent; }
+    .sf-chip.ok { color: #00c896; border-color: #0a6b3f; }
+    .sf-chip.bad { color: #ff6b7a; border-color: #c62839; }
     .sec-chip.neg { color: #ff5370; }
     .row-top .sym {
       font-size: 14px;
@@ -582,6 +585,7 @@
         <option value="range16x">Sort: Move vs range (&times; expected move, highest first)</option>
         <option value="dayvol">Sort: Today vs avg daily volume (highest first)</option>
         <option value="flow">Sort: Sector net flow (strongest in alert direction first)</option>
+        <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
       </select>
@@ -612,6 +616,8 @@
   </div>
 
   {% include "_entry_bar.html" %}
+  <script>window.BADGE_KEYS = ["sector", "secflow", "iblv", "dib", "ema", "sflow", "pressure", "mover", "lot", "r16", "oi", "fut", "volstrength", "dayvol", "r16line", "fcline"];</script>
+  {% include "_badge_bar.html" %}
 
   <div class="layout">
     <div class="sidebar">
@@ -754,13 +760,13 @@
       return `
         <div class="list-row${isConfirmed ? " confirmed" : ""}${isTripleConfirmed ? " triple-confirmed" : ""}" data-sector="${escapeHtml(a.sector || "Unclassified")}"${titleAttr}>
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${secChipHtml(a)}${flowChipHtml(a)}${ibLvChipHtml(a)}${dailyIbChipHtml(a)}${dailyEmaChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${r16ChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${bdg("sector", secChipHtml(a))}${bdg("secflow", flowChipHtml(a))}${bdg("iblv", ibLvChipHtml(a))}${bdg("dib", dailyIbChipHtml(a))}${bdg("ema", dailyEmaChipHtml(a))}${bdg("sflow", stockFlowChipHtml(a))}${bdg("pressure", dirChipHtml(a))}${bdg("mover", moverChipHtml(a))}${bdg("lot", lotChipHtml(a))}${bdg("r16", r16ChipHtml(a))}${bdg("oi", oiChipHtml(a))}${bdg("fut", futChipHtml(a))}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol || "")}')" title="Fetch live price">&#8635;</button>
           </div>
-          ${volHtml}
-          ${dayVolLineHtml(a)}
-          ${r16LineHtml(a)}
-          ${fcHtml}
+          ${bdg("volstrength", volHtml, true)}
+          ${bdg("dayvol", dayVolLineHtml(a), true)}
+          ${bdg("r16line", r16LineHtml(a), true)}
+          ${bdg("fcline", fcHtml, true)}
           <div class="row-bottom">
             <span class="badges-inline">${badgesHtml}</span>
             <span class="time-inline">${escapeHtml(timeText)}</span>
@@ -792,6 +798,20 @@
       const tip = "5-min inside bar at " + d.time + " (the breakout candle " + d.bo_time + " closed beyond it) with the LOWEST volume of the day so far: " + d.vol_x + "x the day's average 5-min candle. Inside-bar stop " + d.stop + ".";
       return `<span class="ibv-chip" title="${escapeHtml(tip)}">IB &middot; Lowest vol</span>`;
     }
+
+    // STOCK MONEY FLOW: estimated net buying (+) / selling (-) of THIS stock in crore since 09:15 (from candles, not order-book data).
+    // Green = the money flows the way the alert points (Buy with net buying, Sell with net selling), red = against it.
+    function stockFlowChipHtml(a) {
+      const f = a && a.stock_flow;
+      if (!f || typeof f.net_cr !== "number") return "";
+      const abs = Math.abs(f.net_cr), fmt = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 1 });
+      const txt = (f.net_cr > 0 ? "+" : f.net_cr < 0 ? "-" : "") + (abs >= 100 ? abs.toFixed(0) : abs.toFixed(1));
+      const tip = "Estimated net money flow of this stock from 09:15 to " + f.upto + ": buying " + fmt(f.buy_cr) + " cr vs selling " + fmt(f.sell_cr) + " cr = net " + (f.net_cr > 0 ? "+" : "") + fmt(f.net_cr) + " cr" + (f.pct !== null && f.pct !== undefined ? " (" + (f.pct > 0 ? "+" : "") + f.pct + "% of the traded value)" : "") +
+        ". First 10 minutes only (09:15-09:25, the window of the Market EYE sector flow): " + (f.first10_cr > 0 ? "+" : "") + fmt(f.first10_cr) + " cr. " + (f.ok ? "The money is flowing the way this alert points." : "The money is flowing AGAINST this alert's direction.") +
+        " Estimate only: each 5-minute candle's volume is split into buying and selling by where it closed in its range.";
+      return `<span class="sf-chip ${f.ok ? "ok" : "bad"}" title="${escapeHtml(tip)}">Flow ${txt} cr</span>`;
+    }
+    function stockFlowKey(a) { const f = a && a.stock_flow; return (f && typeof f.dir_cr === "number") ? f.dir_cr : null; }
 
     // DAILY 5 EMA trend check: green tick = the alert price is WITH the daily 5 EMA (Buy above it = uptrend confirmed,
     // Sell below it = downtrend confirmed); red cross = against it. Price = the price at the alert.
@@ -1072,7 +1092,7 @@
     // Sort choice for the alert columns. "volume" = the server's order (Strong volume first);
     // "share" = highest 9:15 buy share first (selling share for Sell alerts), alerts with no
     // reading yet last, ties keeping the server order. Remembered in this browser.
-    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "ema5", "ema5x"];
+    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "stockflow", "ema5", "ema5x"];
     let sortMode = "volume";
     try { const sv = localStorage.getItem("rtt_dash_sort"); if (SORT_KEYS.indexOf(sv) >= 0) sortMode = sv; } catch (e) {}
     function shareOf(a) { return (a && a.fc && typeof a.fc.share === "number") ? a.fc.share : null; }
@@ -1088,7 +1108,7 @@
     function futLeadKey(a) { const f = a && a.fut_spot; return (f && typeof f.lead_dir_pp === "number") ? f.lead_dir_pp : null; }
     function sortAlerts(list) {
       if (SORT_KEYS.indexOf(sortMode) < 0) return list;
-      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, ema5: emaKey, ema5x: emaKeyAgainst }[sortMode];
+      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, stockflow: stockFlowKey, ema5: emaKey, ema5x: emaKeyAgainst }[sortMode];
       return list.map((a, i) => [a, i]).sort((x, y) => {
         const sx = keyOf(x[0]), sy = keyOf(y[0]);
         if (sx === null && sy === null) return x[1] - y[1];

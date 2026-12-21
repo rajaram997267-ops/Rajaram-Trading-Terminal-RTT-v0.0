@@ -1,0 +1,75 @@
+{# Badge ribbon (under the Entry recipes bar on the Dashboard, Low Volume and 9:20 Setup pages): one tick per badge. An unticked badge is
+   hidden on every alert card (CSS only - nothing is recalculated and no trade rule changes). The choice is saved on the server
+   (setting badge_hidden) so it is the same on every page and device, with a copy in this browser for an instant first paint.
+   The page sets window.BADGE_KEYS (the badges it renders) before including this file and wraps each badge in bdg(key, html). #}
+<style>
+  .bdg { display: contents; }
+  .bb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: -4px 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+  .bb .bb-title { font-weight: 700; margin-right: 2px; }
+  .bb .bb-chip { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; padding: 3px 9px; border-radius: 14px; border: 1px solid var(--border); color: var(--muted); background: transparent; white-space: nowrap; }
+  .bb .bb-chip:hover { border-color: var(--muted); }
+  .bb .bb-chip .bb-box { display: inline-block; width: 12px; height: 12px; border: 1px solid var(--muted); border-radius: 3px; line-height: 10px; text-align: center; font-size: 10px; color: transparent; }
+  .bb .bb-chip.on { color: var(--text); border-color: #1f5f8f; background: rgba(31,95,143,.18); }
+  .bb .bb-chip.on .bb-box { background: #1f5f8f; border-color: #1f5f8f; color: #fff; }
+  .bb a.bb-all { color: var(--muted); font-size: 11px; text-decoration: underline; cursor: pointer; margin-left: 4px; }
+</style>
+<div class="bb" id="badgeBar">Loading badges...</div>
+<script>
+  // bdg(key, html): wraps one badge so the ribbon can hide it. Empty html stays empty. Defined before the page's own script renders any card.
+  window.bdg = function (key, html, block) {
+    if (!html) return "";
+    return (block ? '<div class="bdg" data-bdg="' : '<span class="bdg" data-bdg="') + key + '">' + html + (block ? "</div>" : "</span>");
+  };
+  (function () {
+    const LABELS = {
+      sector: ["Sector", "The stock's sector name"],
+      secflow: ["Sector flow", "Estimated money flow (crore) of the stock's whole sector in the first two candles"],
+      iblv: ["IB lowest vol", "5-minute inside bar with the lowest volume of the day so far"],
+      dib: ["Daily inside bar", "The stock's previous day was an inside bar and today broke it"],
+      ema: ["Daily 5 EMA", "Alert price above (Buy) / below (Sell) the daily 5 EMA"],
+      sflow: ["Stock money flow", "Estimated net buying / selling of this stock in crore since 09:15"],
+      pressure: ["Direction pressure", "Buying (Buy) or selling (Sell) volume of the 9:15 candle vs its 10-session average"],
+      mover: ["Top mover", "Rank among the day's top F&O movers"],
+      lot: ["Lot value", "Lot size x alert price"],
+      r16: ["Rule of 16", "ATM implied volatility / 16 = expected one-day move"],
+      oi: ["Open interest", "Open-interest change"],
+      fut: ["Futures vs spot", "Futures premium / lead over spot"],
+      volstrength: ["Volume strength line", "Directional volume vs its usual level for this time of day"],
+      dayvol: ["Day volume line", "Today's volume vs the average day"],
+      r16line: ["Rule of 16 line", "The expected-range line (IV / 16)"],
+      fcline: ["9:15 candle line", "First-candle share and the moves since"]
+    };
+    const KEY = "rtt_badge_hidden", bar = document.getElementById("badgeBar");
+    const keys = (window.BADGE_KEYS || []).filter(k => LABELS[k]);
+    let hidden = [];
+    try { hidden = JSON.parse(localStorage.getItem(KEY) || "[]") || []; } catch (e) { hidden = []; }
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    let styleEl = document.getElementById("bdgStyle");
+    if (!styleEl) { styleEl = document.createElement("style"); styleEl.id = "bdgStyle"; document.head.appendChild(styleEl); }
+    function apply() { styleEl.textContent = hidden.map(k => '[data-bdg="' + k + '"]{display:none !important}').join(""); }
+    function render() {
+      bar.innerHTML = '<span class="bb-title">Badges</span>' +
+        keys.map(k => '<span class="bb-chip' + (hidden.indexOf(k) < 0 ? " on" : "") + '" data-k="' + k + '" title="' + esc(LABELS[k][1]) + '"><span class="bb-box">&#10003;</span>' + esc(LABELS[k][0]) + "</span>").join("") +
+        '<a class="bb-all" data-all="1" title="Show every badge">all</a><a class="bb-all" data-all="0" title="Hide every badge">none</a>';
+    }
+    function save() {
+      try { localStorage.setItem(KEY, JSON.stringify(hidden)); } catch (e) { }
+      fetch("/api/badge-visibility", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hidden: hidden }) }).catch(() => { });
+    }
+    bar.addEventListener("click", ev => {
+      const all = ev.target.closest("[data-all]");
+      if (all) { hidden = all.dataset.all === "1" ? hidden.filter(k => keys.indexOf(k) < 0) : hidden.filter(k => keys.indexOf(k) < 0).concat(keys); }
+      else {
+        const el = ev.target.closest(".bb-chip");
+        if (!el) return;
+        const k = el.dataset.k, i = hidden.indexOf(k);
+        if (i < 0) hidden.push(k); else hidden.splice(i, 1);
+      }
+      apply(); render(); save();
+    });
+    apply(); render();
+    fetch("/api/badge-visibility").then(r => r.ok ? r.json() : null).then(d => {
+      if (d && Array.isArray(d.hidden)) { hidden = d.hidden; try { localStorage.setItem(KEY, JSON.stringify(hidden)); } catch (e) { } apply(); render(); }
+    }).catch(() => { });
+  })();
+</script>

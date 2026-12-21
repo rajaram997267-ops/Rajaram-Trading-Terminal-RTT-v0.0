@@ -232,6 +232,9 @@
     .ema-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; }
     .ema-chip.ok { background: #0a6b3f; border: 1px solid #0a6b3f; }
     .ema-chip.bad { background: #c62839; border: 1px solid #c62839; }
+    .sf-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; border: 1px solid; background: transparent; }
+    .sf-chip.ok { color: #00c896; border-color: #0a6b3f; }
+    .sf-chip.bad { color: #ff6b7a; border-color: #c62839; }
     .sec-chip.neg { color: #ff5370; }
     .row-top .sym {
       font-size: 14px;
@@ -583,6 +586,7 @@
         <option value="movex">Sort: move vs range, high first</option>
         <option value="dayvol">Sort: today vs avg daily volume, high first</option>
         <option value="flow">Sort: sector net flow (strongest in direction first)</option>
+        <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
       </select>
@@ -610,6 +614,8 @@
   </div>
 
   {% include "_entry_bar.html" %}
+  <script>window.BADGE_KEYS = ["sector", "secflow", "dib", "ema", "sflow", "pressure", "mover", "lot", "r16", "oi", "fut", "r16line", "volstrength", "dayvol", "fcline"];</script>
+  {% include "_badge_bar.html" %}
 
   <div class="main-content" style="padding-top:12px;">
     <div id="rangeBox" style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px; font-size:13px;">
@@ -667,6 +673,20 @@
 
     // DAILY inside bar of the previous trading day (blue). Turns green (Buy) / red (Sell) when today's price has broken the
     // inside bar's high (Buy) / low (Sell); "+vol" = day volume is already at or above the average daily volume.
+    // STOCK MONEY FLOW: estimated net buying (+) / selling (-) of THIS stock in crore since 09:15 (from candles, not order-book data).
+    // Green = the money flows the way the alert points (Buy with net buying, Sell with net selling), red = against it.
+    function stockFlowChipHtml(a) {
+      const f = a && a.stock_flow;
+      if (!f || typeof f.net_cr !== "number") return "";
+      const abs = Math.abs(f.net_cr), fmt = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 1 });
+      const txt = (f.net_cr > 0 ? "+" : f.net_cr < 0 ? "-" : "") + (abs >= 100 ? abs.toFixed(0) : abs.toFixed(1));
+      const tip = "Estimated net money flow of this stock from 09:15 to " + f.upto + ": buying " + fmt(f.buy_cr) + " cr vs selling " + fmt(f.sell_cr) + " cr = net " + (f.net_cr > 0 ? "+" : "") + fmt(f.net_cr) + " cr" + (f.pct !== null && f.pct !== undefined ? " (" + (f.pct > 0 ? "+" : "") + f.pct + "% of the traded value)" : "") +
+        ". First 10 minutes only (09:15-09:25, the window of the Market EYE sector flow): " + (f.first10_cr > 0 ? "+" : "") + fmt(f.first10_cr) + " cr. " + (f.ok ? "The money is flowing the way this alert points." : "The money is flowing AGAINST this alert's direction.") +
+        " Estimate only: each 5-minute candle's volume is split into buying and selling by where it closed in its range.";
+      return `<span class="sf-chip ${f.ok ? "ok" : "bad"}" title="${escapeHtml(tip)}">Flow ${txt} cr</span>`;
+    }
+    function stockFlowKey(a) { const f = a && a.stock_flow; return (f && typeof f.dir_cr === "number") ? f.dir_cr : null; }
+
     // DAILY 5 EMA trend check: green tick = the alert price is WITH the daily 5 EMA (Buy above it = uptrend confirmed,
     // Sell below it = downtrend confirmed); red cross = against it. Price = the price at the alert.
     function dailyEmaChipHtml(a) {
@@ -883,6 +903,7 @@
       if (SORT_MODE === "range") arr.sort((x, y) => ((y.range16 && y.range16.pct) || -1) - ((x.range16 && x.range16.pct) || -1));
       else if (SORT_MODE === "movex") arr.sort((x, y) => Math.abs((y.range16 && y.range16.move_x) || 0) - Math.abs((x.range16 && x.range16.move_x) || 0));
       else if (SORT_MODE === "flow") arr.sort((x, y) => { const kx = flowKey(x), ky = flowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
+      else if (SORT_MODE === "stockflow") arr.sort((x, y) => { const kx = stockFlowKey(x), ky = stockFlowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "ema5" || SORT_MODE === "ema5x") { const kf = SORT_MODE === "ema5" ? emaKey : emaKeyAgainst; arr.sort((x, y) => { const kx = kf(x), ky = kf(y); return (ky === null ? -1 : ky) - (kx === null ? -1 : kx); }); }
       else if (SORT_MODE === "dayvol") arr.sort((x, y) => ((y.day_vol && y.day_vol.x_daily) || -1) - ((x.day_vol && x.day_vol.x_daily) || -1));
       return arr;   // "status": the server already ordered them
@@ -915,14 +936,14 @@
       return `
         <div class="list-row" data-sector="${escapeHtml(a.sector || "Unclassified")}" title="${escapeHtml(a.alert_name || "")}">
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${r16BadgeHtml(a)}${rankTxt}${secChipHtml(a)}${flowChipHtml(a)}${dailyIbChipHtml(a)}${dailyEmaChipHtml(a)}${dirChipHtml(a)}${moverChipHtml(a)}${lotChipHtml(a)}${oiChipHtml(a)}${futChipHtml(a)}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol)}</span>${lvBadgeHtml(a)}${bdg("r16", r16BadgeHtml(a))}${rankTxt}${bdg("sector", secChipHtml(a))}${bdg("secflow", flowChipHtml(a))}${bdg("dib", dailyIbChipHtml(a))}${bdg("ema", dailyEmaChipHtml(a))}${bdg("sflow", stockFlowChipHtml(a))}${bdg("pressure", dirChipHtml(a))}${bdg("mover", moverChipHtml(a))}${bdg("lot", lotChipHtml(a))}${bdg("oi", oiChipHtml(a))}${bdg("fut", futChipHtml(a))}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol)}')" title="Fetch live price">&#8635;</button>
           </div>
           ${lvLineHtml(a)}
-          ${r16LineHtml(a)}
-          ${volHtml}
-          ${dayVolLineHtml(a)}
-          ${fcLineHtml(a.fc)}
+          ${bdg("r16line", r16LineHtml(a), true)}
+          ${bdg("volstrength", volHtml, true)}
+          ${bdg("dayvol", dayVolLineHtml(a), true)}
+          ${bdg("fcline", fcLineHtml(a.fc), true)}
           <div class="row-bottom">
             <span class="badges-inline">${badgesHtml}</span>
             <span class="time-inline">${escapeHtml(a.triggered_at || "")}</span>
