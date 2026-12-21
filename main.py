@@ -6601,7 +6601,11 @@ def _opt_bt_table(rows: list) -> dict:
         for mode in ("hold", "trail", "hyb"):
             rs = [r[mode][1] for r in sel]
             gain, loss = sum(x for x in rs if x > 0), -sum(x for x in rs if x < 0)
+            pcts = [r[mode][0] for r in sel]                                             # same money in every trade
+            up, down = sum(x for x in pcts if x > 0), -sum(x for x in pcts if x < 0)
             out[side][mode] = {"n": len(rs)} if not rs else {
+                "cost": round(sum(r["cost"] for r in sel) / len(sel)), "sum_pct": round(sum(pcts), 2),
+                "pf_eq": round(up / down, 2) if down > 0 else None,
                 "n": len(rs), "win_pct": round(sum(1 for x in rs if x > 0) / len(rs) * 100, 1),
                 "avg_pct": round(sum(r[mode][0] for r in sel) / len(rs), 2), "total_rs": round(sum(rs)),
                 "avg_rs": round(sum(rs) / len(rs)), "pf": round(gain / loss, 2) if loss > 0 else None}
@@ -6614,12 +6618,14 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
         _load_instrument_master()
     theta = get_theta_switch_enabled()
     cache: dict = {}
-    rows = []
+    rows, trades = [], []
+    no_contract = no_price = 0
     st["total"], st["done"] = len(items), 0
     for r in items:
         st["done"] += 1
         opt = _opt_bt_contract(_option_chain_cache.get(r["sym"]) or [], "CE" if r["cat"] == "Buy" else "PE", r["entry"], r["d"], theta)
         if not opt:
+            no_contract += 1
             continue
         key = (opt["instrument_key"], r["d"])
         if key not in cache:
@@ -6633,10 +6639,14 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
         buy_px = _opt_bt_close(cache[key], f"{start // 60:02d}:{start % 60:02d}")
         exits = {m: _opt_bt_close(cache[key], r["x_" + m]) for m in ("hold", "trail", "hyb")}
         if not buy_px or any(v is None for v in exits.values()):
+            no_price += 1
             continue
         lot = opt.get("lot_size") or 0
-        rows.append({"cat": r["cat"], **{m: (round((v - buy_px) / buy_px * 100, 2), (v - buy_px) * lot) for m, v in exits.items()}})
-    return {"table": _opt_bt_table(rows), "priced": len(rows), "total": len(items)}
+        trades.append({"d": r["d"], "hm": r["hm"], "sym": r["sym"], "cat": r["cat"], "buy": buy_px, "lot": lot,
+                       **{m: [exits[m], r["x_" + m]] for m in exits}})
+        rows.append({"cat": r["cat"], "cost": buy_px * lot, **{m: (round((v - buy_px) / buy_px * 100, 2), (v - buy_px) * lot) for m, v in exits.items()}})
+    return {"table": _opt_bt_table(rows), "priced": len(rows), "total": len(items), "no_contract": no_contract, "no_price": no_price,
+            "trades": trades, "start_capital": get_capital()}
 
 
 _t15_bt: dict = {}
