@@ -6535,7 +6535,8 @@ def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: flo
                       "hold": pct(held[0] if stop_tf == 15 else cand[-1]["c"]), "trail": pct(tr[0]), "hyb": pct(hy[0]),
                       "fired_trail": 1 if tr[2] == "TRAIL15" else 0, "fired_hyb": 1 if hy[2] == "TRAIL15" else 0,
                       "x_trail": tr[1], "x_hyb": hy[1], "stopped": 1 if tr[2] == "STOP" else 0,
-                      "x_hold": held[1] if stop_tf == 15 else cand[-1]["hm"]})
+                      "x_hold": held[1] if stop_tf == 15 else cand[-1]["hm"],
+                      "stop": a.get("stop"), "chase": a.get("chase"), "vol_x": a.get("vol_x")})
 
     def agg(rows, key):
         n = len(rows)
@@ -6606,6 +6607,42 @@ def _opt_bt_paper_events() -> list:
     return events + [(str(a["created_at"] or ""), float(a["amount"] or 0)) for a in get_capital_adjustments()]
 
 
+def _opt_bt_rules() -> dict:
+    """Today's settings that decide a Low Volume auto trade, for the "current rules" replay."""
+    auto, strategy = _lowvol_auto_cfg(), get_exit_strategy()
+    t15 = strategy in ("TRAIL15", "TRAIL15_STOP")
+    return {"max_chase": auto["max_chase_pct"], "min_vol_x": auto["min_bo_vol_x"], "buy_on": get_buy_alerts_enabled(),
+            "sell_on": get_sell_alerts_enabled(), "from": get_entry_time_filter() or "", "cutoff": get_entry_cutoff_time() or "",
+            "stop_on": not t15, "target_on": not t15 and _lv_target_cfg()["r"] > 0, "trail_on": t15 or get_trail15_exit_enabled(),
+            "prem_stop": strategy == "TRAIL15_STOP", "eod": (get_auto_exit_time() or "15:15")[:5], "vol_rule": get_volume_entry_enabled()}
+
+
+def _opt_bt_skip(r: dict, rules: dict) -> bool:
+    """True when today's auto-entry settings would not have taken this replayed breakout. Pure."""
+    hm = r["hm"][:5]
+    return (not rules["buy_on" if r["cat"] == "Buy" else "sell_on"]
+            or (r.get("chase") is not None and r["chase"] > rules["max_chase"])
+            or r.get("vol_x") is None or r["vol_x"] < rules["min_vol_x"]
+            or hm < rules["from"] or bool(rules["cutoff"] and hm >= rules["cutoff"]) or hm >= rules["eod"])
+
+
+def _opt_bt_current_exit(cs: list, r: dict, rules: dict, target: float | None) -> str | None:
+    """Start time of the 5-minute candle on which today's exit rules close the trade (15-min candle stop, target, 15-min trail,
+    exit time). Pure."""
+    cand = [k for k in cs if r["hm"][:5] <= k["hm"] < rules["eod"]]
+    if not cand:
+        return None
+    buy = r["cat"] == "Buy"
+    off = 0.0 if buy else 1e18
+    _, out, _ = _bs920_bt_trail(cand, _bs920_bt_buckets(cs), buy, r["entry"], r["stop"] if rules["stop_on"] else off,
+                                0.0 if rules["trail_on"] else 1e18, not rules["trail_on"], 15)
+    if target:                                  # the target is touched during a candle, the stop only at its close
+        hit = next((k["hm"] for k in cand if (k["h"] >= target if buy else k["l"] <= target)), None)
+        if hit and hit <= out:
+            return hit
+    return out
+
+
 def _opt_bt_table(rows: list) -> dict:
     out: dict = {}
     for side in ("All", "Buy", "Sell"):
@@ -6625,7 +6662,7 @@ def _opt_bt_table(rows: list) -> dict:
     return out
 
 
-def _opt_bt_run(items: list, token: str, st: dict) -> dict:
+def _opt_bt_run(items: list, token: str, st: dict, daily: dict) -> dict:
     """Prices each replayed Low Volume trade on its option (Buy = CE, Sell = PE), 1 lot, at the same entry and exit times."""
     if not _option_chain_cache:
         _load_instrument_master()
@@ -6635,6 +6672,7 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
     no_contract = no_price = 0
     st["total"], st["done"] = len(items), 0
     events, base = _opt_bt_paper_events(), get_capital()
+    rules = _opt_bt_rules()
     for r in items:
         st["done"] += 1
         opt = _opt_bt_contract(_option_chain_cache.get(r["sym"]) or [], "CE" if r["cat"] == "Buy" else "PE", r["entry"], r["d"], theta)
@@ -6658,10 +6696,19 @@ def _opt_bt_run(items: list, token: str, st: dict) -> dict:
         lot = opt.get("lot_size") or 0
         when = (datetime.strptime(f'{r["d"]} {r["hm"][:5]}', "%Y-%m-%d %H:%M") - IST_OFFSET).isoformat()
         trades.append({"funds": round(_opt_bt_balance(events, base, when), 2), "d": r["d"], "hm": r["hm"], "sym": r["sym"], "cat": r["cat"], "buy": buy_px, "lot": lot,
-                       **{m: [exits[m], r["x_" + m]] for m in exits}})
+                       **{m: [exits[m], r["x_" + m]] for m in exits}, "cur": None})
+        if not _opt_bt_skip(r, rules):
+            target = _lv_target_price(r["cat"], r["entry"], r["stop"]) if rules["target_on"] else None
+            out = _opt_bt_current_exit(sorted(daily.get(r["sym"], {}).get(r["d"], []), key=lambda k: k["hm"]), r, rules, target)
+            px = _opt_bt_close(cache[key], out) if out else None
+            if px and rules["prem_stop"]:                                                # strategy 17: also -2% on the premium
+                hit = next((k["hm"] for k in cache[key] if r["hm"][:5] <= k["hm"] <= out and k["l"] <= buy_px * 0.98), None)
+                px, out = (buy_px * 0.98, hit) if hit else (px, out)
+            if px:
+                trades[-1]["cur"] = [round(px, 2), out]
         rows.append({"cat": r["cat"], "cost": buy_px * lot, **{m: (round((v - buy_px) / buy_px * 100, 2), (v - buy_px) * lot) for m, v in exits.items()}})
     return {"table": _opt_bt_table(rows), "priced": len(rows), "total": len(items), "no_contract": no_contract, "no_price": no_price,
-            "trades": trades, "start_capital": get_capital()}
+            "trades": trades, "start_capital": get_capital(), "rules": rules}
 
 
 _t15_bt: dict = {}
@@ -6742,11 +6789,12 @@ def _t15_bt_worker(key: tuple, token: str) -> None:
             cs = sorted(daily.get(sym, {}).get(dd, []), key=lambda c: c["hm"])
             res = _lv_replay(cs, side) if len(cs) >= 5 else None
             if res:
-                alerts.append({"d": dd, "sym": sym, "cat": side, "src": "lv15", "hm": res["signal"], "price": res["entry"], "stop": res["stop"]})
+                alerts.append({"d": dd, "sym": sym, "cat": side, "src": "lv15", "hm": res["signal"], "price": res["entry"], "stop": res["stop"],
+                               "chase": res["chase_pct"], "vol_x": res["bo_vol_x"]})
         result = _trail15_bt_calc(daily, alerts, eod_hm, arm_pct)
         items = result.pop("lv15_items")
         try:
-            result["options"] = _opt_bt_run(items, token, st)
+            result["options"] = _opt_bt_run(items, token, st, daily)
         except Exception as e:                                                          # spot results still show
             result["options_error"] = f"{type(e).__name__}: {e}"
         st["result"] = result
