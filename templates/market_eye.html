@@ -148,7 +148,7 @@
     &nbsp; Source <select id="t15Src" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">All sources</option><option value="idx">Dashboard alerts</option><option value="lv">Low Volume signals</option><option value="lv15">Low Volume 15-min (replayed)</option><option value="bs">9:20 Setup signals</option></select>
     &nbsp; Show <select id="t15Side" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="All">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select>
     Funds <select id="t15Funds" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="paper">Paper account balance at alert time</option><option value="fixed">Fixed starting capital</option></select>
-    &nbsp; Trade list <select id="t15List" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="trail">15-min trail</option><option value="hold">Hold</option><option value="hyb">Hybrid</option></select>
+    &nbsp; Trade list <select id="t15List" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;"><option value="cur">Current rules</option><option value="trail">15-min trail</option><option value="hold">Hold</option><option value="hyb">Hybrid</option></select>
     &nbsp; Starting capital Rs <input id="t15Cap" type="number" min="0" step="10000" value="" placeholder="from settings" style="width:110px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;">
     &nbsp; Costs + slippage % <input id="t15Slip" type="number" min="0" step="0.25" value="0" style="width:64px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;">
     <button id="t15Run" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border);background:var(--green);color:#fff;cursor:pointer;margin-left:6px;">Run backtest</button>
@@ -539,6 +539,7 @@
       let day = "", free = 0, peak = 0;
       for (const t of list) {
         if (t.d !== day) { day = t.d; free = 0; }
+        if (!t[mode]) continue;                              // current rules would not take it
         if (mins(t.hm) < free) { g.busy++; continue; }
         const funds = paper ? t.funds : start + g.pnl;
         const lots = t.lot > 0 ? Math.floor(funds / (t.buy * t.lot)) : 0;
@@ -585,12 +586,14 @@
         const rs = v => (v < 0 ? "-Rs " : "Rs ") + Math.abs(Math.round(v)).toLocaleString("en-IN");
         const picked = op.trades.filter(t => side === "All" || t.cat === side);
         const paper = $("t15Funds").value === "paper", listMode = $("t15List").value;
-        const res = {}; ["hold", "trail", "hyb"].forEach(k => res[k] = t15Account(picked, k, cap, slip, paper));
+        const res = {}; ["cur", "hold", "trail", "hyb"].forEach(k => res[k] = t15Account(picked, k, cap, slip, paper));
+        const R = op.rules, curName = "CURRENT RULES (your settings)", nameOf = k => k === "cur" ? curName : lab[k];
+        const note = "Current rules: chase up to " + R.max_chase + "%, breakout volume at least " + R.min_vol_x + "x, stop " + (R.stop_on ? "15-min close" : "OFF") + ", target " + (R.target_on ? "ON" : "OFF") + ", 15-min trail " + (R.trail_on ? "ON" : "OFF") + (R.prem_stop ? " with -2% premium stop" : "") + ", exit " + R.eod + ". Passed your entry filters: " + picked.filter(t => t.cur).length + " of " + picked.length + ". Volume entry rule is " + (R.vol_rule ? "ON but NOT applied here." : "OFF.");
         const clock = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
-        h = '<h4 style="margin:28px 0 4px;">Trades taken: ' + esc(lab[listMode]) + '</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Entry</th><th>Exit</th><th>Stock</th><th>Side</th><th>Funds available</th><th>Lots</th><th>Buy premium</th><th>Sell premium</th><th>P&amp;L</th></tr></thead><tbody>' +
+        h = '<h4 style="margin:28px 0 4px;">Trades taken: ' + esc(nameOf(listMode)) + '</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Entry</th><th>Exit</th><th>Stock</th><th>Side</th><th>Funds available</th><th>Lots</th><th>Buy premium</th><th>Sell premium</th><th>P&amp;L</th></tr></thead><tbody>' +
           res[listMode].rows.map(x => "<tr><td>" + x.t.d + "</td><td>" + x.t.hm + "</td><td>" + clock(x.out) + "</td><td><b>" + esc(x.t.sym) + "</b></td><td>" + x.t.cat + "</td><td>" + rs(x.funds) + "</td><td>" + x.lots.toLocaleString("en-IN") + "</td><td>" + x.t.buy + "</td><td>" + x.sell + '</td><td class="' + cls(x.pnl) + '">' + rs(x.pnl) + "</td></tr>").join("") + "</tbody></table></div>" + h;
         h = '<h4 style="margin:12px 0 4px;">ACCOUNT replay: one trade at a time <span class="mut">(' + (paper ? "funds = paper account balance at the time of each alert" : "starting " + rs(cap) + ", compounding") + ", costs + slippage " + slip + '% per trade)</span></h4><div class="wrap"><table><thead><tr><th>Exit</th><th>Trades taken</th><th>Skipped: in a trade</th><th>Skipped: low funds</th><th>Win</th><th>Avg funds per trade</th><th>Total P&amp;L</th><th>Max drawdown</th><th>Profit factor</th><th>Largest size (lots)</th></tr></thead><tbody>' +
-          ["hold", "trail", "hyb"].map(k => { const g = res[k]; return "<tr><td><b>" + lab[k] + "</b></td><td>" + g.n + "</td><td>" + g.busy + "</td><td>" + g.short + "</td><td>" + (g.n ? (g.wins / g.n * 100).toFixed(1) + "%" : "-") + "</td><td>" + (g.n ? rs(g.funds / g.n) : "-") + '</td><td class="' + cls(g.pnl) + '">' + rs(g.pnl) + "</td><td>" + rs(g.dd) + "</td><td>" + (g.loss ? (g.gain / g.loss).toFixed(2) : "-") + "</td><td>" + g.maxLots.toLocaleString("en-IN") + "</td></tr>"; }).join("") + "</tbody></table></div>" + h;
+          ["cur", "hold", "trail", "hyb"].map(k => { const g = res[k]; return "<tr><td><b>" + nameOf(k) + "</b></td><td>" + g.n + "</td><td>" + g.busy + "</td><td>" + g.short + "</td><td>" + (g.n ? (g.wins / g.n * 100).toFixed(1) + "%" : "-") + "</td><td>" + (g.n ? rs(g.funds / g.n) : "-") + '</td><td class="' + cls(g.pnl) + '">' + rs(g.pnl) + "</td><td>" + rs(g.dd) + "</td><td>" + (g.loss ? (g.gain / g.loss).toFixed(2) : "-") + "</td><td>" + g.maxLots.toLocaleString("en-IN") + "</td></tr>"; }).join("") + '</tbody></table></div><div class="mut" style="margin-top:6px;">' + esc(note) + "</div>" + h;
       } else if (t15Last.options_error) h = '<div class="mut">Option pricing failed: ' + esc(t15Last.options_error) + "</div>" + h;
       $("t15Out").innerHTML = h;
     }
