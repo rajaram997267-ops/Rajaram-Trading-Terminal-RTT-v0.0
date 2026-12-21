@@ -573,7 +573,7 @@
   <div class="topbar">
     <div>
       <h2><span class="pulse"></span>Low Volume Scanner <span style="color: var(--muted); font-weight: 400; font-size: 14px;">RTT v0.0</span></h2>
-      <div class="sub" id="lvSub">Top F&amp;O gainers (left) and losers (right) &middot; badge = low-volume candle breakout &middot; refreshes every 10s</div>
+      <div class="sub" id="lvSub">Top F&amp;O gainers (left) and losers (right) &middot; badge = 15-min low-volume candle breakout &middot; refreshes every 10s</div>
     </div>
     <div class="controls lv-toolbar">
       <select id="listSelect" onchange="LIST_MODE=this.value; refreshLV(true);">
@@ -628,7 +628,7 @@
           <input type="checkbox" id="autoEnabled" onchange="saveAuto()"> Auto-entry on LV Breakout
         </label>
         <span id="autoStatus" style="font-size:12px; color:var(--muted);"></span>
-        <label style="font-size:12px;">Max candles old <input type="number" step="1" min="0" id="autoMaxAge" style="width:60px;" onchange="saveAuto()"></label>
+        <label style="font-size:12px;">Max 15-min candles old <input type="number" step="1" min="0" id="autoMaxAge" style="width:60px;" onchange="saveAuto()"></label>
         <label style="font-size:12px;">Max % past level <input type="number" step="0.1" min="0" id="autoChase" style="width:60px;" onchange="saveAuto()"></label>
         <label style="font-size:12px;">Min breakout vol &times; <input type="number" step="0.1" min="0" id="autoVol" style="width:60px;" onchange="saveAuto()"></label>
         <button type="button" onclick="document.getElementById('autoLog').style.display = document.getElementById('autoLog').style.display === 'none' ? 'block' : 'none'">Signal log</button>
@@ -830,7 +830,7 @@
       const dir = sell ? "below" : "above";
       const lvTxt = lv.lv_time ? `${lv.lv_time} candle: volume ${Number(lv.lv_volume).toLocaleString("en-IN")} (${lv.lv_vs_avg}&times; day avg)` : "";
       if (lv.state === "breakout") {
-        const tip = `${lvTxt}. A 5-min candle CLOSED ${dir} its ${sell ? "low" : "high"} (${lv.level}) at ${lv.bo_time}, close ${lv.bo_close}, volume ${lv.bo_vol_x}x the low-volume candle. Stop level ${lv.stop}.`;
+        const tip = `${lvTxt}. A 15-min candle CLOSED ${dir} its ${sell ? "low" : "high"} (${lv.level}) at ${lv.bo_time}, close ${lv.bo_close}, volume ${lv.bo_vol_x}x the low-volume candle. Stop level ${lv.stop}.`;
         return `<span class="lv-chip bo${sell ? " sell" : ""}" title="${escapeHtml(tip)}">LV Breakout ${sell ? "&#9660;" : "&#9650;"} ${lv.bo_time}</span>`;
       }
       if (lv.state === "waiting") {
@@ -915,7 +915,7 @@
       const sell = a.category === "Sell";
       let h = `<div class="row-lv"><span>Low-vol candle <b>${lv.lv_time}</b>${lv.lv_ib ? " (inside bar)" : ""} &middot; ${lv.lv_vs_avg}&times; avg</span>`;
       h += `<span>${sell ? "Break below" : "Break above"} <b>${inr(lv.level)}</b></span><span>Stop <b>${inr(lv.stop)}</b></span>`;
-      if (lv.state === "breakout") h += `<span>Breakout vol <b>${lv.bo_vol_x}&times;</b> &middot; ${lv.bo_ago} candle(s) ago</span>`;
+      if (lv.state === "breakout") h += `<span>Breakout vol <b>${lv.bo_vol_x}&times;</b> &middot; ${lv.bo_ago} 15-min candle(s) ago</span>`;
       if (lv.move_pct !== null && lv.move_pct !== undefined) h += `<span>From level <b class="${lv.move_pct >= 0 ? "pos" : "neg"}">${lv.move_pct > 0 ? "+" : ""}${lv.move_pct}%</b></span>`;
       return h + "</div>";
     }
@@ -979,7 +979,7 @@
         noteEl.textContent = d.note || "";
         document.getElementById("lvSub").innerHTML = "Top F&amp;O gainers (left) and losers (right) &middot; " +
           (d.mode === "snapshot" ? `list frozen at ${escapeHtml(d.snapshot_at || "09:30")}` : `live list as of ${escapeHtml(d.as_of || "-")}`) +
-          " &middot; badge = low-volume candle breakout &middot; refreshes every 10s";
+          " &middot; badge = 15-min low-volume candle breakout &middot; refreshes every 10s";
         LASTDATA = d;
         renderLV(d);
       } catch (err) { console.error("Low volume refresh failed", err); }

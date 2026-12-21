@@ -93,7 +93,7 @@
     <b>How to read it:</b> every row of the Result table uses the same trades (when the box above is ticked), so the numbers are directly comparable. "Best on" counts the trades where that rule had the highest % (ties count for each). "What actually ran" is what your trades really made, which mixes in whatever strategy was active on each day.
     "+ -2% stop" rows are the same rule with the 5-EMA trail's hard -2% stop-loss on the option added underneath: whichever fires first wins. Comparing a rule with its "+ -2% stop" row shows how much of the 5-EMA result is just the stop.
     <b>Approximations:</b> each exit is priced at the option's 1-minute close at the signal time, with no slippage or charges. FIB touches use the underlying's 1-minute highs/lows. The RSI/EMA settings used are the ones currently in Settings, not necessarily those active on the day. Trades whose option contract has expired may have no price data and are listed as "no data" in the count above.
-    <b>Candle-stop rows:</b> "Inside-bar / Low Volume candle stop" put the stop on the STOCK (a 5-min close beyond the inside bar's / low-volume candle's low for a Buy, high for a Sell, found as the live app finds it at entry), and the "+ 2R target" versions exit when the stock moves 2 x the stop distance in your favour. The exit itself is priced on the option. They exist only on trades where that candle was there at entry, so they are measured in their own tables on those same trades (the 2R target is applied to both sides here, unlike the Sell-only Settings option). The live ~30 s delay before a stop exit is not modelled.
+    <b>Candle-stop rows:</b> "Inside-bar / Low Volume candle stop" put the stop on the STOCK (a 5-min close for the inside bar, a 15-min close for low volume, beyond that candle's low for a Buy, high for a Sell, found as the live app finds it at entry), and the "+ 2R target" versions exit when the stock moves 2 x the stop distance in your favour. The exit itself is priced on the option. They exist only on trades where that candle was there at entry, so they are measured in their own tables on those same trades (the 2R target is applied to both sides here, unlike the Sell-only Settings option). The live ~30 s delay before a stop exit is not modelled.
     A rule needs roughly 30 or more trades before its numbers mean much.
   </div>
 
@@ -182,7 +182,7 @@
     const base = ts.filter(t => ok(t, key));
     let h = "<h3>" + esc(title) + "</h3>";
     if (!base.length) return h + '<div class="sub">No trade in this view had this setup at entry yet - press Replay new trades to compute it.</div>';
-    h += '<div class="sub">' + base.length + " trades where the setup existed at entry. The stop is on the stock (5-min close beyond the candle); the exit is priced on the option.</div>";
+    h += '<div class="sub">' + base.length + " trades where the setup existed at entry. The stop is on the stock (close beyond the candle: 5-min inside bar, 15-min low volume); the exit is priced on the option.</div>";
     h += '<div class="wrap"><table>' + HEAD + "<tbody>";
     DATA.strategies.forEach(s => {
       const rr = base.filter(t => ok(t, s.id));
