@@ -1,4 +1,10 @@
 <!doctype html>
+{% macro src_badge(t) -%}
+{%- set sn = t.scan_name or '' -%}{%- set an = t.alert_name or '' -%}
+{%- if sn == 'Low Volume Scanner' or an == 'Low Volume breakout' -%}<span class="src-badge src-lv">LOW VOLUME</span>
+{%- elif sn.startswith('9:20') or an.startswith('9:20') -%}<span class="src-badge src-920">9:20 SETUP</span>
+{%- elif sn or an -%}<span class="src-badge src-index">INDEX</span>{%- endif -%}
+{%- endmacro %}
 <html lang="en">
 <head>
   <script>(function(){try{var t=localStorage.getItem('rtt-theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
@@ -270,7 +276,20 @@
       border: none;
       border-top: 1px solid var(--border);
     }
+    .src-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 4px; font-size: 10px; font-weight: 700; white-space: nowrap; vertical-align: middle; }
+    .src-index { background: #ffd600; color: #000; }
+    .src-920 { background: #e53935; color: #fff; }
+    .src-lv { background: #1e88e5; color: #fff; }
   </style>
+<script>
+  // Which page opened the trade (same rule as the server-side src_badge macro).
+  function srcBadge(t) {
+    const sn = t.scan_name || "", an = t.alert_name || "";
+    if (sn === "Low Volume Scanner" || an === "Low Volume breakout") return '<span class="src-badge src-lv">LOW VOLUME</span>';
+    if (sn.startsWith("9:20") || an.startsWith("9:20")) return '<span class="src-badge src-920">9:20 SETUP</span>';
+    return (sn || an) ? '<span class="src-badge src-index">INDEX</span>' : "";
+  }
+</script>
 </head>
 <body>
   <div class="topbar">
@@ -337,7 +356,7 @@
       </tr>
       {% for t in open_trades %}
       <tr>
-        <td>{{ t.symbol }}{% if t.paper_option_label %}<div class="sub" style="font-size:11px;" title="{{ t.paper_option_label }}">{{ t.paper_option_label }}</div>{% endif %}{% if t.rule_note %}<div class="sub" style="font-size:10px;opacity:.85" title="{{ t.rule_note }}">{{ t.rule_note }}</div>{% endif %}{% if t.volume %}<div class="vol-line"><span class="vol-pill {{ t.volume.label|lower }}" title="{{ 'Buy' if t.direction == 'Buy' else 'Sell' }}-side directional volume is {{ t.volume.ratio }}x its usual level for this time of day{% if t.entry_volume_label %}. At entry: {{ t.entry_volume_label }} ({{ t.entry_volume_ratio }}x){% endif %}. Estimated from candle structure, not true buy/sell volume. Latest closed 5-min candle, as of {{ t.volume.asof }}.">Vol {{ t.volume.label }} &middot; {{ t.volume.ratio }}&times;</span><span>as of {{ t.volume.asof }}</span></div>{% endif %}</td>
+        <td>{{ t.symbol }}{{ src_badge(t) }}{% if t.paper_option_label %}<div class="sub" style="font-size:11px;" title="{{ t.paper_option_label }}">{{ t.paper_option_label }}</div>{% endif %}{% if t.rule_note %}<div class="sub" style="font-size:10px;opacity:.85" title="{{ t.rule_note }}">{{ t.rule_note }}</div>{% endif %}{% if t.volume %}<div class="vol-line"><span class="vol-pill {{ t.volume.label|lower }}" title="{{ 'Buy' if t.direction == 'Buy' else 'Sell' }}-side directional volume is {{ t.volume.ratio }}x its usual level for this time of day{% if t.entry_volume_label %}. At entry: {{ t.entry_volume_label }} ({{ t.entry_volume_ratio }}x){% endif %}. Estimated from candle structure, not true buy/sell volume. Latest closed 5-min candle, as of {{ t.volume.asof }}.">Vol {{ t.volume.label }} &middot; {{ t.volume.ratio }}&times;</span><span>as of {{ t.volume.asof }}</span></div>{% endif %}</td>
         <td class="direction-{{ t.direction|lower }}">{{ t.direction }}</td>
         <td>{{ t.quantity }}{% if t.target1_hit_time %}<div class="sub" style="font-size:11px; color: var(--gold);">T1: {{ t.target1_qty }} @ {{ t.target1_exit_price|inr }}</div>{% endif %}</td>
         <td>{{ t.entry_price|inr }}</td>
@@ -384,7 +403,7 @@
             </tr>
             {% for t in group.trades %}
             <tr>
-              <td>{{ t.symbol }}{% if t.paper_option_label %}<div class="sub" style="font-size:11px;" title="{{ t.paper_option_label }}">{{ t.paper_option_label }}</div>{% endif %}{% if t.rule_note %}<div class="sub" style="font-size:10px;opacity:.85" title="{{ t.rule_note }}">{{ t.rule_note }}</div>{% endif %}</td>
+              <td>{{ t.symbol }}{{ src_badge(t) }}{% if t.paper_option_label %}<div class="sub" style="font-size:11px;" title="{{ t.paper_option_label }}">{{ t.paper_option_label }}</div>{% endif %}{% if t.rule_note %}<div class="sub" style="font-size:10px;opacity:.85" title="{{ t.rule_note }}">{{ t.rule_note }}</div>{% endif %}</td>
               <td class="direction-{{ t.direction|lower }}">{{ t.direction }}</td>
               <td>{{ t.quantity }}</td>
               <td>{{ t.entry_price|inr }}</td>
@@ -491,7 +510,7 @@
         const entryRsiText = (t.entry_rsi === null || t.entry_rsi === undefined) ? "-" : t.entry_rsi;
         return `
         <tr>
-          <td>${escapeHtml(t.symbol)}${t.paper_option_label ? `<div class="sub" style="font-size:11px;" title="${escapeHtml(t.paper_option_label)}">${escapeHtml(t.paper_option_label)}</div>` : ""}${t.rule_note ? `<div class="sub" style="font-size:10px;opacity:.85" title="${escapeHtml(t.rule_note)}">${escapeHtml(t.rule_note)}</div>` : ""}${volPillHTML(t)}</td>
+          <td>${escapeHtml(t.symbol)}${srcBadge(t)}${t.paper_option_label ? `<div class="sub" style="font-size:11px;" title="${escapeHtml(t.paper_option_label)}">${escapeHtml(t.paper_option_label)}</div>` : ""}${t.rule_note ? `<div class="sub" style="font-size:10px;opacity:.85" title="${escapeHtml(t.rule_note)}">${escapeHtml(t.rule_note)}</div>` : ""}${volPillHTML(t)}</td>
           <td class="direction-${t.direction.toLowerCase()}">${t.direction}</td>
           <td>${t.quantity}${t.target1_hit_time ? `<div class="sub" style="font-size:11px; color: var(--gold);">T1: ${t.target1_qty} @ ${inr(t.target1_exit_price)}</div>` : ""}</td>
           <td>${inr(t.entry_price)}</td>
@@ -563,7 +582,7 @@
           const exitRsiText = (t.exit_rsi === null || t.exit_rsi === undefined) ? "-" : t.exit_rsi;
           return `
             <tr>
-              <td>${escapeHtml(t.symbol)}${t.paper_option_label ? `<div class="sub" style="font-size:11px;" title="${escapeHtml(t.paper_option_label)}">${escapeHtml(t.paper_option_label)}</div>` : ""}${t.rule_note ? `<div class="sub" style="font-size:10px;opacity:.85" title="${escapeHtml(t.rule_note)}">${escapeHtml(t.rule_note)}</div>` : ""}</td>
+              <td>${escapeHtml(t.symbol)}${srcBadge(t)}${t.paper_option_label ? `<div class="sub" style="font-size:11px;" title="${escapeHtml(t.paper_option_label)}">${escapeHtml(t.paper_option_label)}</div>` : ""}${t.rule_note ? `<div class="sub" style="font-size:10px;opacity:.85" title="${escapeHtml(t.rule_note)}">${escapeHtml(t.rule_note)}</div>` : ""}</td>
               <td class="direction-${t.direction.toLowerCase()}">${t.direction}</td>
               <td>${t.quantity}</td>
               <td>${inr(t.entry_price)}</td>
