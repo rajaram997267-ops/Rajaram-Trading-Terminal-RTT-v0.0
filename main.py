@@ -6529,12 +6529,13 @@ def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: flo
         tr = _bs920_bt_trail(cand, bk, buy, entry, stop, entry * arm_pct / 100.0, False, stop_tf)
         hy = _bs920_bt_trail(cand, bk, buy, entry, stop, entry * arm_pct / 100.0, True, stop_tf) if arm_pct > 0 else tr
         if stop_tf == 15:                                                # "hold" = the 15-minute stop only
-            held = next(((b["c"], "", "STOP") for s, b in sorted(bk.items()) if s >= mm - mm % 5 and s + 15 <= int(eod_hm[:2]) * 60 + int(eod_hm[3:])
-                         and b["last"] >= s + 10 and ((b["c"] < stop) if buy else (b["c"] > stop))), (cand[-1]["c"], "", "EOD"))
+            held = next(((b["c"], f"{(s + 10) // 60:02d}:{(s + 10) % 60:02d}", "STOP") for s, b in sorted(bk.items()) if s >= mm - mm % 5 and s + 15 <= int(eod_hm[:2]) * 60 + int(eod_hm[3:])
+                         and b["last"] >= s + 10 and ((b["c"] < stop) if buy else (b["c"] > stop))), (cand[-1]["c"], cand[-1]["hm"], "EOD"))
         items.append({"d": a["d"], "sym": a["sym"], "cat": a["cat"], "src": a["src"], "hm": a["hm"][:5], "entry": round(entry, 2),
                       "hold": pct(held[0] if stop_tf == 15 else cand[-1]["c"]), "trail": pct(tr[0]), "hyb": pct(hy[0]),
                       "fired_trail": 1 if tr[2] == "TRAIL15" else 0, "fired_hyb": 1 if hy[2] == "TRAIL15" else 0,
-                      "x_trail": tr[1], "x_hyb": hy[1], "stopped": 1 if tr[2] == "STOP" else 0})
+                      "x_trail": tr[1], "x_hyb": hy[1], "stopped": 1 if tr[2] == "STOP" else 0,
+                      "x_hold": held[1] if stop_tf == 15 else cand[-1]["hm"]})
 
     def agg(rows, key):
         n = len(rows)
@@ -6555,7 +6556,87 @@ def _trail15_bt_calc(days_candles: dict, alerts: list, eod_hm: str, arm_pct: flo
             sel = [r for r in items if ((src == "All" and r["src"] != "lv15") or r["src"] == src) and (side == "All" or r["cat"] == side)]
             table[src][side] = {k: agg(sel, k) for k in ("hold", "trail", "hyb")}
     latest = sorted(items, key=lambda r: (r["d"], r["hm"]), reverse=True)[:200]
-    return {"table": table, "alerts": len(items), "days": len({r["d"] for r in items}), "no_data": no_data, "arm_pct": arm_pct, "eod": eod_hm, "rows": latest}
+    return {"table": table, "alerts": len(items), "days": len({r["d"] for r in items}), "no_data": no_data, "arm_pct": arm_pct, "eod": eod_hm, "rows": latest,
+            "lv15_items": [r for r in items if r["src"] == "lv15"]}
+
+
+def _opt_bt_contract(contracts: list, opt_type: str, price: float, day: str, theta_switch: bool) -> dict | None:
+    """The monthly ATM contract for a past day, from the contracts still listed today (expired ones are not available). Pure."""
+    monthly: dict = {}
+    for k in contracts:
+        m = k["expiry"][:7]
+        if k["expiry"] > monthly.get(m, ""):
+            monthly[m] = k["expiry"]
+    ups = sorted(e for e in monthly.values() if e >= day)
+    if not ups:
+        return None
+    exp = ups[0]
+    d0 = datetime.strptime(day, "%Y-%m-%d").date()
+    if theta_switch and (datetime.strptime(exp, "%Y-%m-%d").date() - d0).days <= 15:     # back half of the monthly cycle
+        if len(ups) < 2:
+            return None
+        exp = ups[1]
+    if (datetime.strptime(exp, "%Y-%m-%d").date() - d0).days > 65:                       # the real contract of that day has expired
+        return None
+    pool = [k for k in contracts if k["expiry"] == exp and k["opt_type"] == opt_type]
+    return min(pool, key=lambda k: abs(k["strike"] - price)) if pool else None
+
+
+def _opt_bt_close(candles: list, hm: str) -> float | None:
+    """Option close of the 5-minute candle starting at hm, or the latest one up to 15 minutes older. Pure."""
+    want = int(hm[:2]) * 60 + int(hm[3:5])
+    best = None
+    for k in candles:
+        m = int(k["hm"][:2]) * 60 + int(k["hm"][3:5])
+        if want - 15 <= m <= want:
+            best = k["c"]
+    return best
+
+
+def _opt_bt_table(rows: list) -> dict:
+    out: dict = {}
+    for side in ("All", "Buy", "Sell"):
+        sel = [r for r in rows if side == "All" or r["cat"] == side]
+        out[side] = {}
+        for mode in ("hold", "trail", "hyb"):
+            rs = [r[mode][1] for r in sel]
+            gain, loss = sum(x for x in rs if x > 0), -sum(x for x in rs if x < 0)
+            out[side][mode] = {"n": len(rs)} if not rs else {
+                "n": len(rs), "win_pct": round(sum(1 for x in rs if x > 0) / len(rs) * 100, 1),
+                "avg_pct": round(sum(r[mode][0] for r in sel) / len(rs), 2), "total_rs": round(sum(rs)),
+                "avg_rs": round(sum(rs) / len(rs)), "pf": round(gain / loss, 2) if loss > 0 else None}
+    return out
+
+
+def _opt_bt_run(items: list, token: str, st: dict) -> dict:
+    """Prices each replayed Low Volume trade on its option (Buy = CE, Sell = PE), 1 lot, at the same entry and exit times."""
+    if not _option_chain_cache:
+        _load_instrument_master()
+    theta = get_theta_switch_enabled()
+    cache: dict = {}
+    rows = []
+    st["total"], st["done"] = len(items), 0
+    for r in items:
+        st["done"] += 1
+        opt = _opt_bt_contract(_option_chain_cache.get(r["sym"]) or [], "CE" if r["cat"] == "Buy" else "PE", r["entry"], r["d"], theta)
+        if not opt:
+            continue
+        key = (opt["instrument_key"], r["d"])
+        if key not in cache:
+            try:
+                cache[key] = sorted((_bs920_candle(k) for k in _bs920_bt_range(opt["instrument_key"], token, "minutes/5", r["d"], r["d"])
+                                     if str(k[0])[:10] == r["d"]), key=lambda k: k["hm"])
+            except Exception:
+                cache[key] = []
+            time.sleep(0.12)
+        start = int(r["hm"][:2]) * 60 + int(r["hm"][3:5]) - 5                            # entry = close of the breakout candle
+        buy_px = _opt_bt_close(cache[key], f"{start // 60:02d}:{start % 60:02d}")
+        exits = {m: _opt_bt_close(cache[key], r["x_" + m]) for m in ("hold", "trail", "hyb")}
+        if not buy_px or any(v is None for v in exits.values()):
+            continue
+        lot = opt.get("lot_size") or 0
+        rows.append({"cat": r["cat"], **{m: (round((v - buy_px) / buy_px * 100, 2), (v - buy_px) * lot) for m, v in exits.items()}})
+    return {"table": _opt_bt_table(rows), "priced": len(rows), "total": len(items)}
 
 
 _t15_bt: dict = {}
@@ -6637,7 +6718,13 @@ def _t15_bt_worker(key: tuple, token: str) -> None:
             res = _lv_replay(cs, side) if len(cs) >= 5 else None
             if res:
                 alerts.append({"d": dd, "sym": sym, "cat": side, "src": "lv15", "hm": res["signal"], "price": res["entry"], "stop": res["stop"]})
-        st["result"] = _trail15_bt_calc(daily, alerts, eod_hm, arm_pct)
+        result = _trail15_bt_calc(daily, alerts, eod_hm, arm_pct)
+        items = result.pop("lv15_items")
+        try:
+            result["options"] = _opt_bt_run(items, token, st)
+        except Exception as e:                                                          # spot results still show
+            result["options_error"] = f"{type(e).__name__}: {e}"
+        st["result"] = result
         st["state"] = "done"
     except Exception as e:
         st["state"], st["error"] = "error", f"{type(e).__name__}: {e}"
