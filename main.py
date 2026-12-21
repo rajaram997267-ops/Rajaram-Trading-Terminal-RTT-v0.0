@@ -4456,6 +4456,109 @@ def _attach_daily_ema5(items: list, date_str: str, token: str | None) -> None:
 
 
 
+# ---------------------------------------------------------------------------
+# STOCK MONEY FLOW (badge + sort on the Dashboard, Low Volume and 9:20 Setup pages). The estimated NET buying (+) or selling (-)
+# of each alerted STOCK in crore, from 09:15 up to its latest COMPLETED 5-minute candle (the whole day once the market has
+# closed). It is the same estimate behind Market EYE's sector flow: each 5-minute candle's volume is split into buying and
+# selling by where the candle closed in its high-low range (_directional_pressure) and valued at the candle's close. It is an
+# estimate from candles, not real order-book data. 'first10_cr' is the net of the first two candles (09:15-09:25), the exact
+# window of the sector figure on Market EYE. dir_cr = net in the ALERT's direction (+ = money flowing the way the alert points).
+# Candles are fetched in a background thread; today's figure is refreshed at most every STOCK_FLOW_TTL seconds (the old value keeps
+# showing meanwhile), a past day is fetched once. Only the small result is cached, never the candles.
+# ---------------------------------------------------------------------------
+STOCK_FLOW_TTL = 120
+STOCK_FLOW_BATCH = 40                   # most stocks fetched per background pass (the rest follow on the next refresh)
+_stock_flow_cache: dict = {}            # (symbol, date) -> (fetched_at, info | None, "ok" | "err")
+_stock_flow_lock = threading.Lock()
+_stock_flow_busy: set = set()
+
+
+def _stock_flow_calc(raw5: list, date_str: str, now_ist: datetime) -> dict | None:
+    """Net money flow of one stock for date_str from its 5-minute candles [ts, o, h, l, c, v, ...]. Pure function."""
+    buy_v = sell_v = first_net = 0.0
+    n, last_end = 0, None
+    for c in sorted(raw5, key=lambda r: str(r[0])):
+        ts = str(c[0])
+        hm = ts[11:16]
+        if ts[:10] != date_str or hm < "09:15" or hm >= "15:30":
+            continue
+        end = datetime.strptime(f"{date_str} {hm}", "%Y-%m-%d %H:%M") + timedelta(minutes=5)
+        if end > now_ist:
+            continue                                                     # a candle still forming is not counted
+        px = float(c[4] or 0)
+        if px <= 0:
+            continue
+        b, s = _directional_pressure(c[2], c[3], c[4], c[5])
+        buy_v += b * px
+        sell_v += s * px
+        if hm < "09:25":
+            first_net += (b - s) * px
+        n += 1
+        last_end = end
+    if not n:
+        return None
+    tot = buy_v + sell_v
+    return {"net_cr": round((buy_v - sell_v) / 1e7, 2), "buy_cr": round(buy_v / 1e7, 2), "sell_cr": round(sell_v / 1e7, 2),
+            "pct": round((buy_v - sell_v) / tot * 100.0, 1) if tot > 0 else None, "first10_cr": round(first_net / 1e7, 2),
+            "upto": last_end.strftime("%H:%M"), "candles": n}
+
+
+def _stock_flow_view(info: dict | None, category: str | None) -> dict | None:
+    """The row's badge data: the flow facts plus dir_cr (net in the alert's direction) and ok (the money flows the alert's way). Pure function."""
+    if not info or category not in ("Buy", "Sell"):
+        return None
+    out = dict(info)
+    out["dir_cr"] = round(info["net_cr"] * (1.0 if category == "Buy" else -1.0), 2)
+    out["ok"] = out["dir_cr"] > 0
+    return out
+
+
+def _stock_flow_worker(symbols: list, date_str: str, token: str) -> None:
+    try:
+        live = date_str == _ist_today_str()
+        for sym in symbols:
+            key = get_instrument_key(sym)
+            if not key:
+                _stock_flow_cache[(sym, date_str)] = (time.time(), None, "ok")
+                continue
+            q = urllib.parse.quote(key, safe="|")
+            url = (f"https://api.upstox.com/v3/historical-candle/intraday/{q}/minutes/5" if live
+                   else f"https://api.upstox.com/v3/historical-candle/{q}/minutes/5/{date_str}/{date_str}")
+            try:
+                _stock_flow_cache[(sym, date_str)] = (time.time(), _stock_flow_calc(_vol_fetch_candles(url, token) or [], date_str,
+                                                                                   datetime.utcnow() + IST_OFFSET), "ok")
+            except Exception:
+                _stock_flow_cache[(sym, date_str)] = (time.time(), None, "err")
+            time.sleep(0.12)
+    finally:
+        with _stock_flow_lock:
+            _stock_flow_busy.difference_update((s, date_str) for s in symbols)
+
+
+def _attach_stock_flow(items: list, date_str: str, token: str | None) -> None:
+    """Adds 'stock_flow' to every alert / row (None when not known yet)."""
+    now_ist = datetime.utcnow() + IST_OFFSET
+    refresh = date_str == now_ist.strftime("%Y-%m-%d") and now_ist.strftime("%H:%M") < "15:40"       # only an open day keeps changing
+    syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol")}
+    if token and syms:
+        with _stock_flow_lock:
+            todo = []
+            for s_ in sorted(syms):
+                ent = _stock_flow_cache.get((s_, date_str))
+                stale = (ent is None or (ent[2] == "err" and time.time() - ent[0] > 300)
+                         or (refresh and time.time() - ent[0] > STOCK_FLOW_TTL))
+                if stale and (s_, date_str) not in _stock_flow_busy:
+                    todo.append(s_)
+            todo = todo[:STOCK_FLOW_BATCH]
+            if todo:
+                _stock_flow_busy.update((s_, date_str) for s_ in todo)
+                threading.Thread(target=_stock_flow_worker, args=(todo, date_str, token), daemon=True, name="stock-flow").start()
+    for a in items:
+        ent = _stock_flow_cache.get(((a.get("symbol") or "").strip().upper(), date_str))
+        a["stock_flow"] = _stock_flow_view(ent[1] if ent and ent[2] == "ok" else None, a.get("category"))
+
+
+
 _ib_log_state: dict = {}              # (date, symbol, category) -> live state of one noted break
 _ib_log_lock = threading.Lock()
 
@@ -6152,6 +6255,30 @@ def api_backtest_lock():
     return jsonify(_bt_lock_status())
 
 
+def _badge_keys_clean(value) -> list:
+    """The saved list of hidden badge keys from a request: at most 40 short [a-z0-9_] strings, no duplicates. Pure function."""
+    out: list = []
+    for k in (value if isinstance(value, list) else []):
+        if isinstance(k, str) and 0 < len(k) <= 30 and all(c.islower() or c.isdigit() or c == "_" for c in k) and k not in out:
+            out.append(k)
+    return out[:40]
+
+
+@app.route("/api/badge-visibility", methods=["GET", "POST"])
+def api_badge_visibility():
+    """The badge ribbon on the Dashboard / Low Volume / 9:20 pages. GET -> {hidden: [keys]}. POST {hidden: [keys]} saves it.
+    Display only: it changes what the cards show, never an alert, a trade or a rule."""
+    if request.method == "POST":
+        hidden = _badge_keys_clean((request.get_json(silent=True) or {}).get("hidden"))
+        set_setting("badge_hidden", json.dumps(hidden))
+        return jsonify({"hidden": hidden})
+    try:
+        hidden = _badge_keys_clean(json.loads(get_setting("badge_hidden", "[]") or "[]"))
+    except (ValueError, TypeError):
+        hidden = []
+    return jsonify({"hidden": hidden})
+
+
 
 # ---------------------------------------------------------------------------
 # DAILY 5-EMA BACKTEST (Market EYE). For every Buy / Sell alert received so far - Dashboard (Chartink) alerts, Low Volume
@@ -6271,7 +6398,7 @@ def _ema5_bt_worker(days: int, token: str) -> None:
                                  "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC", (lo_t, hi_t)).fetchall()
             trows = conn.execute("SELECT symbol, direction, entry_time, pnl, pnl_pct, scan_name, alert_name FROM paper_trades "
                                  "WHERE pnl IS NOT NULL AND entry_time >= ? AND entry_time < ?", (lo_t, hi_t)).fetchall()
-            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'lowvol_signals_%' OR key LIKE 'bs920_signals_%'").fetchall()
+            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE ? OR key LIKE ?", ("lowvol_signals_%", "bs920_signals_%")).fetchall()   # % goes in as a parameter: a literal % in the SQL text is read as a placeholder by the driver
         for r in arows:
             a = dict(r)
             cat = categorize(a)
@@ -6439,7 +6566,7 @@ def _t15_bt_worker(key: tuple, token: str) -> None:
         with get_db() as conn:
             arows = conn.execute("SELECT symbol, trigger_price, scan_name, alert_name, created_at FROM alerts "
                                  "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC", (lo_t, hi_t)).fetchall()
-            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'lowvol_signals_%' OR key LIKE 'bs920_signals_%'").fetchall()
+            srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE ? OR key LIKE ?", ("lowvol_signals_%", "bs920_signals_%")).fetchall()   # % goes in as a parameter: a literal % in the SQL text is read as a placeholder by the driver
         for r in arows:
             a = dict(r)
             cat = categorize(a)
@@ -12162,6 +12289,7 @@ def index():
             _attach_sector_flow(_items, selected_date)
             _attach_daily_ib(_items, selected_date, access_token)
             _attach_daily_ema5(_items, selected_date, access_token)
+            _attach_stock_flow(_items, selected_date, access_token)
             _attach_ib5_lowvol(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
             _attach_oi_trend(_items, access_token, selected_date == today_str)
@@ -12256,6 +12384,7 @@ def api_alerts():
     _attach_sector_flow(merged_alerts, selected_date)
     _attach_daily_ib(merged_alerts, selected_date, access_token)
     _attach_daily_ema5(merged_alerts, selected_date, access_token)
+    _attach_stock_flow(merged_alerts, selected_date, access_token)
     _attach_ib5_lowvol(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
     _attach_oi_trend(merged_alerts, access_token, selected_date == today_str)
@@ -13082,6 +13211,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_sector_flow(both, today)
         _attach_daily_ib(both, today, token)
         _attach_daily_ema5(both, today, token)
+        _attach_stock_flow(both, today, token)
         _attach_ib5_lowvol(both, today, token)
         _attach_fno_rank(both, token, True)
         _attach_oi_trend(both, token, True)
@@ -13385,6 +13515,7 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         _attach_sector_flow(rows, today)
         _attach_daily_ib(rows, today, token)
         _attach_daily_ema5(rows, today, token)
+        _attach_stock_flow(rows, today, token)
         _attach_ib5_lowvol(rows, today, token)
         _attach_fno_rank(rows, token, True)
         _attach_oi_trend(rows, token, True)
