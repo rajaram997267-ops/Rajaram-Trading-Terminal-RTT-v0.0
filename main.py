@@ -2451,7 +2451,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                 elif entry_strategy in ("LV_STOP", "IB_STOP"):
                                     sl_note = (
                                         "Low Volume / inside-bar trade: no broker-side stop placed - the stop is the signal candle's "
-                                        "(low-volume or inside-bar) low (Buy) / high (Sell) on the stock; this app sells at market when a 5-min candle CLOSES beyond it. "
+                                        "(low-volume or inside-bar) low (Buy) / high (Sell) on the stock; this app sells at market when a candle CLOSES beyond it (15-min low volume, 5-min inside bar). "
                                         "No safety net if this app goes down."
                                     )
                                 elif entry_strategy == "TRAIL15":
@@ -6688,14 +6688,20 @@ def _lv_replay(candles: list, side: str) -> dict | None:
         chase = ((entry - level) / level * 100.0) * (1 if buy else -1) if level else None
         best, stop_hit = 0.0, None
         last_close = entry
-        for c in candles[k:]:
+        rest = candles[k:]
+        closes15 = {b["hm"]: b["c"] for b in _lv_15m(candles)}
+        for c in rest:
             if c["hm"] >= LV_EOD_HM:
                 break
             fav = ((c["h"] - entry) if buy else (entry - c["l"])) / entry * 100.0
             best = max(best, fav)
             last_close = c["c"]
-            if (buy and c["c"] < stop) or ((not buy) and c["c"] > stop):
-                stop_hit = {"hm": c["hm"], "pct": round(((c["c"] - entry) if buy else (entry - c["c"])) / entry * 100.0, 2)}
+            m = int(c["hm"][:2]) * 60 + int(c["hm"][3:])
+            start = m - (m - T15_FIRST_MIN) % 15
+            hm15 = f"{start // 60:02d}:{start % 60:02d}"
+            close = closes15.get(hm15) if m - start == 10 else None      # judged only when the 15-min candle completes
+            if close is not None and ((buy and close < stop) or ((not buy) and close > stop)):
+                stop_hit = {"hm": hm15, "pct": round(((close - entry) if buy else (entry - close)) / entry * 100.0, 2)}
                 break
         eod_pct = round(((last_close - entry) if buy else (entry - last_close)) / entry * 100.0, 2)
         return {"side": side, "signal": sig_hm, "lv_time": a.get("lv_time"), "entry": round(entry, 2), "stop": stop,
@@ -12613,7 +12619,7 @@ def api_chart(symbol):
 
 # ---------------------------------------------------------------------------
 # Low Volume scanner (page: /low-volume).
-# Idea: after 09:30, a 5-min candle with the day's LOWEST volume is a pause; the
+# Idea: after 09:30, a 15-min candle with the day's LOWEST volume is a pause; the
 # breakout of that candle in the direction of the day's mover (above its high for
 # a Top Gainer = Buy, below its low for a Top Loser = Sell) has given good
 # momentum. The page lists the top F&O gainers (left) and losers (right) - frozen
@@ -12720,8 +12726,28 @@ def _lowvol_closed_candles(symbol: str, token: str, slot: str, now_min: int, tod
         closed.append({"hm": hm, "o": float(c[1]), "h": float(c[2]), "l": float(c[3]), "c": float(c[4]), "v": float(c[5] or 0)})
     if len(_lowvol_cache) > 400:
         _lowvol_cache.clear()
-    _lowvol_cache[symbol] = (slot, closed)
+    due = now_min - now_min % 5 - 5                       # start of the newest 5-min candle that should exist by now
+    late = 9 * 60 + 15 <= due <= 15 * 60 + 25 and (not closed or int(closed[-1]["hm"][:2]) * 60 + int(closed[-1]["hm"][3:]) < due)
+    _lowvol_cache[symbol] = ("" if late else slot, closed)     # "" = read again on the next pass
     return closed
+
+
+def _lv_15m(candles: list) -> list:
+    """15-minute candles (09:15, 09:30, ...) built from closed 5-minute candles. A 15-minute candle is used only once its last
+    5-minute part (or any later candle) is present, so a half-formed one is never read. Pure function."""
+    out, latest = {}, -1
+    for c in candles:
+        m = int(c["hm"][:2]) * 60 + int(c["hm"][3:])
+        if m < T15_FIRST_MIN:
+            continue
+        latest = max(latest, m)
+        start = m - (m - T15_FIRST_MIN) % 15
+        a = out.get(start)
+        if a is None:
+            out[start] = {**c, "hm": f"{start // 60:02d}:{start % 60:02d}"}
+        else:
+            a["h"], a["l"], a["c"], a["v"] = max(a["h"], c["h"]), min(a["l"], c["l"]), c["c"], a["v"] + c["v"]
+    return [a for start, a in sorted(out.items()) if latest >= start + 10]
 
 
 def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
@@ -12730,8 +12756,9 @@ def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
     waiting (low-volume candle found, no close beyond either side yet), failed (a candle closed beyond the
     OPPOSITE side first), none (no valid low-volume candle yet)."""
     out: dict = {"state": "none"}
-    if not closed or len(closed) < 4:
-        out["note"] = "Too early - fewer than 4 closed 5-min candles"
+    closed = _lv_15m(closed or [])                        # closed = 5-min candles in, the rule runs on 15-min candles
+    if len(closed) < 2:
+        out["note"] = "Too early - fewer than 2 closed 15-min candles"
         return out
     vols = [c["v"] for c in closed]
     cand = [i for i, v in enumerate(vols) if v > 0]
@@ -12752,7 +12779,7 @@ def _lowvol_analyze(closed: list | None, side: str, ltp: float | None) -> dict:
         "lv_vs_avg": round(lv["v"] / avg, 2) if avg > 0 else None,
         "level": round(level, 2), "stop": round(stop, 2),
         # the low-volume candle is ALSO an inside bar (high <= the previous candle's high and low >= its low, the same rule
-        # as the 5-min chart): shown as an "IB" tag on the Low Volume tab and split out in the Low Volume research
+        # as the chart, on 15-min candles): shown as an "IB" tag on the Low Volume tab and split out in the Low Volume research
         "lv_ib": bool(mi >= 1 and lv["h"] <= closed[mi - 1]["h"] and lv["l"] >= closed[mi - 1]["l"]),
     })
     after = closed[mi + 1:]
@@ -13031,6 +13058,15 @@ def _ib_target_price(side: str, entry: float | None, stop: float | None) -> floa
     return round(entry + r * risk if side == "Buy" else entry - r * risk, 2)
 
 
+def _lv_15m_closes(closes: list) -> list:
+    """[(15-min candle start, close)] from [(5-min candle start, close)]. A 15-min candle counts only once its last 5-min part
+    (or any later candle) is present. Pure function."""
+    out: dict = {}
+    for st, close in closes:
+        out[st - timedelta(minutes=(st.hour * 60 + st.minute - T15_FIRST_MIN) % 15)] = close
+    return [(k, v) for k, v in sorted(out.items()) if closes[-1][0] >= k + timedelta(minutes=10)]
+
+
 def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str | None, token: str | None,
                         entry_ist: datetime | None = None, what: str = "low-volume candle",
                         tag: str = "Low Volume stop") -> str | None:
@@ -13040,8 +13076,12 @@ def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str |
     if not token:
         return None
     buy = direction == "Buy"
-    for st, close in _lv_closed_5m(symbol, token):
-        if entry_ist is not None and st + timedelta(minutes=5) <= entry_ist:
+    tf = 5 if what == "inside-bar candle" else 15
+    candles = _lv_closed_5m(symbol, token)
+    if tf == 15:
+        candles = _lv_15m_closes(candles)
+    for st, close in candles:
+        if entry_ist is not None and st + timedelta(minutes=tf) <= entry_ist:
             continue                                      # that candle closed before this trade opened
         if (buy and close < stop) or ((not buy) and close > stop):
             # Confirmation: the breaching close must be read a second time, >= LV_STOP_CONFIRM_SEC later (a fresh fetch),
@@ -13053,7 +13093,7 @@ def _lv_stop_hit_reason(symbol: str, direction: str, stop: float, lv_time: str |
                 return None
             if time.time() - seen[0] < LV_STOP_CONFIRM_SEC:
                 return None
-            return (f"{tag}: {st.strftime('%H:%M')} 5-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
+            return (f"{tag}: {st.strftime('%H:%M')} {tf}-min candle closed {close:g} {'below' if buy else 'above'} {stop:g} "
                     f"({'low' if buy else 'high'} of the {lv_time or '?'} {what}), confirmed on a second read")
         else:
             _lv_stop_confirm.pop((symbol, st.strftime("%Y-%m-%d %H:%M"), round(stop, 4)), None)   # the close was revised back inside the stop
@@ -15802,7 +15842,7 @@ _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not e
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v7"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v9"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -15846,7 +15886,7 @@ def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qt
     if not spot_px or spot_px <= 0:
         spot_px = closed[-1]["c"]
 
-    def run(info, key: str, tkey: str, none_why: str) -> None:
+    def run(info, key: str, tkey: str, none_why: str, tf: int = 5) -> None:
         if not info or info.get("stop") is None:
             out[key] = na(none_why); out[tkey] = na(none_why)
             return
@@ -15858,7 +15898,11 @@ def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qt
             return
         target = spot_px + _EC_CANDLE_R * risk if buy else spot_px - _EC_CANDLE_R * risk
         t_stop = None
-        for c, e in cands:
+        stop_cands = cands
+        if tf == 15:
+            day = cands[0][1].replace(hour=0, minute=0)
+            stop_cands = [(c, day + timedelta(minutes=int(c["hm"][:2]) * 60 + int(c["hm"][3:]) + 15)) for c in _lv_15m([c for c, _ in cands])]
+        for c, e in stop_cands:
             if e <= entry_ist or e > eod or c["hm"] >= "15:15":
                 continue
             if (buy and c["c"] < stop) or ((not buy) and c["c"] > stop):
@@ -15885,7 +15929,7 @@ def _ec_candle_rules(direction: str, entry_ist: datetime, entry_price: float, qt
     ib = _ib_find_levels(closed, direction)
     run(ib, "IB_CANDLE", "IB_CANDLE_T", "no inside bar + breakout in the last 3 candles at entry")
     lv = _lowvol_analyze(closed, direction, None)
-    run(lv if lv.get("stop") is not None else None, "LV_CANDLE", "LV_CANDLE_T", lv.get("note") or "no low-volume candle at entry")
+    run(lv if lv.get("stop") is not None else None, "LV_CANDLE", "LV_CANDLE_T", lv.get("note") or "no low-volume candle at entry", tf=15)
     return out
 
 
@@ -18446,7 +18490,7 @@ def _rule_note(t: dict) -> str:
     elif t.get("scan_name") == "Low Volume Scanner":
         buy = t.get("direction") == "Buy"
         if t.get("lv_stop") is not None:
-            parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g}: exit when a 5-min candle closes {'below' if buy else 'above'} it "
+            parts.insert(0, f"LOW VOLUME TRADE - stop {t['lv_stop']:g}: exit when a 15-min candle closes {'below' if buy else 'above'} it "
                             f"({'low' if buy else 'high'} of the {t.get('lv_candle_time') or '?'} low-volume candle)"
                             + (f"; target {t['lv_target']:g} on the stock" if t.get("lv_target") else ""))
         else:
@@ -19113,7 +19157,7 @@ STRATEGY_DESCRIPTIONS = {
     "TRAIL15_STOP": "17) 15-min trail + -2% stop: ONE exit rule for EVERY new trade from every page (Index, Low Volume, 9:20 Setup) - it replaces the Low Volume, 9:20 and inside-bar stops and targets. The option is sold when a 15-minute candle of the STOCK closes below the previous 15-minute candle's low (Buy) / above its high (Sell); only candles that close after the trade opened count, and the close must be read again ~11 s later with the same value. A hard -2% stop on the option protects the trade throughout (paper: this app; live: the resting -2% stop order at the broker). Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
     "TRAIL15": "18) 15-min trail (no stop): the same 15-minute trail as 17) for EVERY new trade from every page, with NO price stop of any kind - a 15-minute candle can close far beyond the previous one, so a loss can be much larger than -2%. Live: no broker stop is placed, nothing rests at the broker, only this app closes the position. Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
     "IB_STOP": "Inside-bar trade (assigned automatically to Index page alert trades when a 5-minute inside bar sits just before the breakout candle; switch it on/off and set the target in Settings): the stop is the inside bar's low for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell), read 20 s after the candle ends and confirmed on a second read. Target = the stop distance x the multiple in Settings (default 2, i.e. risk:reward 1:2), also on the stock. If no inside bar is found the normal exit strategy runs. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
-    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. The close is used only 20 s after the candle ends and must be read again 11+ s later with the same value (guards against a provisional close). In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
+    "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 15-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. The close is used only 20 s after the candle ends and must be read again 11+ s later with the same value (guards against a provisional close). In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "VOL_FADE": "16) Volume leaves Strong (no stop): NO stop-loss of any kind. The full quantity exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard - or at the end-of-day auto-exit. If volume never leaves Strong the position is held to the end of the day, so a trade that goes the wrong way is not cut by any price rule. In live trading nothing rests at the broker; only this app closes it, so there is no safety net if the app goes down. Compare with 15), which adds a -2% stop; judge both on new trades.",
     "VOL_FADE_STOP": "15) Volume leaves Strong + -2% stop: a hard -2% stop-loss on the option protects the trade throughout. The full quantity also exits the first time the underlying's directional volume (buying volume for a Buy, selling volume for a Sell, vs its usual level for that time of day) stops reading Strong on a 5-min candle that closed after entry - the same Strong / Moderate / Weak badge as the dashboard. In live trading a real -2% stop order rests at the broker, and the volume exit is checked by this app. Added after replaying past trades in Exit Compare; judge it on new trades before relying on it.",
     "AUTO_VOL": "Auto (volume-driven): each new trade's exit rule is chosen automatically from the Exit Lab - by volume strength at entry and time of day - but only where a rule has proven clearly better than your previous strategy; otherwise the trade uses that previous strategy. Paper-only until you allow it for live trades on the Exit Lab page. Switch off any time.",
