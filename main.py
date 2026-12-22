@@ -16032,6 +16032,9 @@ def _fc_board_worker(date_str: str, token: str, symbols: list, cats: dict) -> No
             except Exception as e:
                 r = {"symbol": sym, "date": date_str, "status": "error", "reason": f"{type(e).__name__}"}
             r["alert_category"] = cats.get(sym)
+            # daily highs / lows for the Breakout / Breakdown column: fetched here so it is ready when the board says done
+            if (_daily_brk_cache.get((sym, date_str)) or ("",))[0] != "ok":
+                _daily_brk_worker([sym], date_str, token)
             st["reports"].append(r)
             st["done"] += 1
             time.sleep(0.15)   # be gentle with Upstox's rate limit
@@ -16124,6 +16127,11 @@ def api_first_candle_board():
         r["lot_value"] = round(_p * _lot) if _p and _lot else None
         r["sector"] = SECTOR_MAP.get(r["symbol"])
         r["sector_pct_0925"] = sec25.get(r["sector"]) if r["sector"] else None
+        # 1 Week / 1 Month / 52 Week breakout (Buy) or breakdown (Sell) at the alert price: same rule as the Dashboard badge
+        ent = _daily_brk_cache.get((r["symbol"], date_str))
+        brk = _daily_brk_view(ent[1] if ent and ent[0] == "ok" else None, r.get("category"), _p)
+        r["brk_level"] = brk["level"] if brk else None
+        r["brk_ref"] = brk["ref"] if brk else None
     for r in rows:                            # Daily 5 EMA column: the alert price vs the daily 5 EMA, in the alert's direction
         r["trigger_price"] = r.get("alert_price")
     try:
