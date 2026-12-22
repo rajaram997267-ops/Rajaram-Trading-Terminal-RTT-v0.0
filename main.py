@@ -1718,11 +1718,12 @@ ENTRY_RULE_DEFAULT = {
     "dvavg": {"on": False, "min": 1.0},               # day volume SO FAR vs the average whole-day volume >= x times
     "opt_volume": {"on": False, "min": 50.0},         # the option to be bought has traded >= x lots today
     "opt_active": {"on": False, "min": 5.0},          # ... and traded in >= x of the last 10 minutes
+    "brk": {"on": False, "min": 1.0},                 # daily breakout level of the alert price: 1 = 1 week, 2 = 1 month, 3 = 52 week (or stronger)
     "if_missing": "skip",                             # "skip" or "allow" when a reading is not available yet
 }
 _ENTRY_RULE_LIMITS = {"ratio": (0.0, 100.0), "share": (0.0, 100.0), "pressure": (0.0, 100.0),
                       "sector25": (0.0, 20.0), "oi": (0.0, 20.0), "opt_volume": (0.0, 100000.0), "opt_active": (0.0, 10.0),
-                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0)}
+                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk": (1.0, 3.0)}
 _entry_rule_log: list = []
 
 
@@ -1754,6 +1755,50 @@ def _entry_log(symbol: str, category: str, outcome: str, detail: str) -> None:
     _entry_rule_log.append({"at": (datetime.utcnow() + IST_OFFSET).strftime("%H:%M:%S"), "symbol": symbol,
                             "category": category, "outcome": outcome, "detail": detail})
     del _entry_rule_log[:-40]
+
+
+BRK_LEVEL_NAMES = {1: "1 Week", 2: "1 Month", 3: "52 Week High"}
+
+
+def _entry_brk_level(sym: str, category: str, price, token: str | None):
+    """(level 0-3, text, error) of the daily breakout at entry. Uses the daily candles the badges already cached; if this stock is
+    not loaded yet they are fetched now (one call), so the rule never silently passes or fails for lack of a badge."""
+    today = (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d")
+    ent = _daily_brk_cache.get((sym, today))
+    if not ent or ent[0] != "ok":
+        key = get_instrument_key(sym)
+        if not key or not token:
+            return None, "", "daily breakout: no instrument key / Upstox token"
+        try:
+            frm = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=BRK_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+            to_d = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{to_d}/{frm}", token)
+            ent = ("ok", _daily_brk_calc(raw or [], today))
+            _daily_brk_cache[(sym, today)] = ent
+        except Exception as e:
+            return None, "", f"daily breakout: daily candles not available ({type(e).__name__})"
+    view = _daily_brk_view(ent[1], category, price)
+    if not view:
+        return None, "", "daily breakout: no daily candles or no alert price"
+    buy = category == "Buy"
+    if not view["level"]:
+        return 0, "no 1-week / 1-month / 52-week " + ("breakout" if buy else "breakdown"), None
+    return view["level"], f"{BRK_LEVEL_NAMES[view['level']]} {'breakout' if buy else 'breakdown'} (price {view['price']:g} vs {view['ref']:g})", None
+
+
+def _brk_priority_fn(token: str | None):
+    """sort key for entry candidates that arrive together: 52 week first, then 1 month, then 1 week, then none - only while the
+    recipe's breakout condition is on (otherwise every candidate has the same key and the old order is kept)."""
+    cfg = get_entry_rule()
+    if not (cfg["enabled"] and cfg["brk"]["on"]):
+        return lambda sym, side, price: 0
+    def key(sym, side, price):
+        try:
+            lvl, _t, err = _entry_brk_level(sym, side, price, token)
+        except Exception:
+            return 0
+        return -(lvl or 0) if not err else 0
+    return key
 
 
 def _entry_oi_readings(sym: str, token: str):
@@ -1899,6 +1944,14 @@ def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: 
         else:
             ok = v >= cfg["dvavg"]["min"]
             (passed if ok else failed).append(f"day volume so far {v}x the average daily volume " + ("meets" if ok else "is below") + f" {cfg['dvavg']['min']:g}x")
+    if cfg["brk"]["on"]:
+        lvl, txt, err = _entry_brk_level(sym, category, price_val, token)
+        if err:
+            missing.append(err)
+        else:
+            need = int(cfg["brk"]["min"])
+            ok = lvl >= need
+            (passed if ok else failed).append(f"daily breakout: {txt} " + ("meets" if ok else "is below") + f" the {BRK_LEVEL_NAMES[need]} level needed")
     liq_pair = None
     if cfg["opt_volume"]["on"] or cfg["opt_active"]["on"]:
         lots, active, _lbl, err = (_entry_option_liquidity(sym, category, price_val, token) if token
@@ -9567,6 +9620,7 @@ def _entry_bar_state() -> dict:
         rec("dv0930", f"Day vol 09:30 \u2265 {cfg['dv0930']['min']:g}\u00d7", "Day volume so far vs usual by 09:30. Known after 09:32 - earlier alerts are skipped by default."),
         rec("dv1030", f"Day vol 10:30 \u2265 {cfg['dv1030']['min']:g}\u00d7", "Day volume so far vs usual by 10:30. Known after 10:32 - every alert before then is skipped by default."),
         rec("dvavg", f"Day vol \u2265 {cfg['dvavg']['min']:g}\u00d7 avg day", "Volume traded so far today vs the stock's average WHOLE-DAY volume (the dashboard's 'Today / avg day'). Read live at entry; it grows through the day, so early alerts rarely pass a high number."),
+        rec("brk", f"Breakout \u2265 {BRK_LEVEL_NAMES[int(cfg['brk']['min'])]}", "Daily breakout of the alert price: above the previous 1-week / 1-month / 52-week high (Sell: below the low) - this level or stronger. Level is chosen in Settings."),
         rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
         rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),
     ]
@@ -14027,6 +14081,8 @@ def _bs920_auto_tick() -> None:
         if on[side]:
             g = d["sides"][side]
             cands += [a for a in g["entries"] if a["bs"]["state"] == "entry"]
+    prio = _brk_priority_fn(token)
+    cands.sort(key=lambda a: prio(a["symbol"], a["category"], a.get("trigger_price")))
     for a in cands:
         sym, bs, side = a["symbol"], a["bs"], a["category"]
         buy = side == "Buy"
@@ -14414,7 +14470,8 @@ def _lowvol_auto_tick() -> None:
     seen = _lowvol_signals_load(today)
     changed = False
     rows = [r for r in d["gainers"] + d["losers"] if (r.get("lowvol") or {}).get("state") == "breakout"]
-    for r in sorted(rows, key=lambda x: x["lowvol"].get("bo_ago", 99)):
+    prio = _brk_priority_fn(token)          # recipe breakout rule ON: the stronger breakout level is tried first
+    for r in sorted(rows, key=lambda x: (prio(x["symbol"], x["category"], x.get("trigger_price")), x["lowvol"].get("bo_ago", 99))):
         lv, sym, side = r["lowvol"], r["symbol"], r["category"]
         sig = f"{sym}|{lv['bo_time']}"
         if sig in seen:
