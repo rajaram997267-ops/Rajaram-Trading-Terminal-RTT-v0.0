@@ -13485,8 +13485,9 @@ def api_lowvol():
 #   R2  the 2nd candle is TIGHT (its range <= 1/tight_x of the 1st candle's range, default 2.5x) OR it is an INSIDE BAR
 #       (2nd high <= 1st high and 2nd low >= 1st low) - either one is enough
 #   R3  the 2nd candle's HIGH is above the highest high of the previous 2 trading days
-#   R4  the 3rd, 4th or 5th candle trades above the HIGHER of the 1st and 2nd candle highs (= entry; a gap through it fills at the
-#       open). OPTIONAL volume condition (switch on the page, default OFF): every candle from the 1st up to the entry candle must have
+#   R4  the 3rd, 4th or 5th candle CLOSES above the HIGHER of the 1st and 2nd candle highs (Sell: closes below the LOWER of their lows).
+#       The trade opens right after that candle has closed, at its close; a price that only crosses the level inside a candle and closes
+#       back does NOT count. OPTIONAL volume condition (switch on the page, default OFF): every candle from the 1st up to the entry candle must have
 #       volume above its 20-EMA of 5-min volume. If no candle of the window breaks the trigger, or one of them already CLOSED
 #       below the 2nd candle's low, there is no trade that day (the setup "expires").
 #   R5  stop = the 2nd candle's LOW - it only counts when a 5-min candle CLOSES below it (never on a touch).
@@ -13637,12 +13638,14 @@ def _bs920_vol_check(closed: list, seed, upto: str | None = None) -> dict:
 
 
 def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
-    """Entry window = the THIRD (09:25), FOURTH (09:30) and FIFTH (09:35) candle. The first of them to trade through the trigger
-    (above the higher of the 1st/2nd candle highs for Buy, below the lower of their lows for Sell) gives the entry (at the trigger,
-    or at its open if it gapped through).
-    'expired' = no trade today: the window is over without a break, or a candle in the window already CLOSED beyond the stop
-    (below the second low for Buy, above the second high for Sell) before any break. 'watching' = still possible.
-    After an entry: a 5-min CLOSE beyond the stop = stopped (never a touch), a touch of entry +/- 2R = target. Pure function."""
+    """Entry window = the THIRD (09:25), FOURTH (09:30) and FIFTH (09:35) candle. The first of them to CLOSE beyond the trigger
+    (above the higher of the 1st/2nd candle highs for Buy, below the lower of their lows for Sell) is the breakout candle, and the trade
+    opens right after it has closed, at its close. A price that only crosses the trigger inside a candle (a wick) and closes back
+    does NOT count - that was the old rule and it entered on false breaks.
+    'expired' = no trade today: the window is over without a close beyond the trigger, or a candle in the window already CLOSED beyond
+    the stop (below the second low for Buy, above the second high for Sell) before any breakout. 'watching' = still possible.
+    After an entry (judged on the candles AFTER the breakout candle): a 5-min CLOSE beyond the stop = stopped (never a touch),
+    a touch of entry +/- the target R = target. Pure function."""
     buy = bs.get("side", "Buy") == "Buy"
     trig, stop = bs["trigger"], bs["stop"]
     out = {"state": "watching"}
@@ -13650,29 +13653,27 @@ def _bs920_trade_state(closed: list, bs: dict, cfg: dict) -> dict:
     window = [c for c in after if c["hm"] in ("09:25", "09:30", "09:35")]
     k = None
     for j, c in enumerate(window):
-        if (c["h"] > trig) if buy else (c["l"] < trig):
+        if (c["c"] > trig) if buy else (c["c"] < trig):       # a candle CLOSED beyond the trigger: the breakout
             k = j
             break
         if (c["c"] < stop) if buy else (c["c"] > stop):       # closed beyond the stop without ever breaking out: setup is dead
             out["state"] = "expired"
             return out
     if k is None:
-        if any(c["hm"] == "09:35" for c in window):            # the fifth candle has closed with no break
+        if any(c["hm"] == "09:35" for c in window):            # the fifth candle has closed with no close beyond the trigger
             out["state"] = "expired"
         return out
     c0 = window[k]
-    if buy:
-        entry = c0["o"] if c0["o"] > trig else trig            # a gap through the trigger fills at the open
-        risk = entry - stop
-        target = entry + cfg["target_r"] * risk
-    else:
-        entry = c0["o"] if c0["o"] < trig else trig
-        risk = stop - entry
-        target = entry - cfg["target_r"] * risk
+    entry = c0["c"]                                            # the trade opens right after the breakout candle closed
+    risk = (entry - stop) if buy else (stop - entry)
+    if risk <= 0:
+        out["state"] = "expired"
+        return out
+    target = entry + cfg["target_r"] * risk if buy else entry - cfg["target_r"] * risk
     idx = after.index(c0)
     out.update({"state": "entry", "entry": round(entry, 2), "entry_hm": c0["hm"], "risk": round(risk, 2),
                 "target": round(target, 2), "bo_ago": len(after) - 1 - idx})
-    for c in after[idx:]:
+    for c in after[idx + 1:]:
         if (c["c"] < stop) if buy else (c["c"] > stop):
             out.update({"state": "stopped", "exit_hm": c["hm"]})
             break
@@ -13924,14 +13925,13 @@ def _bs920_auto_tick() -> None:
     today = now.strftime("%Y-%m-%d")
     seen = _bs920_signals_load(today)
     changed = False
-    # candidates per side: rows already confirmed on a closed candle (state 'entry') AND rows still 'watching' whose volume is
-    # already enough - for those the live price is checked, so the entry happens at the break, not a candle later.
+    # candidates per side: ONLY rows whose breakout candle has CLOSED beyond the trigger (state 'entry'). A price that merely crosses the
+    # trigger inside a candle is not an entry - the candle must close beyond it (rows still 'watching' are never entered).
     cands = []
     for side in ("Buy", "Sell"):
         if on[side]:
             g = d["sides"][side]
             cands += [a for a in g["entries"] if a["bs"]["state"] == "entry"]
-            cands += [a for a in g["watching"] if a["bs"]["state"] == "watching" and a["bs"].get("vol_ok")]
     for a in cands:
         sym, bs, side = a["symbol"], a["bs"], a["category"]
         buy = side == "Buy"
@@ -13945,8 +13945,6 @@ def _bs920_auto_tick() -> None:
             key = get_instrument_key(sym)
             ltp = get_ltp(key, token) if key else None
             price = float(ltp) if ltp else float(a.get("trigger_price") or 0)
-            if bs["state"] == "watching" and not (price and ((price > bs["trigger"]) if buy else (price < bs["trigger"]))):
-                continue                               # not broken yet - check again on the next tick
             if price and bs["trigger"]:
                 chase = round(((price - bs["trigger"]) if buy else (bs["trigger"] - price)) / bs["trigger"] * 100.0, 2)
             beyond_stop = bool(price) and ((price < bs["stop"]) if buy else (price > bs["stop"]))
@@ -14022,7 +14020,7 @@ def api_bs920_auto():
 # ---- 9:20 Buy BACKTEST (page section on /bs920) ----
 # Replays the rules (Buy AND the mirrored Sell setup) on past days from Upstox history (5-min + daily candles of today's F&O stocks) and simulates the
 # trade on the STOCK in R multiples (R = entry - stop): entry at the higher of the 1st/2nd candle highs when the 3rd (09:25), 4th (09:30) or 5th (09:35)
-# candle trades above it (the open if it gaps above), stop = a 5-min CLOSE below the second candle's low (filled at that close), target = entry + 2R on a
+# candle CLOSES above it (entry = that candle's close, the trade opens right after it), stop = a 5-min CLOSE below the second candle's low (filled at that close), target = entry + 2R on a
 # touch, otherwise out at the last close before the end-of-day exit time. Stop is checked before target inside a candle (conservative).
 # R2 = 2nd candle tight (stored as tight_x, re-filtered on the page) OR an inside bar (stored as ins); R3 = 2nd candle high above the previous 2 days' high.
 # Optional volume rule: ea = every candle from 09:15 up to the entry candle has volume above its 20-EMA (1/0). Every candidate that passes R1(>=0.5%) + R3
@@ -14146,25 +14144,24 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
             for j, c in enumerate(after):                    # entry window = from the 3rd candle (09:25) up to entry_until (live rule: 09:35 = the 5th candle)
                 if c["hm"] > entry_until:
                     break
-                if (c["h"] > trig) if buy else (c["l"] < trig):
+                if (c["c"] > trig) if buy else (c["c"] < trig):   # a candle CLOSED beyond the trigger: the breakout (a wick through it does not count)
                     k = j
                     break
                 if (c["c"] < stop) if buy else (c["c"] > stop):   # closed beyond the stop before any break: setup is dead
                     break
-            if k is None:
+            if k is None or k + 1 >= len(after):                   # no breakout, or no later candle left to trade
                 continue
+            entry = after[k]["c"]                                  # the trade opens right after the breakout candle closed, at its close
             if buy:
-                entry = after[k]["o"] if after[k]["o"] > trig else trig
                 risk = entry - stop
                 target = entry + target_r * risk
             else:
-                entry = after[k]["o"] if after[k]["o"] < trig else trig
                 risk = stop - entry
                 target = entry - target_r * risk
             if risk <= 0:
                 continue
             exit_px, exit_hm, reason = after[-1]["c"], after[-1]["hm"], "EOD"
-            for c in after[k:]:
+            for c in after[k + 1:]:                                # exits are judged on the candles AFTER the entry candle
                 if (c["c"] < stop) if buy else (c["c"] > stop):
                     exit_px, exit_hm, reason = c["c"], c["hm"], "STOP"
                     break
@@ -14173,8 +14170,8 @@ def _bs920_bt_stock(sym: str, key: str, token: str, start: str, buf_from: str, t
                     break
             mv = (exit_px - entry) if buy else (entry - exit_px)
             _bk = _bs920_bt_buckets(cs)                                  # exit-mode comparison: the same trade under the 15-minute trail
-            _t = _bs920_bt_trail(after[k:], _bk, buy, entry, stop, risk, False)
-            _h = _bs920_bt_trail(after[k:], _bk, buy, entry, stop, risk, True)
+            _t = _bs920_bt_trail(after[k + 1:], _bk, buy, entry, stop, risk, False)
+            _h = _bs920_bt_trail(after[k + 1:], _bk, buy, entry, stop, risk, True)
             _rt = round(((_t[0] - entry) if buy else (entry - _t[0])) / risk, 2)
             _rh = round(((_h[0] - entry) if buy else (entry - _h[0])) / risk, 2)
             ea = int(cs[0]["hm"] == "09:15" and all(c["v"] > ema.get((D, c["hm"]), 1e18) for c in cs if c["hm"] <= after[k]["hm"]))
@@ -14198,7 +14195,7 @@ def _bs920_bt_worker(token: str, symbols: list, start: str, buf_from: str, to: s
             _bs920_bt_job.update(done=n, candidates=len(rows), last=sym)
         rows.sort(key=lambda r: (r[0], r[8]))
         res = {"ran_at": (datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d %H:%M"), "days": days, "start": start, "end": to, "eod": eod,
-               "target_r": target_r, "rule": "third5", "entry_until": entry_until, "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
+               "target_r": target_r, "rule": "close5", "entry_until": entry_until, "symbols": len(symbols), "errors": _bs920_bt_job.get("errors", 0),
                "fields": BS920_BT_FIELDS, "rows": rows}
         set_setting("bs920_bt_result", json.dumps(res, separators=(",", ":")))
         _bs920_bt_job["state"] = "done"
