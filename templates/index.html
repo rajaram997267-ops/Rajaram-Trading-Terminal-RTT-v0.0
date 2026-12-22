@@ -233,6 +233,10 @@
     .ema-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; color: #fff; }
     .ema-chip.ok { background: #0a6b3f; border: 1px solid #0a6b3f; }
     .ema-chip.bad { background: #c62839; border: 1px solid #c62839; }
+    .brk-chip { font-size: 10px; font-weight: 800; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; }
+    .brk-1 { background: #1e88e5; color: #fff; }
+    .brk-2 { background: #8e24aa; color: #fff; }
+    .brk-3 { background: #ffd600; color: #000; }
     .sf-chip { font-size: 10px; font-weight: 700; white-space: nowrap; padding: 1px 7px; border-radius: 8px; cursor: help; border: 1px solid; background: transparent; }
     .sf-chip.ok { color: #00c896; border-color: #0a6b3f; }
     .sf-chip.bad { color: #ff6b7a; border-color: #c62839; }
@@ -588,6 +592,9 @@
         <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
+        <option value="brk1">Sort: 1 Week Breakout first</option>
+        <option value="brk2">Sort: 1 Month Breakout first</option>
+        <option value="brk3">Sort: 52 Week High Breakout first</option>
       </select>
       <div class="count">alerts this day: <b id="dayCount">{{ alerts_count }}</b></div>
       <form method="post" action="/clear" onsubmit="return confirm('Clear all saved alerts (all days)?');">
@@ -616,7 +623,7 @@
   </div>
 
   {% include "_entry_bar.html" %}
-  <script>window.BADGE_KEYS = ["sector", "secflow", "iblv", "dib", "ema", "sflow", "pressure", "mover", "lot", "r16", "oi", "fut", "volstrength", "dayvol", "r16line", "fcline"];</script>
+  <script>window.BADGE_KEYS = ["sector", "secflow", "iblv", "dib", "ema", "brk", "sflow", "pressure", "mover", "lot", "r16", "oi", "fut", "volstrength", "dayvol", "r16line", "fcline"];</script>
   {% include "_badge_bar.html" %}
 
   <div class="layout">
@@ -760,7 +767,7 @@
       return `
         <div class="list-row${isConfirmed ? " confirmed" : ""}${isTripleConfirmed ? " triple-confirmed" : ""}" data-sector="${escapeHtml(a.sector || "Unclassified")}"${titleAttr}>
           <div class="row-top">
-            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${bdg("sector", secChipHtml(a))}${bdg("secflow", flowChipHtml(a))}${bdg("iblv", ibLvChipHtml(a))}${bdg("dib", dailyIbChipHtml(a))}${bdg("ema", dailyEmaChipHtml(a))}${bdg("sflow", stockFlowChipHtml(a))}${bdg("pressure", dirChipHtml(a))}${bdg("mover", moverChipHtml(a))}${bdg("lot", lotChipHtml(a))}${bdg("r16", r16ChipHtml(a))}${bdg("oi", oiChipHtml(a))}${bdg("fut", futChipHtml(a))}</span>
+            <span class="sym-wrap"><span class="sym">${escapeHtml(a.symbol || "Unknown")}${confirmBadge}</span>${bdg("sector", secChipHtml(a))}${bdg("secflow", flowChipHtml(a))}${bdg("iblv", ibLvChipHtml(a))}${bdg("dib", dailyIbChipHtml(a))}${bdg("ema", dailyEmaChipHtml(a))}${bdg("brk", brkChipHtml(a))}${bdg("sflow", stockFlowChipHtml(a))}${bdg("pressure", dirChipHtml(a))}${bdg("mover", moverChipHtml(a))}${bdg("lot", lotChipHtml(a))}${bdg("r16", r16ChipHtml(a))}${bdg("oi", oiChipHtml(a))}${bdg("fut", futChipHtml(a))}</span>
             <span class="price-wrap"><span class="price">${escapeHtml(String(inr(a.trigger_price || "-")))}</span>${pctBadge}</span><button class="btn-refresh-price" onclick="refreshLivePrice(this, '${escapeHtml(a.symbol || "")}')" title="Fetch live price">&#8635;</button>
           </div>
           ${bdg("volstrength", volHtml, true)}
@@ -829,6 +836,20 @@
     // Sort keys: 1 = with the trend, 0 = against it, null (no reading yet) always last.
     function emaKey(a) { const d = a && a.daily_ema5; return (d && d.ok !== null && d.ok !== undefined) ? (d.ok ? 1 : 0) : null; }
     function emaKeyAgainst(a) { const d = a && a.daily_ema5; return (d && d.ok !== null && d.ok !== undefined) ? (d.ok ? 0 : 1) : null; }
+
+    // DAILY BREAKOUT badge: price at the alert above the previous 1 week / 1 month / 52 week high (Sell: below the low).
+    // Only the strongest level shows. Sort keys: alerts at that level or stronger first (strongest first), the rest after, no reading yet last.
+    function brkChipHtml(a) {
+      const d = a && a.daily_brk;
+      if (!d || !d.level) return "";
+      const buy = d.side === "Buy", fmt = x => Number(x).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+      const names = buy ? ["", "1W Breakout", "1M Breakout", "52W High Breakout"] : ["", "1W Breakdown", "1M Breakdown", "52W Low Breakdown"];
+      const word = buy ? "above the highest high" : "below the lowest low", span = ["", "previous 5 sessions", "previous 21 sessions", "previous 52 weeks"][d.level];
+      const tip = "Alert price " + fmt(d.price) + " is " + word + " (" + fmt(d.ref) + ") of the " + span + " (daily candles up to " + (d.date || "") + ").";
+      return `<span class="brk-chip brk-${d.level}" title="${escapeHtml(tip)}">${names[d.level]}</span>`;
+    }
+    function brkKeyFor(min) { return a => { const d = a && a.daily_brk; return d ? (d.level >= min ? d.level : 0) : null; }; }
+    const BRK_KEYS = { brk1: brkKeyFor(1), brk2: brkKeyFor(2), brk3: brkKeyFor(3) };
 
     function dailyIbChipHtml(a) {
       const d = a && a.daily_ib;
@@ -1092,7 +1113,7 @@
     // Sort choice for the alert columns. "volume" = the server's order (Strong volume first);
     // "share" = highest 9:15 buy share first (selling share for Sell alerts), alerts with no
     // reading yet last, ties keeping the server order. Remembered in this browser.
-    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "stockflow", "ema5", "ema5x"];
+    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "stockflow", "ema5", "ema5x", "brk1", "brk2", "brk3"];
     let sortMode = "volume";
     try { const sv = localStorage.getItem("rtt_dash_sort"); if (SORT_KEYS.indexOf(sv) >= 0) sortMode = sv; } catch (e) {}
     function shareOf(a) { return (a && a.fc && typeof a.fc.share === "number") ? a.fc.share : null; }
@@ -1108,7 +1129,7 @@
     function futLeadKey(a) { const f = a && a.fut_spot; return (f && typeof f.lead_dir_pp === "number") ? f.lead_dir_pp : null; }
     function sortAlerts(list) {
       if (SORT_KEYS.indexOf(sortMode) < 0) return list;
-      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, stockflow: stockFlowKey, ema5: emaKey, ema5x: emaKeyAgainst }[sortMode];
+      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, stockflow: stockFlowKey, ema5: emaKey, ema5x: emaKeyAgainst, ...BRK_KEYS }[sortMode];
       return list.map((a, i) => [a, i]).sort((x, y) => {
         const sx = keyOf(x[0]), sy = keyOf(y[0]);
         if (sx === null && sy === null) return x[1] - y[1];
