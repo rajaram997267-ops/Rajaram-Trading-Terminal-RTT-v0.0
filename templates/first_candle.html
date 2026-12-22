@@ -112,6 +112,7 @@
       <select id="benchKey">
         <option value="first_candle_ratio">9:15 ratio</option>
         <option value="day_volume_ratio">Day volume ratio</option>
+        <option value="brk_level">Breakout / Breakdown (1W, 1M, 52W)</option>
         <option value="dir_pressure_ratio">Directional pressure ratio</option>
         <option value="dir_share_pct">9:15 buy share (selling share for Sell alerts)</option>
       </select>
@@ -166,6 +167,7 @@
     <label><input type="checkbox" id="msF4"> alert name</label>
     <label title="The sector's full-day move vs the market (without the stock itself)"><input type="checkbox" id="msF5"> sector strength</label>
     <label title="9:15 directional pressure vs its 10-session average"><input type="checkbox" id="msF6"> dir. pressure</label>
+    <label title="1 Week / 1 Month / 52 Week breakout (Buy) or breakdown (Sell) at the alert price"><input type="checkbox" id="msF7" checked> breakout / breakdown</label>
     <button id="msRun">Run study</button>
   </div>
   <div id="msStatus" class="foot"></div>
@@ -186,6 +188,8 @@
     <label><input type="checkbox" id="rcOnDv0930"> Day vol at 09:30 &ge; <input type="number" id="rcDv0930" value="1.5" min="0" step="0.25" style="width:60px;">&times;</label>
     <label><input type="checkbox" id="rcOnDv1030"> Day vol at 10:30 &ge; <input type="number" id="rcDv1030" value="1.5" min="0" step="0.25" style="width:60px;">&times;</label>
     <label><input type="checkbox" id="rcOnDay" checked> Day volume (end of day) &ge; <input type="number" id="rcDay" value="1.5" min="0" step="0.5" style="width:60px;">&times;</label>
+    <label><input type="checkbox" id="rcOnBrk"> Breakout / Breakdown
+      <select id="rcBrk"><option value="any">any (1W, 1M or 52W)</option><option value="m">1M or 52W</option><option value="3">52W only</option><option value="2">1M only</option><option value="1">1W only</option><option value="0">none</option></select></label>
     <label><input type="checkbox" id="rcOnSec25"> Sector @9:25 with the alert &ge; <input type="number" id="rcSec25" value="0.5" min="0" step="0.1" style="width:60px;">%</label>
     <label><input type="checkbox" id="rcOnSec" checked> Sector (end of day)
       <select id="rcSec"><option value="with">with the alert (0.5+ pt)</option><option value="notagainst">with or in line</option></select></label>
@@ -205,13 +209,16 @@
 
 <script>
   const COLS = [
-    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["prev_day_ib", "Prev-day inside bar"], ["ema5_dir_gap", "Daily 5 EMA"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
+    ["symbol", "Symbol"], ["category", "Alert"], ["sector_pct_0925", "Sector @9:25"], ["fno_mover", "F&O mover"], ["brk_level", "Breakout / Breakdown"], ["prev_day_ib", "Prev-day inside bar"], ["ema5_dir_gap", "Daily 5 EMA"], ["lot_value", "Lot value"], ["range16_pct", "Range % (IV\u00f716)"], ["range16_x", "Move vs range"], ["day_vol_today", "Today vol"], ["day_vol_avg", "Avg daily vol"], ["day_vol_x", "Today \u00f7 avg day"], ["first_candle_ratio", "9:15 ratio"], ["beats_sessions", "Beats"],
     ["pct_of_avg_day_volume", "9:15 % of day"], ["first_candle_body_pct", "9:15 body %"], ["gap_open_pct", "Gap %"],
     ["day_volume_ratio", "Day vol"], ["below_20d_high_pct", "Below 20d high %"],
     ["day_high_vs_prev_close_pct", "Day high %"], ["last_close_vs_prev_close_pct", "Last %"],
     ["after_first_pct", "After 9:15 %"], ["buy_share_pct", "9:15 buy share"], ["dir_pressure_ratio", "Dir. pressure"]
   ];
   const PCT = new Set(["first_candle_body_pct","gap_open_pct","below_20d_high_pct","day_high_vs_prev_close_pct","last_close_vs_prev_close_pct","after_first_pct"]);
+  // Index = brk_level from the server (the strongest level only): Buy = breakout above the high, Sell = breakdown below the low.
+  const BRK_SHORT = ["none", "1W", "1M", "52W"];
+  const BRK_BANDS = ["No breakout / breakdown", "1 Week", "1 Month", "52 Week"];
   let rows = [], sortKey = "first_candle_ratio", sortDir = -1, timer = null;
 
   // Direction-aware fields: for a Buy alert "directional" = the buying side of the 9:15 candle, for a Sell alert the selling side.
@@ -235,6 +242,12 @@
     const v = r[k];
     if (v === null || v === undefined) return '<span class="mut">-</span>';
     if (k === "symbol") return esc(v);
+    if (k === "brk_level") {
+      if (v === 0) return '<span class="mut">none</span>';
+      const buy = r.category !== "Sell";
+      return '<span style="background:' + (buy ? "#0a6b3f" : "#c62839") + ';color:#fff;font-size:10px;font-weight:700;padding:1px 7px;border-radius:8px;white-space:nowrap;" title="Alert price ' +
+        esc(r.alert_price) + (buy ? " is above the high " : " is below the low ") + esc(r.brk_ref) + '">' + BRK_SHORT[v] + (buy ? " &#9650;" : " &#9660;") + '</span>';
+    }
     if (k === "category") return '<span class="tag ' + esc(v) + '">' + esc(v) + '</span>';
     if (k === "sector_pct_0925") {
       if (!r.sector) return '<span class="mut">-</span>';
@@ -413,8 +426,9 @@
 
   const SHARE_BANDS = ["Under 50%", "50% to 70%", "70% to 90%", "90% to under 100%", "Exactly 100%"];
   const isShare = key => key === "dir_share_pct";
-  function bandsFor(key) { return isShare(key) ? SHARE_BANDS : BANDS; }
+  function bandsFor(key) { return key === "brk_level" ? BRK_BANDS : isShare(key) ? SHARE_BANDS : BANDS; }
   function bandOf(x, key) {
+    if (key === "brk_level") return x;
     if (isShare(key)) return x < 50 ? 0 : x < 70 ? 1 : x < 90 ? 2 : x < 99.95 ? 3 : 4;   // 100 = closed exactly at its high (low, for Sell)
     return x < 1.5 ? 0 : x < 3 ? 1 : x < 5 ? 2 : 3;
   }
@@ -617,7 +631,7 @@
   function msRender() {
     const top = parseInt(msEl("msTop").value, 10) || 10;
     const minN = Math.max(parseInt(msEl("msMin").value, 10) || 1, 1);
-    const f = [msEl("msF1").checked, msEl("msF2").checked, msEl("msF3").checked, msEl("msF4").checked, msEl("msF5").checked, msEl("msF6").checked];
+    const f = [msEl("msF1").checked, msEl("msF2").checked, msEl("msF3").checked, msEl("msF4").checked, msEl("msF5").checked, msEl("msF6").checked, msEl("msF7").checked];
     const base = benchRows.filter(r => r.status === "ok");
     const rows = [];
     base.forEach(r => {
@@ -648,6 +662,17 @@
     nameGroups.sort((a, b) => ((b.st.n >= minN) - (a.st.n >= minN)) || ((b.st.lift || 0) - (a.st.lift || 0)) || (b.st.n - a.st.n));
     html += msTable("By alert name", nameGroups, minN, { first: "Alert" });
 
+    // Breakout (Buy -> top gainers) and Breakdown (Sell -> top losers), level by level
+    const brkGroups = [];
+    [["Buy", "breakout", "gainers"], ["Sell", "breakdown", "losers"]].forEach(([cat, word, list]) => {
+      const side = byCat(cat).filter(r => r.brk_level != null);
+      const add = (name, test) => brkGroups.push({ name: cat + " | " + name + " -> top " + top + " " + list, st: msStat(side.filter(test)) });
+      [3, 2, 1].forEach(n => add(BRK_BANDS[n] + " " + word, r => r.brk_level === n));
+      add("any " + word, r => r.brk_level > 0);
+      add("no " + word, r => r.brk_level === 0);
+    });
+    html += msTable("By breakout / breakdown (at the alert price; only the strongest level counts)", brkGroups, minN, { first: "Group" });
+
     // one factor at a time
     const one = (title, key, names, bandFn, first) => {
       const groups = names.map((nm, i) => ({ name: nm, st: msStat(rows.filter(r => r[key] !== null && r[key] !== undefined && bandFn(r[key]) === i)) }));
@@ -673,6 +698,7 @@
       if (f[2]) { if (r.day_volume_ratio == null) return; parts.push("day vol " + DAYVOL_BANDS[dayVolBand(r.day_volume_ratio)]); }
       if (f[5]) { if (r.dir_pressure_ratio == null) return; parts.push("dir pressure " + BANDS[bandOf(r.dir_pressure_ratio)]); }
       if (f[4]) { if (r.sector_rel == null) return; parts.push(SECTOR_BANDS[sectorBand(r.sector_rel, r.category)]); }
+      if (f[6]) { if (r.brk_level == null) return; parts.push(r.brk_level ? BRK_SHORT[r.brk_level] + (r.category === "Sell" ? " breakdown" : " breakout") : "no breakout/breakdown"); }
       const names = f[3] ? (r.alert_names && r.alert_names.length ? r.alert_names : ["(no alert name)"]) : [null];
       names.forEach(nm => { const key = (nm ? [nm].concat(parts) : parts).join("  |  "); if (key) (combos[key] = combos[key] || []).push(r); });
     });
@@ -688,7 +714,7 @@
 
   // ---------- Recipe tester ----------
   let msRows = [], rcNames = new Set(), rcNameKey = "";
-  const RC_IDS = ["rcOnDv0930", "rcDv0930", "rcOnDv1030", "rcDv1030", "rcOnPress", "rcPress", "rcOnSec25", "rcSec25", "rcOnRatio", "rcRatio", "rcOnShare", "rcShare", "rcOnDay", "rcDay", "rcOnSec", "rcSec"];
+  const RC_IDS = ["rcOnDv0930", "rcDv0930", "rcOnDv1030", "rcDv1030", "rcOnPress", "rcPress", "rcOnSec25", "rcSec25", "rcOnRatio", "rcRatio", "rcOnShare", "rcShare", "rcOnDay", "rcDay", "rcOnSec", "rcSec", "rcOnBrk", "rcBrk"];
 
   function rcBuildNames() {
     const all = new Set();
@@ -715,6 +741,11 @@
     if (msEl("rcOnRatio").checked) steps.push({ name: "9:15 ratio \u2265 " + num("rcRatio") + "\u00d7", test: r => r.first_candle_ratio != null && r.first_candle_ratio >= num("rcRatio") });
     if (msEl("rcOnShare").checked) steps.push({ name: "9:15 buy share \u2265 " + num("rcShare") + "%", test: r => r.dir_share_pct != null && r.dir_share_pct >= num("rcShare") });
     if (msEl("rcOnPress").checked) steps.push({ name: "Dir. pressure \u2265 " + num("rcPress") + "\u00d7", test: r => r.dir_pressure_ratio != null && r.dir_pressure_ratio >= num("rcPress") });
+    if (msEl("rcOnBrk").checked) {
+      const v = msEl("rcBrk").value;
+      steps.push({ name: "Breakout / Breakdown: " + msEl("rcBrk").selectedOptions[0].text,
+        test: r => r.brk_level != null && (v === "any" ? r.brk_level > 0 : v === "m" ? r.brk_level >= 2 : r.brk_level === +v) });
+    }
     if (msEl("rcOnSec25").checked) steps.push({ name: "Sector @9:25 with the alert \u2265 " + num("rcSec25") + "%", test: r => r.sector_pct_0925 != null && (r.category === "Sell" ? -r.sector_pct_0925 : r.sector_pct_0925) >= num("rcSec25") });
     if (msEl("rcOnDv0930").checked) steps.push({ name: "Day vol at 09:30 \u2265 " + num("rcDv0930") + "\u00d7", test: r => r.dv0930 != null && r.dv0930 >= num("rcDv0930") });
     if (msEl("rcOnDv1030").checked) steps.push({ name: "Day vol at 10:30 \u2265 " + num("rcDv1030") + "\u00d7", test: r => r.dv1030 != null && r.dv1030 >= num("rcDv1030") });
@@ -736,8 +767,8 @@
     }
     const list = cur.slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0)).slice(0, 80);
     if (steps.length && list.length) {
-      html += '<h4 style="margin:16px 0 6px;">Stocks matching the recipe (latest first, up to 80)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Symbol</th><th>Alert</th><th>Alert name</th><th>9:15 ratio</th><th>Buy share</th><th>Pressure</th><th>Vol 09:30</th><th>Vol 10:30</th><th>Day vol</th><th>Sector</th><th>Top-N</th><th>Move</th></tr></thead><tbody>' +
-        list.map(r => '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.symbol) + '</td><td>' + esc(r.category) + '</td><td>' + esc((r.alert_names || []).join(", ")) + '</td><td>' +
+      html += '<h4 style="margin:16px 0 6px;">Stocks matching the recipe (latest first, up to 80)</h4><div class="wrap"><table><thead><tr><th>Date</th><th>Symbol</th><th>Alert</th><th>Alert name</th><th>Breakout</th><th>9:15 ratio</th><th>Buy share</th><th>Pressure</th><th>Vol 09:30</th><th>Vol 10:30</th><th>Day vol</th><th>Sector</th><th>Top-N</th><th>Move</th></tr></thead><tbody>' +
+        list.map(r => '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.symbol) + '</td><td>' + esc(r.category) + '</td><td>' + esc((r.alert_names || []).join(", ")) + '</td><td>' + (r.brk_level == null ? "-" : BRK_SHORT[r.brk_level]) + '</td><td>' +
           (r.first_candle_ratio == null ? "-" : f1(r.first_candle_ratio) + "&times;") + '</td><td>' + (r.dir_share_pct == null ? "-" : f1(r.dir_share_pct) + "%") + '</td><td>' + (r.dir_pressure_ratio == null ? "-" : f1(r.dir_pressure_ratio) + "&times;") + '</td><td>' + (r.dv0930 == null ? "-" : f1(r.dv0930) + "&times;") + '</td><td>' + (r.dv1030 == null ? "-" : f1(r.dv1030) + "&times;") + '</td><td>' +
           (r.day_volume_ratio == null ? "-" : f1(r.day_volume_ratio) + "&times;") + '</td><td>' + (r.sector_rel == null ? "-" : (r.sector_rel > 0 ? "+" : "") + f1(r.sector_rel)) + '</td><td class="' + (r._lab.hit ? "pos" : "") + '">' +
           (r._lab.hit ? "yes" : "no") + '</td><td>' + signed(dirMove(r)) + '</td></tr>').join("") + '</tbody></table></div>';
@@ -762,7 +793,7 @@
     msRender();
   }
   msEl("msRun").onclick = runStudy;
-  ["msTop", "msMin", "msF1", "msF2", "msF3", "msF4", "msF5"].forEach(id => { msEl(id).onchange = () => { if (Object.keys(msRank).length) msRender(); }; });
+  ["msTop", "msMin", "msF1", "msF2", "msF3", "msF4", "msF5", "msF6", "msF7"].forEach(id => { msEl(id).onchange = () => { if (Object.keys(msRank).length) msRender(); }; });
 
   document.getElementById("loadBtn").onclick = () => load(false);
   document.getElementById("refreshBtn").onclick = () => load(true);
