@@ -916,7 +916,7 @@
       const cls = d.x_daily >= 1 ? "strong" : d.x_daily >= 0.5 ? "moderate" : "weak";
       const tip = "Today's volume so far (" + dvFmt(d.today) + ", through " + d.through + ") vs the average FULL-DAY volume of the last 10 sessions (" + dvFmt(d.avg_daily) + ")." +
         (d.x_same !== null && d.x_same !== undefined ? " Against the same time of day it is " + d.x_same + "x." : "");
-      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}${cvdSpanHtml(a)}${gammaSpanHtml(a)}</div>`;
+      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${d.cross_at ? `<span title="The 5-minute candle in which today's volume first reached 1x the average full-day volume (candle close time)">1&times; crossed by <b>${escapeHtml(d.cross_at)}</b></span>` : ""}${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}${cvdSpanHtml(a)}${gammaSpanHtml(a)}</div>`;
     }
     let SORT_MODE = "status", LASTDATA = null;
     function sortItems(items) {
