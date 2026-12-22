@@ -4467,6 +4467,97 @@ def _attach_daily_ema5(items: list, date_str: str, token: str | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# DAILY BREAKOUT BADGES (Dashboard, Low Volume and 9:20 Setup pages): 1 Week / 1 Month / 52 Week HIGH breakout. A Buy alert gets
+# the badge when the price AT THE ALERT is above the highest high of the previous 5 sessions (1 week), 21 sessions (1 month) or
+# the previous 52 weeks; only the strongest level is shown (52 weeks implies 1 month implies 1 week). A Sell alert gets the mirror
+# badge (1W / 1M / 52W LOW breakdown, price below the lowest low). Today's candle is never part of the reference. Daily candles
+# come from a background thread, once per stock per day, like the daily 5 EMA, so a badge shows on a following refresh.
+# ---------------------------------------------------------------------------
+BRK_LOOKBACK_DAYS = 380                # calendar days of daily candles (a little more than 52 weeks)
+BRK_WEEK_BARS, BRK_MONTH_BARS, BRK_YEAR_MIN_BARS = 5, 21, 200
+_daily_brk_cache: dict = {}            # (symbol, date) -> ("ok", info | None) or ("err", time)
+_daily_brk_lock = threading.Lock()
+_daily_brk_busy: set = set()
+
+
+def _daily_brk_calc(candles: list, date_str: str) -> dict | None:
+    """Reference highs / lows from every daily candle dated BEFORE date_str: last 5 sessions, last 21 sessions, last 52 weeks
+    (the 52-week figure needs at least 200 sessions of history). Pure function."""
+    rows = sorted(({"d": c[0][:10], "h": float(c[2]), "l": float(c[3])} for c in candles
+                   if c[0][:10] < date_str and c[2] is not None and c[3] is not None), key=lambda r: r["d"])
+    if len(rows) < BRK_WEEK_BARS:
+        return None
+    year_from = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+    year = [r for r in rows if r["d"] >= year_from]
+    wk, mo = rows[-BRK_WEEK_BARS:], rows[-BRK_MONTH_BARS:]
+    return {"wk_h": max(r["h"] for r in wk), "wk_l": min(r["l"] for r in wk), "mo_h": max(r["h"] for r in mo), "mo_l": min(r["l"] for r in mo),
+            "yr_h": max(r["h"] for r in year) if len(year) >= BRK_YEAR_MIN_BARS else None,
+            "yr_l": min(r["l"] for r in year) if len(year) >= BRK_YEAR_MIN_BARS else None, "date": rows[-1]["d"], "bars": len(rows)}
+
+
+def _daily_brk_view(info: dict | None, category: str | None, price) -> dict | None:
+    """level 0-3 for one alert: 0 = none, 1 = 1 week, 2 = 1 month, 3 = 52 week (Buy: price above the reference high, Sell: below
+    the reference low). None when the alert has no usable price or the daily candles are not loaded yet. Pure function."""
+    if not info or category not in ("Buy", "Sell"):
+        return None
+    try:
+        px = float(price) if price else None
+    except (TypeError, ValueError):
+        px = None
+    if not px or px <= 0:
+        return None
+    buy = category == "Buy"
+    refs = [info.get("wk_h" if buy else "wk_l"), info.get("mo_h" if buy else "mo_l"), info.get("yr_h" if buy else "yr_l")]
+    level, ref = 0, None
+    for i, r in enumerate(refs, start=1):
+        if r is not None and ((px > r) if buy else (px < r)):
+            level, ref = i, r
+    return {"level": level, "ref": ref, "price": px, "side": category, "date": info.get("date"),
+            "refs": {"1W": refs[0], "1M": refs[1], "52W": refs[2]}}
+
+
+def _daily_brk_worker(symbols: list, date_str: str, token: str) -> None:
+    try:
+        day = datetime.strptime(date_str, "%Y-%m-%d")
+        to_d = (day - timedelta(days=1)).strftime("%Y-%m-%d")
+        from_d = (day - timedelta(days=BRK_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        for sym in symbols:
+            key = get_instrument_key(sym)
+            if not key:
+                _daily_brk_cache[(sym, date_str)] = ("ok", None)
+                continue
+            try:
+                raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}/days/1/{to_d}/{from_d}", token)
+                _daily_brk_cache[(sym, date_str)] = ("ok", _daily_brk_calc(raw or [], date_str))
+            except Exception:
+                _daily_brk_cache[(sym, date_str)] = ("err", time.time())
+            time.sleep(0.12)
+    finally:
+        with _daily_brk_lock:
+            _daily_brk_busy.difference_update((s, date_str) for s in symbols)
+
+
+def _attach_daily_brk(items: list, date_str: str, token: str | None) -> None:
+    """Adds 'daily_brk' to every alert / row (None when not known yet). Uses the row's trigger_price (the price at the alert)."""
+    syms = {(a.get("symbol") or "").strip().upper() for a in items if a.get("symbol")}
+    if token and syms:
+        with _daily_brk_lock:
+            todo = []
+            for s_ in syms:
+                ent = _daily_brk_cache.get((s_, date_str))
+                if ((ent is None) or (ent[0] == "err" and time.time() - ent[1] > 300)) and (s_, date_str) not in _daily_brk_busy:
+                    todo.append(s_)
+            if todo:
+                _daily_brk_busy.update((s_, date_str) for s_ in todo)
+                threading.Thread(target=_daily_brk_worker, args=(todo, date_str, token), daemon=True, name="daily-brk").start()
+    for a in items:
+        sym = (a.get("symbol") or "").strip().upper()
+        ent = _daily_brk_cache.get((sym, date_str))
+        info = ent[1] if ent and ent[0] == "ok" else None
+        a["daily_brk"] = _daily_brk_view(info, a.get("category"), a.get("trigger_price"))
+
+
+# ---------------------------------------------------------------------------
 # STOCK MONEY FLOW (badge + sort on the Dashboard, Low Volume and 9:20 Setup pages). The estimated NET buying (+) or selling (-)
 # of each alerted STOCK in crore, from 09:15 up to its latest COMPLETED 5-minute candle (the whole day once the market has
 # closed). It is the same estimate behind Market EYE's sector flow: each 5-minute candle's volume is split into buying and
@@ -12494,6 +12585,7 @@ def index():
             _attach_sector_flow(_items, selected_date)
             _attach_daily_ib(_items, selected_date, access_token)
             _attach_daily_ema5(_items, selected_date, access_token)
+            _attach_daily_brk(_items, selected_date, access_token)
             _attach_stock_flow(_items, selected_date, access_token)
             _attach_ib5_lowvol(_items, selected_date, access_token)
             _attach_fno_rank(_items, access_token, selected_date == today_str)
@@ -12589,6 +12681,7 @@ def api_alerts():
     _attach_sector_flow(merged_alerts, selected_date)
     _attach_daily_ib(merged_alerts, selected_date, access_token)
     _attach_daily_ema5(merged_alerts, selected_date, access_token)
+    _attach_daily_brk(merged_alerts, selected_date, access_token)
     _attach_stock_flow(merged_alerts, selected_date, access_token)
     _attach_ib5_lowvol(merged_alerts, selected_date, access_token)
     _attach_fno_rank(merged_alerts, access_token, selected_date == today_str)
@@ -13451,6 +13544,7 @@ def _lowvol_compute(token: str, want: str = "snapshot", attach: bool = True) -> 
         _attach_sector_flow(both, today)
         _attach_daily_ib(both, today, token)
         _attach_daily_ema5(both, today, token)
+        _attach_daily_brk(both, today, token)
         _attach_stock_flow(both, today, token)
         _attach_ib5_lowvol(both, today, token)
         _attach_fno_rank(both, token, True)
@@ -13756,6 +13850,7 @@ def _bs920_compute(token: str, light: bool = False) -> dict:
         _attach_sector_flow(rows, today)
         _attach_daily_ib(rows, today, token)
         _attach_daily_ema5(rows, today, token)
+        _attach_daily_brk(rows, today, token)
         _attach_stock_flow(rows, today, token)
         _attach_ib5_lowvol(rows, today, token)
         _attach_fno_rank(rows, token, True)
