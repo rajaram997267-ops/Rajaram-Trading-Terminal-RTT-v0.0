@@ -1718,12 +1718,14 @@ ENTRY_RULE_DEFAULT = {
     "dvavg": {"on": False, "min": 1.0},               # day volume SO FAR vs the average whole-day volume >= x times
     "opt_volume": {"on": False, "min": 50.0},         # the option to be bought has traded >= x lots today
     "opt_active": {"on": False, "min": 5.0},          # ... and traded in >= x of the last 10 minutes
-    "brk": {"on": False, "min": 1.0},                 # daily breakout level of the alert price: 1 = 1 week, 2 = 1 month, 3 = 52 week (or stronger)
+    "brk3": {"on": False, "min": 3.0},                # priority 1: the alert's daily breakout level is exactly 52 week high (min is fixed, not a setting)
+    "brk2": {"on": False, "min": 2.0},                # priority 2: exactly 1 month
+    "brk1": {"on": False, "min": 1.0},                # priority 3: exactly 1 week
     "if_missing": "skip",                             # "skip" or "allow" when a reading is not available yet
 }
 _ENTRY_RULE_LIMITS = {"ratio": (0.0, 100.0), "share": (0.0, 100.0), "pressure": (0.0, 100.0),
                       "sector25": (0.0, 20.0), "oi": (0.0, 20.0), "opt_volume": (0.0, 100000.0), "opt_active": (0.0, 10.0),
-                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk": (1.0, 3.0)}
+                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk3": (3.0, 3.0), "brk2": (2.0, 2.0), "brk1": (1.0, 1.0)}
 _entry_rule_log: list = []
 
 
@@ -1790,7 +1792,7 @@ def _brk_priority_fn(token: str | None):
     """sort key for entry candidates that arrive together: 52 week first, then 1 month, then 1 week, then none - only while the
     recipe's breakout condition is on (otherwise every candidate has the same key and the old order is kept)."""
     cfg = get_entry_rule()
-    if not (cfg["enabled"] and cfg["brk"]["on"]):
+    if not (cfg["enabled"] and any(cfg[f"brk{n}"]["on"] for n in (3, 2, 1))):
         return lambda sym, side, price: 0
     def key(sym, side, price):
         try:
@@ -1944,14 +1946,15 @@ def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: 
         else:
             ok = v >= cfg["dvavg"]["min"]
             (passed if ok else failed).append(f"day volume so far {v}x the average daily volume " + ("meets" if ok else "is below") + f" {cfg['dvavg']['min']:g}x")
-    if cfg["brk"]["on"]:
+    allowed = [n for n in (3, 2, 1) if cfg[f"brk{n}"]["on"]]          # priority order: 52 week, 1 month, 1 week
+    if allowed:
         lvl, txt, err = _entry_brk_level(sym, category, price_val, token)
         if err:
             missing.append(err)
         else:
-            need = int(cfg["brk"]["min"])
-            ok = lvl >= need
-            (passed if ok else failed).append(f"daily breakout: {txt} " + ("meets" if ok else "is below") + f" the {BRK_LEVEL_NAMES[need]} level needed")
+            ok = lvl in allowed
+            names = " / ".join(BRK_LEVEL_NAMES[n] for n in allowed)
+            (passed if ok else failed).append(f"daily breakout: {txt} - " + ("is one of" if ok else "is not one of") + f" the ticked levels ({names})")
     liq_pair = None
     if cfg["opt_volume"]["on"] or cfg["opt_active"]["on"]:
         lots, active, _lbl, err = (_entry_option_liquidity(sym, category, price_val, token) if token
@@ -8631,8 +8634,15 @@ def _build_volume_reading(symbol: str, access_token: str, as_of_ist: datetime | 
         _through = (latest_start + timedelta(minutes=5)).strftime("%H:%M")
         _avg_full = sum(sb["vol"] for sb in slots.values())
         _avg_same = sum(sb["vol"] for sl, sb in slots.items() if sl < _through)
+        _cross_at, _run = None, 0.0
         if _avg_full > 0:
-            out["day_volume"] = {
+            for _st, _c in closed:                      # the 5-minute candle in which the day's volume first reached 1x the average day
+                _run += float(_c[5] or 0)
+                if _run >= _avg_full:
+                    _cross_at = (_st + timedelta(minutes=5)).strftime("%H:%M")
+                    break
+        if _avg_full > 0:
+            out["day_volume"] = {"cross_at": _cross_at, 
                 "today": int(_today_cum), "avg_daily": int(_avg_full), "x_daily": round(_today_cum / _avg_full, 2),
                 "avg_same": int(_avg_same) if _avg_same > 0 else None,
                 "x_same": round(_today_cum / _avg_same, 2) if _avg_same > 0 else None, "through": _through,
@@ -9620,7 +9630,9 @@ def _entry_bar_state() -> dict:
         rec("dv0930", f"Day vol 09:30 \u2265 {cfg['dv0930']['min']:g}\u00d7", "Day volume so far vs usual by 09:30. Known after 09:32 - earlier alerts are skipped by default."),
         rec("dv1030", f"Day vol 10:30 \u2265 {cfg['dv1030']['min']:g}\u00d7", "Day volume so far vs usual by 10:30. Known after 10:32 - every alert before then is skipped by default."),
         rec("dvavg", f"Day vol \u2265 {cfg['dvavg']['min']:g}\u00d7 avg day", "Volume traded so far today vs the stock's average WHOLE-DAY volume (the dashboard's 'Today / avg day'). Read live at entry; it grows through the day, so early alerts rarely pass a high number."),
-        rec("brk", f"Breakout \u2265 {BRK_LEVEL_NAMES[int(cfg['brk']['min'])]}", "Daily breakout of the alert price: above the previous 1-week / 1-month / 52-week high (Sell: below the low) - this level or stronger. Level is chosen in Settings."),
+        rec("brk3", "P1: 52W High Breakout", "Priority 1. Alert price is above the previous 52-week high (Sell: below the 52-week low). Several breakout levels can be ticked; an alert needs one of them."),
+        rec("brk2", "P2: 1M Breakout", "Priority 2. Strongest level is the 1-month breakout: above the previous 21-session high but not the 52-week high (Sell: breakdown)."),
+        rec("brk1", "P3: 1W Breakout", "Priority 3. Strongest level is the 1-week breakout: above the previous 5-session high but not the 1-month high (Sell: breakdown)."),
         rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
         rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),
     ]
