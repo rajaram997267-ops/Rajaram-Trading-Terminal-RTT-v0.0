@@ -1131,6 +1131,8 @@
         opts: [1, 1.25, 1.5, 2, 3, 5], fmt: v => v + "\u00d7" },
       { key: "dvavg", name: "Day volume above average daily volume", hint: "Volume traded so far today vs the stock's average whole-day volume (the dashboard's Today / avg day). Read live at entry. It grows through the day, so early alerts rarely reach a high number", unit: "x",
         opts: [0.5, 1, 1.5, 2, 3, 5, 10], fmt: v => v + "\u00d7" },
+      { key: "brk", name: "Daily breakout (priority 52 Week High, 1 Month, 1 Week)", hint: "Alert price above the highest high of the previous 1 week / 1 month / 52 weeks (Sell: below the lowest low). Needs this level or a stronger one. When several alerts arrive together on the Low Volume or 9:20 pages, the strongest is entered first", unit: "",
+        opts: [1, 2, 3], fmt: v => ({ 1: "1 Week Breakout", 2: "1 Month Breakout", 3: "52 Week High Breakout" })[v] || v },
       { key: "opt_volume", name: "Option liquidity: contracts traded today", hint: "Lots traded today in the option this alert would buy (skips contracts nobody trades)", unit: "lots",
         opts: [10, 25, 50, 100, 250, 500, 1000], fmt: v => v + " lots" },
       { key: "opt_active", name: "Option liquidity: active minutes", hint: "Minutes with trades in that option during the last 10 minutes", unit: "min",
