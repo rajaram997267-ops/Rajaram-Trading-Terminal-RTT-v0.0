@@ -6369,7 +6369,7 @@ def api_ib_backtest():
 BT_LOCK_START = (9, 15)
 BT_LOCK_END = (16, 0)
 BT_LOCKED_PATHS = frozenset({
-    "/api/movers-autopsy", "/api/ib-backtest", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
+    "/api/movers-autopsy", "/api/ib-backtest", "/api/ib-level-backtest", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
     "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/trail15-backtest", "/api/bs920/backtest/run",
     "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
     "/api/gate-backtest/grid", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
@@ -20710,6 +20710,142 @@ def _register_history_pages(app, g):
 
 
 _register_history_pages(app, globals())
+
+# ---- Daily inside bar near a 52W / 1M / 1W level: what happens the NEXT session, over every logged alert (read-only) ----
+_iblv_state: dict = {"state": "idle"}
+
+
+def _iblv_alerts(since: str) -> set:
+    """{(day, symbol, side, source)} from Chartink alerts and the Low Volume / 9:20 signal logs."""
+    out = set()
+    with get_db() as conn:
+        arows = conn.execute(f"SELECT {ALERT_COLS} FROM alerts WHERE created_at >= ?", (since,)).fetchall()
+        srows = conn.execute("SELECT key, value FROM settings WHERE key LIKE ? OR key LIKE ?",
+                             ("lowvol_signals_%", "bs920_signals_%")).fetchall()
+    for r in arows:
+        a = dict(r)
+        day = (datetime.fromisoformat(a["created_at"]) + IST_OFFSET).strftime("%Y-%m-%d")
+        sym, cat = (a.get("symbol") or "").strip().upper(), categorize(a)
+        if sym and cat in ("Buy", "Sell"):
+            out.add((day, sym, cat, "Dashboard"))
+    for r in srows:
+        day = r["key"].split("_signals_", 1)[-1]
+        src = "Low Volume" if r["key"].startswith("lowvol") else "9:20 Setup"
+        for s in json.loads(r["value"] or "{}").values():
+            if day >= since and s.get("symbol") and s.get("side") in ("Buy", "Sell"):
+                out.add((day, s["symbol"].upper(), s["side"], src))
+    return out
+
+
+def _iblv_eval(c: list, i: int, side: str, near: float):
+    """c = daily candles oldest first, i = alert day. Returns the next session's result, or None."""
+    if i < 21 or i + 1 >= len(c):
+        return None
+    buy = side == "Buy"
+    h, l = 2 if buy else 3, 3 if buy else 2
+    sign = 1 if buy else -1
+    pick = max if buy else min
+    d, prev, nxt = c[i], c[i - 1], c[i + 1]
+    inside = d[2] <= prev[2] and d[3] >= prev[3]
+    name, level = "none", d[h]
+    for n, bars, need in (("52W", 250, 200), ("1M", 21, 21), ("1W", 5, 5)):
+        if i + 1 < need:
+            continue
+        lv = pick(x[h] for x in c[max(0, i + 1 - bars):i + 1])
+        if abs(lv - d[h]) / lv * 100 <= near:
+            name, level = n, lv
+            break
+    broke = sign * (nxt[h] - level) > 0
+    res = {"inside": inside, "level": name, "broke": broke}
+    if broke:
+        entry = pick(level, nxt[1])                      # a gap beyond the level fills at the open
+        res["move"] = sign * (nxt[4] - entry) / entry * 100
+        res["best"] = sign * (nxt[h] - entry) / entry * 100
+    return res
+
+
+def _iblv_worker(days: int, near: float) -> None:
+    try:
+        token = get_setting("upstox_access_token")
+        today = (datetime.utcnow() + IST_OFFSET).date()
+        since = (today - timedelta(days=days)).isoformat()
+        alerts = _iblv_alerts(since)
+        frm = (today - timedelta(days=days + 400)).isoformat()
+        hist, skipped, groups, seen, rows = {}, 0, {}, set(), []
+        syms = sorted({a[1] for a in alerts})
+        for n, sym in enumerate(syms, 1):
+            _iblv_state["progress"] = f"{n}/{len(syms)} stocks"
+            try:
+                key = get_instrument_key(sym)
+                raw = _vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{urllib.parse.quote(key, safe='|')}"
+                                         f"/days/1/{today.isoformat()}/{frm}", token)
+                hist[sym] = sorted((str(x[0])[:10], float(x[1]), float(x[2]), float(x[3]), float(x[4])) for x in raw)
+            except Exception:
+                hist[sym] = []
+            time.sleep(0.12)
+        for day, sym, side, src in sorted(alerts):
+            c = [x for x in hist.get(sym, []) if x[0] < today.isoformat()]
+            i = next((k for k, x in enumerate(c) if x[0] == day), None)
+            r = None if i is None else _iblv_eval(c, i, side, near)
+            if r is None:
+                skipped += 1
+                continue
+            for source in (src, "All pages"):
+                if (day, sym, side, source) in seen:     # one stock counts once per day in each group
+                    continue
+                seen.add((day, sym, side, source))
+                groups.setdefault((source, side, r["level"], r["inside"]), []).append(r)
+            if r["inside"] and r["level"] != "none":
+                rows.append([day, sym, side, src, r["level"], "yes" if r["broke"] else "no",
+                             round(r["move"], 2) if r["broke"] else "", round(r["best"], 2) if r["broke"] else ""])
+        order = {"52W": 0, "1M": 1, "1W": 2, "none": 3}
+        table = []
+        for k in sorted(groups, key=lambda k: (k[0] != "All pages", k[0], k[1], order[k[2]], not k[3])):
+            g = groups[k]
+            b = [x for x in g if x["broke"]]
+            pct = lambda num, den: round(100 * num / den, 1) if den else ""
+            avg = lambda f: round(sum(x[f] for x in b) / len(b), 2) if b else ""
+            table.append([k[0], k[1], k[2], "yes" if k[3] else "no", len(g), len(b), pct(len(b), len(g)),
+                          pct(sum(x["move"] > 0 for x in b), len(b)), avg("move"), avg("best"),
+                          pct(sum(x["best"] >= 1 for x in b), len(b))])
+        _iblv_state.update(state="done", table=table, rows=rows[::-1][:200], skipped=skipped)
+    except Exception as e:
+        _iblv_state.update(state="error", error=str(e))
+
+
+@app.route("/api/ib-level-backtest")
+def api_ib_level_backtest():
+    if request.args.get("run") and _iblv_state["state"] != "running":
+        try:
+            days = min(max(int(request.args.get("days", 90)), 5), 365)
+            near = float(request.args.get("near", 2))
+        except ValueError:
+            return jsonify({"state": "error", "error": "days and near must be numbers"}), 400
+        _iblv_state.clear()
+        _iblv_state.update(state="running", progress="reading alerts")
+        threading.Thread(target=_iblv_worker, args=(days, near), daemon=True).start()
+    return jsonify(_iblv_state)
+
+
+@app.route("/ib-level-backtest")
+def ib_level_backtest_page():
+    return """<!doctype html><title>Inside bar + level backtest</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{background:#0d0f14;color:#ddd;font:13px sans-serif;padding:14px}table{border-collapse:collapse;margin:10px 0}
+td,th{border:1px solid #333;padding:4px 8px}a{color:#6cf}div{overflow-x:auto}</style>
+<a href="/first-candle">Back</a><h3>Daily inside bar near 52W / 1M / 1W level: next session</h3>
+Calendar days <input id="d" type="number" value="90" size="4"> Near = within <input id="n" type="number" value="2" step="0.5" size="3"> %
+<button onclick="go(1)">Run</button><p id="s"></p><div id="o"></div>
+<script>
+function t(h,r){return '<table><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+r.map(a=>'<tr>'+a.map(x=>'<td>'+String(x).replace(/</g,'&lt;')+'</td>').join('')+'</tr>').join('')+'</table>'}
+async function go(run){const q=run?'?run=1&days='+d.value+'&near='+n.value:'';const j=await(await fetch('/api/ib-level-backtest'+q)).json();
+s.textContent=j.error||j.progress||j.state;if(j.state==='running'){setTimeout(go,2000);return}
+if(j.state!=='done')return;s.textContent='Done. '+j.skipped+' alerts skipped (no next session yet, or not enough history).';
+o.innerHTML=t(['Page','Side','Level','Inside bar','Alerts','Broke next day','Break %','Closed in profit %','Avg to close %','Avg best %','Reached 1% %'],j.table)
++'<h4>Inside bar + level setups (latest 200)</h4>'+t(['Alert day','Symbol','Side','Page','Level','Broke','To close %','Best %'],j.rows)}
+go(0)
+</script>"""
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
