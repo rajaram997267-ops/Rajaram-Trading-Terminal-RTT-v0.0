@@ -15871,6 +15871,18 @@ def _first_candle_stats(symbol: str, date_str: str, hist: list, raw_day: list, d
         "avg_daily": int(daily_mean),
     }
 
+    # when the day's volume first reached 1x the average whole day, and what the price did after that candle
+    run = 0.0
+    for i, c in enumerate(day_c):
+        run += float(c[5] or 0)
+        if daily_mean > 0 and run >= daily_mean:
+            t = int(c[0][11:13]) * 60 + int(c[0][14:16]) + 5
+            later = day_c[i + 1:]
+            out["vol_cross"] = {"at": f"{t // 60:02d}:{t % 60:02d}", "to_last": _fc_pct(day_c[-1][4], c[4]) if later else None,
+                                "up": _fc_pct(max(float(x[2]) for x in later), c[4]) if later else None,
+                                "down": _fc_pct(min(float(x[3]) for x in later), c[4]) if later else None}
+            break
+
     # where the stock was coming from: distance below its recent highs/lows
     if daily:
         ds = sorted((c for c in daily if c[0][:10] < date_str), key=lambda c: c[0])
@@ -16004,6 +16016,9 @@ def _fc_table_row(r: dict) -> dict:
         **_fc_ib_fields(r),
         "day_high_vs_prev_close_pct": pr.get("day_high_vs_prev_close_pct"),
         "last_close_vs_prev_close_pct": pr.get("last_close_vs_prev_close_pct"),
+        "vol_cross_at": (r.get("vol_cross") or {}).get("at"),
+        "vol_cross_pct": (r.get("vol_cross") or {}).get("to_last"),
+        "vol_cross_best_pct": (r.get("vol_cross") or {}).get("down" if r.get("alert_category") == "Sell" else "up"),
         "after_first_pct": pr.get("move_after_first_candle_to_last_pct"),
         "after_first_up_pct": pr.get("best_up_after_first_pct"),
         "after_first_down_pct": pr.get("best_down_after_first_pct"),
