@@ -20738,29 +20738,31 @@ def _iblv_alerts(since: str) -> set:
 
 
 def _iblv_eval(c: list, i: int, side: str, near: float):
-    """c = daily candles oldest first, i = alert day. Returns the next session's result, or None."""
-    if i < 21 or i + 1 >= len(c):
+    """c = daily candles oldest first, i = alert day; i-1 is the candidate inside bar. Returns that day's and the next day's result."""
+    if i < 22 or i >= len(c):
         return None
     buy = side == "Buy"
-    h, l = 2 if buy else 3, 3 if buy else 2
+    h = 2 if buy else 3
     sign = 1 if buy else -1
     pick = max if buy else min
-    d, prev, nxt = c[i], c[i - 1], c[i + 1]
-    inside = d[2] <= prev[2] and d[3] >= prev[3]
+    mother, d, day = c[i - 2], c[i - 1], c[i]
+    inside = d[2] <= mother[2] and d[3] >= mother[3]
     name, level = "none", d[h]
     for n, bars, need in (("52W", 250, 200), ("1M", 21, 21), ("1W", 5, 5)):
-        if i + 1 < need:
+        if i < need:
             continue
-        lv = pick(x[h] for x in c[max(0, i + 1 - bars):i + 1])
+        lv = pick(x[h] for x in c[max(0, i - bars):i])       # levels use only sessions before the alert day
         if abs(lv - d[h]) / lv * 100 <= near:
             name, level = n, lv
             break
-    broke = sign * (nxt[h] - level) > 0
-    res = {"inside": inside, "level": name, "broke": broke}
+    broke = sign * (day[h] - level) > 0                      # level is never inside the previous day's range: both break
+    res = {"inside": inside, "level": name, "broke": broke, "nmove": None}
     if broke:
-        entry = pick(level, nxt[1])                      # a gap beyond the level fills at the open
-        res["move"] = sign * (nxt[4] - entry) / entry * 100
-        res["best"] = sign * (nxt[h] - entry) / entry * 100
+        entry = pick(level, day[1])                          # a gap beyond the level fills at the open
+        res["move"] = sign * (day[4] - entry) / entry * 100
+        res["best"] = sign * (day[h] - entry) / entry * 100
+        if i + 1 < len(c):
+            res["nmove"] = sign * (c[i + 1][4] - entry) / entry * 100
     return res
 
 
@@ -20797,17 +20799,19 @@ def _iblv_worker(days: int, near: float) -> None:
                 groups.setdefault((source, side, r["level"], r["inside"]), []).append(r)
             if r["inside"] and r["level"] != "none":
                 rows.append([day, sym, side, src, r["level"], "yes" if r["broke"] else "no",
-                             round(r["move"], 2) if r["broke"] else "", round(r["best"], 2) if r["broke"] else ""])
+                             round(r["move"], 2) if r["broke"] else "", round(r["best"], 2) if r["broke"] else "",
+                             "" if r["nmove"] is None else round(r["nmove"], 2)])
         order = {"52W": 0, "1M": 1, "1W": 2, "none": 3}
         table = []
         for k in sorted(groups, key=lambda k: (k[0] != "All pages", k[0], k[1], order[k[2]], not k[3])):
             g = groups[k]
             b = [x for x in g if x["broke"]]
+            nx = [x["nmove"] for x in b if x["nmove"] is not None]
             pct = lambda num, den: round(100 * num / den, 1) if den else ""
             avg = lambda f: round(sum(x[f] for x in b) / len(b), 2) if b else ""
             table.append([k[0], k[1], k[2], "yes" if k[3] else "no", len(g), len(b), pct(len(b), len(g)),
                           pct(sum(x["move"] > 0 for x in b), len(b)), avg("move"), avg("best"),
-                          pct(sum(x["best"] >= 1 for x in b), len(b))])
+                          len(nx), pct(sum(v > 0 for v in nx), len(nx)), round(sum(nx) / len(nx), 2) if nx else ""])
         _iblv_state.update(state="done", table=table, rows=rows[::-1][:200], skipped=skipped)
     except Exception as e:
         _iblv_state.update(state="error", error=str(e))
@@ -20833,16 +20837,16 @@ def ib_level_backtest_page():
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{background:#0d0f14;color:#ddd;font:13px sans-serif;padding:14px}table{border-collapse:collapse;margin:10px 0}
 td,th{border:1px solid #333;padding:4px 8px}a{color:#6cf}div{overflow-x:auto}</style>
-<a href="/first-candle">Back</a><h3>Daily inside bar near 52W / 1M / 1W level: next session</h3>
+<a href="/first-candle">Back</a><h3>Previous-day inside bar + 52W / 1M / 1W level: alert day and next day</h3>
 Calendar days <input id="d" type="number" value="90" size="4"> Near = within <input id="n" type="number" value="2" step="0.5" size="3"> %
 <button onclick="go(1)">Run</button><p id="s"></p><div id="o"></div>
 <script>
 function t(h,r){return '<table><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+r.map(a=>'<tr>'+a.map(x=>'<td>'+String(x).replace(/</g,'&lt;')+'</td>').join('')+'</tr>').join('')+'</table>'}
 async function go(run){const q=run?'?run=1&days='+d.value+'&near='+n.value:'';const j=await(await fetch('/api/ib-level-backtest'+q)).json();
 s.textContent=j.error||j.progress||j.state;if(j.state==='running'){setTimeout(go,2000);return}
-if(j.state!=='done')return;s.textContent='Done. '+j.skipped+' alerts skipped (no next session yet, or not enough history).';
-o.innerHTML=t(['Page','Side','Level','Inside bar','Alerts','Broke next day','Break %','Closed in profit %','Avg to close %','Avg best %','Reached 1% %'],j.table)
-+'<h4>Inside bar + level setups (latest 200)</h4>'+t(['Alert day','Symbol','Side','Page','Level','Broke','To close %','Best %'],j.rows)}
+if(j.state!=='done')return;s.textContent='Done. '+j.skipped+' alerts skipped (day not complete, or not enough history).';
+o.innerHTML=t(['Page','Side','Level','Prev-day inside bar','Alerts','Broke on alert day','Break %','Day win %','Day avg to close %','Day avg best %','Next-day count','Next-day win %','Next-day avg %'],j.table)
++'<h4>Inside bar + level setups (latest 200)</h4>'+t(['Alert day','Symbol','Side','Page','Level','Broke','To close %','Best %','Next-day close %'],j.rows)}
 go(0)
 </script>"""
 
