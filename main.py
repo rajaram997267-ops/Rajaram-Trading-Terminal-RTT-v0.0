@@ -13158,8 +13158,8 @@ def _catchup_run(now, seen: dict) -> str:
 
     if _catchup_has_open():
         for (sym, cat), r in missed.items():
-            if f"Dashboard|{sym}|{cat}" not in seen:
-                note(sym, cat, "Waiting: a trade is open", r)
+            if f"Dashboard|{sym}|{cat}" not in seen or sym in traded and not seen[f"Dashboard|{sym}|{cat}"]["result"].startswith("Taken"):
+                note(sym, cat, "Already traded today" if sym in traded else "Waiting: a trade is open", r)
         return "A trade is open - waiting for it to close"
     count = get_setting("catchup_count", "").split(":")
     taken = int(count[1]) if count[0] == today else 0
@@ -13248,7 +13248,7 @@ def catchup_log_page():
 {% for r in rows %}<tr><td>{{ r.page or '-' }}</td><td>{{ r.symbol }}</td><td>{{ r.side }}</td><td>{{ r.missed }}</td><td>{{ r.checked }}</td><td>{{ '-' if r.move is none else r.move }}</td><td>{{ r.result }}</td></tr>
 {% else %}<tr><td colspan="7">Nothing recorded yet.</td></tr>{% endfor %}</table></div>
 <p>Move % is in the alert's direction: plus is favourable. Refreshes every 30 seconds.</p>""",
-        log=log, rows=sorted(log["rows"].values(), key=lambda r: r["missed"], reverse=True))
+        log=log, rows=sorted((r for r in log["rows"].values() if r.get("page")), key=lambda r: r["missed"], reverse=True))
 
 
 @app.route("/api/catchup", methods=["GET", "POST"])
