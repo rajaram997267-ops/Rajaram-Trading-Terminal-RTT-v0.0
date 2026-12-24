@@ -13001,6 +13001,94 @@ def _lowvol_take_snapshot(token: str, date_str: str, force: bool = False) -> dic
     return snap
 
 
+# ---- Missed-alert catch-up: when no trade is open, retry today's alerts skipped only because one was (off by default; with Live on, only behind the Live Gate) ----
+_catchup_tried: set = set()
+_CATCHUP_DEFAULTS = {"enabled": 0, "max_age": 30, "max_run": 1.0, "max_per_day": 3}
+
+
+def _catchup_cfg() -> dict:
+    try:
+        return {**_CATCHUP_DEFAULTS, **json.loads(get_setting("catchup_cfg", "") or "{}")}
+    except ValueError:
+        return dict(_CATCHUP_DEFAULTS)
+
+
+def _catchup_has_open() -> bool:
+    with get_db() as conn:
+        return bool(conn.execute("SELECT id FROM paper_trades WHERE status = 'OPEN' OR live_status IN "
+                                 "('OPEN', 'PENDING', 'ENTERING') LIMIT 1").fetchone())
+
+
+def _catchup_pass() -> None:
+    cfg = _catchup_cfg()
+    now = datetime.utcnow() + IST_OFFSET
+    if (not cfg["enabled"] or (get_live_trading_enabled() and not get_live_gate_enabled()) or now.weekday() > 4
+            or not "09:15" <= now.strftime("%H:%M") < "15:15"
+            or not is_after_entry_time_filter() or new_entry_blocked_by_clock() or _catchup_has_open()):
+        return
+    today = now.strftime("%Y-%m-%d")
+    token = get_setting("upstox_access_token")
+    with get_db() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT created_at, symbol, category, decision, reason, price FROM alert_decisions WHERE ist_date = ? ORDER BY id",
+            (today,)).fetchall()]
+    day_count = get_setting("catchup_count", "").split(":")
+    taken = int(day_count[1]) if day_count[0] == today else 0
+    if not token or taken >= cfg["max_per_day"]:
+        return
+    traded = {r["symbol"] for r in rows if r["decision"] == "TRADED"}
+    missed = {}                                      # first time each stock was missed
+    for r in rows:
+        if (r["reason"] or "").startswith(("A trade is already open", "Not tried")) and r["symbol"] not in traded and r["price"]:
+            missed.setdefault((r["symbol"], r["category"]), r)
+    found = []
+    for (sym, cat), r in missed.items():
+        age = (datetime.utcnow() - datetime.fromisoformat(r["created_at"])).total_seconds() / 60
+        if age > cfg["max_age"] or (today, sym, cat) in _catchup_tried:
+            continue
+        if not (get_buy_alerts_enabled() if cat == "Buy" else get_sell_alerts_enabled()):
+            continue
+        ltp = get_ltp(get_instrument_key(sym), token)
+        if not ltp:
+            continue
+        run = (ltp - float(r["price"])) / float(r["price"]) * 100 * (1 if cat == "Buy" else -1)
+        if run < -0.3 or run > cfg["max_run"]:       # signal has failed, or price has already run too far
+            continue
+        level = _entry_brk_level(sym, cat, ltp, token)[0] or 0
+        found.append((level, -age, sym, cat, ltp))
+    for _lvl, _age, sym, cat, ltp in sorted(found, reverse=True):       # 52W first, then newest
+        _catchup_tried.add((today, sym, cat))        # one retry per alert
+        if get_volume_entry_enabled():
+            _volume_gated_entry(sym, cat, ltp, "Missed alert catch-up")
+        else:
+            _open_trade_if_free(sym, cat, ltp, alert_name="Missed alert catch-up")
+        if _catchup_has_open():
+            set_setting("catchup_count", f"{today}:{taken + 1}")
+            return
+
+
+def _catchup_loop() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            _catchup_pass()
+        except Exception as e:
+            print(f"catch-up failed: {e}")
+
+
+@app.route("/api/catchup", methods=["GET", "POST"])
+def api_catchup():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        try:
+            cfg = {"enabled": 1 if data.get("enabled") else 0, "max_age": min(max(int(data["max_age"]), 1), 360),
+                   "max_run": min(max(float(data["max_run"]), 0), 100), "max_per_day": min(max(int(data["max_per_day"]), 1), 20)}
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"status": "error", "message": "Enter numbers in all three boxes"}), 400
+        set_setting("catchup_cfg", json.dumps(cfg))
+    return jsonify(_catchup_cfg())
+
+
 def _lowvol_snapshot_loop() -> None:
     while True:
         try:
@@ -13033,6 +13121,7 @@ def ensure_lowvol_snapshot_loop_started() -> None:
         return
     _lowvol_thread_started = True
     threading.Thread(target=_lowvol_snapshot_loop, daemon=True, name="lowvol-snapshot").start()
+    threading.Thread(target=_catchup_loop, daemon=True, name="catchup").start()
 
 
 def _lowvol_closed_candles(symbol: str, token: str, slot: str, now_min: int, today: str) -> list | None:
