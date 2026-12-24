@@ -1603,5 +1603,28 @@
     }
   </script>
   {% include "_csv_export.html" %}
+<div style="margin:16px;padding:12px;border:1px solid #444;border-radius:8px">
+  <b>Missed-alert catch-up</b>
+  <p>When no trade is open, retries today's alerts that were skipped because one was. Entry rules are checked again at the current price. With Live on, it runs only while the Live Confirmation Gate is on.</p>
+  <label><input type="checkbox" id="cuOn"> On</label>
+  &nbsp; Max alert age (min) <input type="number" id="cuAge" style="width:70px">
+  &nbsp; Max % already moved <input type="number" id="cuRun" step="0.1" style="width:70px">
+  &nbsp; Max catch-up trades a day <input type="number" id="cuMax" style="width:60px">
+  &nbsp; <button type="button" id="cuSave">Save</button> <span id="cuMsg"></span>
+</div>
+<script>
+(function () {
+  const e = id => document.getElementById(id);
+  const show = c => { e("cuOn").checked = !!c.enabled; e("cuAge").value = c.max_age; e("cuRun").value = c.max_run; e("cuMax").value = c.max_per_day; };
+  fetch("/api/catchup").then(r => r.json()).then(show);
+  e("cuSave").onclick = async () => {
+    const res = await fetch("/api/catchup", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: e("cuOn").checked, max_age: e("cuAge").value, max_run: e("cuRun").value, max_per_day: e("cuMax").value }) });
+    const j = await res.json();
+    e("cuMsg").textContent = res.ok ? "Saved" : j.message;
+    if (res.ok) show(j);
+  };
+})();
+</script>
 </body>
 </html>
