@@ -14966,6 +14966,24 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
             t["atr_value"] = None
             continue
 
+        if strategy in ("TRAIL15", "TRAIL15_STOP"):
+            # display only: the level the NEXT completed 15-min candle is judged against (the exit itself is _trail15_exit_reason)
+            buy = t.get("direction") == "Buy"
+            text = f"15-min trail: exit if a 15m candle closes {'below' if buy else 'above'} the previous candle's {'low' if buy else 'high'}"
+            try:
+                c15 = _t15_closed(t["symbol"], access_token) if access_token else []
+                if c15:
+                    text += f", now {c15[-1]['l' if buy else 'h']:g} on the stock ({c15[-1]['st'].strftime('%H:%M')} candle)"
+            except Exception:
+                pass                                  # the rule is still shown without a level
+            if strategy == "TRAIL15_STOP":
+                text += f"; also stop -2% on the option ({entry * 0.98:.2f})"
+            else:
+                text += "; no price stop"
+            t["stop_info"] = text
+            t["atr_value"] = None
+            continue
+
         if strategy in ("LV_STOP", "IB_STOP"):
             if t.get("lv_stop") is not None:
                 buy = t.get("direction") == "Buy"
