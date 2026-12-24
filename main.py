@@ -13019,44 +13019,92 @@ def _catchup_has_open() -> bool:
                                  "('OPEN', 'PENDING', 'ENTERING') LIMIT 1").fetchone())
 
 
+def _catchup_log_load(today: str) -> dict:
+    try:
+        log = json.loads(get_setting("catchup_log", "") or "{}")
+    except ValueError:
+        log = {}
+    return log if log.get("date") == today else {"date": today, "status": "", "checked": "", "rows": {}}
+
+
 def _catchup_pass() -> None:
-    cfg = _catchup_cfg()
     now = datetime.utcnow() + IST_OFFSET
-    if (not cfg["enabled"] or (get_live_trading_enabled() and not get_live_gate_enabled()) or now.weekday() > 4
-            or not "09:15" <= now.strftime("%H:%M") < "15:15"
-            or not is_after_entry_time_filter() or new_entry_blocked_by_clock() or _catchup_has_open()):
-        return
+    log = _catchup_log_load(now.strftime("%Y-%m-%d"))
+    try:
+        log["status"] = _catchup_run(now, log["rows"])
+    except Exception as e:
+        log["status"] = f"Error: {type(e).__name__}: {e}"[:200]
+        raise
+    finally:
+        log["checked"] = now.strftime("%H:%M:%S")
+        set_setting("catchup_log", json.dumps(log, separators=(",", ":")))
+
+
+def _catchup_run(now, seen: dict) -> str:
+    """One check. Fills `seen` (one line per missed stock) and returns what happened."""
+    cfg = _catchup_cfg()
+    hhmm = now.strftime("%H:%M")
+    for why, stop in (("Off in Settings", not cfg["enabled"]),
+                      ("Live is on and the Live Confirmation Gate is off", get_live_trading_enabled() and not get_live_gate_enabled()),
+                      ("Outside market hours (09:15-15:15)", now.weekday() > 4 or not "09:15" <= hhmm < "15:15"),
+                      ("Before the entry-time filter", not is_after_entry_time_filter()),
+                      ("Past the latest-entry / auto-exit time", bool(new_entry_blocked_by_clock()))):
+        if stop:
+            return why
     today = now.strftime("%Y-%m-%d")
     token = get_setting("upstox_access_token")
+    if not token:
+        return "No Upstox token saved"
     with get_db() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT created_at, symbol, category, decision, reason, price FROM alert_decisions WHERE ist_date = ? ORDER BY id",
             (today,)).fetchall()]
-    day_count = get_setting("catchup_count", "").split(":")
-    taken = int(day_count[1]) if day_count[0] == today else 0
-    if not token or taken >= cfg["max_per_day"]:
-        return
     traded = {r["symbol"] for r in rows if r["decision"] == "TRADED"}
     missed = {}                                      # first time each stock was missed
     for r in rows:
-        if (r["reason"] or "").startswith(("A trade is already open", "Not tried")) and r["symbol"] not in traded and r["price"]:
+        if (r["reason"] or "").startswith(("A trade is already open", "Not tried")) and r["price"]:
             missed.setdefault((r["symbol"], r["category"]), r)
+
+    def note(sym, cat, result, r, run=None):
+        t = (datetime.fromisoformat(r["created_at"]) + IST_OFFSET).strftime("%H:%M")
+        seen[f"{sym}|{cat}"] = {"symbol": sym, "side": cat, "missed": t, "checked": hhmm, "result": result,
+                                "move": None if run is None else round(run, 2)}
+
+    if _catchup_has_open():
+        for (sym, cat), r in missed.items():
+            if f"{sym}|{cat}" not in seen:
+                note(sym, cat, "Waiting: a trade is open", r)
+        return "A trade is open - waiting for it to close"
+    count = get_setting("catchup_count", "").split(":")
+    taken = int(count[1]) if count[0] == today else 0
+    if taken >= cfg["max_per_day"]:
+        return f"Daily catch-up limit reached ({taken})"
     found = []
     for (sym, cat), r in missed.items():
+        if (today, sym, cat) in _catchup_tried:      # keep the result of the earlier retry
+            continue
         age = (datetime.utcnow() - datetime.fromisoformat(r["created_at"])).total_seconds() / 60
-        if age > cfg["max_age"] or (today, sym, cat) in _catchup_tried:
-            continue
-        if not (get_buy_alerts_enabled() if cat == "Buy" else get_sell_alerts_enabled()):
-            continue
-        ltp = get_ltp(get_instrument_key(sym), token)
-        if not ltp:
-            continue
-        run = (ltp - float(r["price"])) / float(r["price"]) * 100 * (1 if cat == "Buy" else -1)
-        if run < -0.3 or run > cfg["max_run"]:       # signal has failed, or price has already run too far
-            continue
-        level = _entry_brk_level(sym, cat, ltp, token)[0] or 0
-        found.append((level, -age, sym, cat, ltp))
-    for _lvl, _age, sym, cat, ltp in sorted(found, reverse=True):       # 52W first, then newest
+        if sym in traded:
+            if not seen.get(f"{sym}|{cat}", {}).get("result", "").startswith("Taken"):
+                note(sym, cat, "Already traded today", r)
+        elif age > cfg["max_age"]:
+            note(sym, cat, f"Too old ({age:.0f} min)", r)
+        elif not (get_buy_alerts_enabled() if cat == "Buy" else get_sell_alerts_enabled()):
+            note(sym, cat, f"{cat} alerts are off", r)
+        else:
+            ltp = get_ltp(get_instrument_key(sym), token)
+            if not ltp:
+                note(sym, cat, "No live price", r)
+                continue
+            run = (ltp - float(r["price"])) / float(r["price"]) * 100 * (1 if cat == "Buy" else -1)
+            if run < -0.3:
+                note(sym, cat, "Moved against", r, run)
+            elif run > cfg["max_run"]:
+                note(sym, cat, f"Ran too far (max {cfg['max_run']:g}%)", r, run)
+            else:
+                note(sym, cat, "Eligible: not tried yet", r, run)
+                found.append((_entry_brk_level(sym, cat, ltp, token)[0] or 0, -age, sym, cat, ltp, run, r))
+    for _lvl, _age, sym, cat, ltp, run, r in sorted(found, key=lambda x: x[:2], reverse=True):   # 52W first, then newest
         _catchup_tried.add((today, sym, cat))        # one retry per alert
         if get_volume_entry_enabled():
             _volume_gated_entry(sym, cat, ltp, "Missed alert catch-up")
@@ -13064,7 +13112,13 @@ def _catchup_pass() -> None:
             _open_trade_if_free(sym, cat, ltp, alert_name="Missed alert catch-up")
         if _catchup_has_open():
             set_setting("catchup_count", f"{today}:{taken + 1}")
-            return
+            note(sym, cat, "Taken", r, run)
+            return f"Trade opened: {sym} {cat}"
+        with get_db() as conn:
+            last = conn.execute("SELECT reason FROM alert_decisions WHERE ist_date = ? AND symbol = ? ORDER BY id DESC LIMIT 1",
+                                (today, sym)).fetchone()
+        note(sym, cat, "Rejected: " + ((dict(last)["reason"] if last else "") or "entry was skipped"), r, run)
+    return f"Checked {len(missed)} missed alert(s), no new trade"
 
 
 def _catchup_loop() -> None:
@@ -13074,6 +13128,22 @@ def _catchup_loop() -> None:
             _catchup_pass()
         except Exception as e:
             print(f"catch-up failed: {e}")
+
+
+@app.route("/catchup-log")
+def catchup_log_page():
+    log = _catchup_log_load((datetime.utcnow() + IST_OFFSET).strftime("%Y-%m-%d"))
+    return render_template_string("""<!doctype html><title>Catch-up log</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<style>body{background:#0d0f14;color:#ddd;font:14px sans-serif;padding:14px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #333;padding:5px 8px;text-align:left}a{color:#6cf}</style>
+<a href="/">Dashboard</a> | <a href="/low-volume">Low Volume</a> | <a href="/bs920">9:20 Setup</a> | <a href="/settings">Settings</a>
+<h3>Missed-alert catch-up: today</h3>
+<p>Last check: <b>{{ log.checked or 'not run yet today' }}</b> {% if log.status %}- {{ log.status }}{% endif %}</p>
+<div style="overflow-x:auto"><table><tr><th>Stock</th><th>Side</th><th>Missed at</th><th>Last looked</th><th>Move %</th><th>Result</th></tr>
+{% for r in rows %}<tr><td>{{ r.symbol }}</td><td>{{ r.side }}</td><td>{{ r.missed }}</td><td>{{ r.checked }}</td><td>{{ '-' if r.move is none else r.move }}</td><td>{{ r.result }}</td></tr>
+{% else %}<tr><td colspan="6">No missed alerts recorded yet.</td></tr>{% endfor %}</table></div>
+<p>Move % is in the alert's direction: plus is favourable. Refreshes every 30 seconds.</p>""",
+        log=log, rows=sorted(log["rows"].values(), key=lambda r: r["missed"], reverse=True))
 
 
 @app.route("/api/catchup", methods=["GET", "POST"])
