@@ -29,7 +29,7 @@
     function render() {
       if (!state) return;
       const gates = state.items.filter(i => i.group === "gate"), recipe = state.items.filter(i => i.group === "recipe");
-      bar.innerHTML = '<span class="eb-title">Entry recipes</span>' + (state.live ? '<span class="eb-live" title="Live trading is ON - these gates apply to real orders">LIVE ON</span>' : "") +
+      bar.innerHTML = '<span class="eb-title">Entry recipes</span>' + '<a href="/catchup-log" style="background:#f5b942;color:#111;font-weight:700;font-size:12px;padding:5px 12px;border-radius:14px;text-decoration:none;white-space:nowrap;">Catch-up log &rarr;</a>' + (state.live ? '<span class="eb-live" title="Live trading is ON - these gates apply to real orders">LIVE ON</span>' : "") +
         gates.map(i => chip(i)).join("") +
         '<span class="eb-sep"></span>' +
         chip({ key: "master", label: "Recipe " + (state.master ? "ON" : "OFF"), on: state.master, tip: "Master switch of the Entry rule recipe (the ticks to the right). Ticking one of them switches it ON." }, " eb-master") +
