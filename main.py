@@ -13040,6 +13040,84 @@ def _catchup_pass() -> None:
         set_setting("catchup_log", json.dumps(log, separators=(",", ":")))
 
 
+_catchup_retry: dict = {}                # (day, page, symbol, side) -> time of the last rejected try (page signals)
+CATCHUP_PAGE_RETRY_SECONDS = 300
+
+
+def _catchup_line(seen: dict, page: str, sym: str, cat: str, since: str, hhmm: str, result: str, run=None) -> None:
+    seen[f"{page}|{sym}|{cat}"] = {"page": page, "symbol": sym, "side": cat, "missed": since, "checked": hhmm, "result": result,
+                                  "move": None if run is None else round(run, 2)}
+
+
+def _catchup_page_signals(now, token: str, traded: set, seen: dict, problems: list) -> list:
+    """Live Low Volume and 9:20 breakouts that pass their own page's rules: [(level, -age_min, symbol, side, page, price, move, since, order kwargs)].
+    A page is scanned only while its Auto-entry is on."""
+    hhmm, today, found, cards = now.strftime("%H:%M"), now.strftime("%Y-%m-%d"), [], []
+    try:
+        lcfg = _lowvol_auto_cfg()
+        if lcfg["enabled"] and hhmm >= "09:30":
+            d = _lowvol_compute(token, "snapshot", attach=False)
+            for r in (d["gainers"] + d["losers"]) if d.get("status") == "ok" else []:
+                lv = r.get("lowvol") or {}
+                if lv.get("state") != "breakout":
+                    continue
+                cards.append(("Low Volume", r["symbol"], r["category"], r.get("trigger_price"), lv.get("level"), lv.get("stop"),
+                              lv.get("bo_ago", 99), lv.get("bo_time") or "-", lcfg, lv.get("bo_vol_x"),
+                              {"alert_name": "Low Volume breakout", "scan_name": "Low Volume Scanner",
+                               "lv_info": {"stop": lv.get("stop"), "level": lv.get("level"), "time": lv.get("lv_time")}}))
+    except Exception as e:
+        problems.append(f"Low Volume scan failed ({type(e).__name__})")
+    try:
+        bcfg = _bs920_auto_cfg()
+        on = {"Buy": bcfg["enabled"], "Sell": bcfg["sell_enabled"]}
+        if (on["Buy"] or on["Sell"]) and hhmm >= max("09:25", bcfg["entry_time"]):
+            d = _bs920_compute(token, light=True)
+            for side in ("Buy", "Sell"):
+                if d.get("status") != "ok" or d.get("waiting") or not on[side]:
+                    continue
+                for a in d["sides"][side]["entries"]:
+                    bs = a["bs"]
+                    if bs["state"] != "entry":
+                        continue
+                    cards.append(("9:20 Setup", a["symbol"], side, a.get("trigger_price"), bs["trigger"], bs["stop"],
+                                  bs.get("bo_ago", 99), "09:20", bcfg, None,
+                                  {"alert_name": f"9:20 {side} setup", "scan_name": f"9:20 {side}",
+                                   "lv_info": {"stop": bs["stop"], "level": bs["trigger"], "time": "09:20", "target_r": _bs920_cfg()["target_r"]}}))
+    except Exception as e:
+        problems.append(f"9:20 scan failed ({type(e).__name__})")
+    for page, sym, cat, price, level, stop, bo_ago, since, cfg, vol_x, order in cards:
+        def note(result, run=None):
+            _catchup_line(seen, page, sym, cat, since, hhmm, result, run)
+        if sym in traded:
+            if not seen.get(f"{page}|{sym}|{cat}", {}).get("result", "").startswith("Taken"):
+                note("Already traded today")
+            continue
+        if bo_ago > cfg["max_age"]:
+            note(f"Stale: breakout {bo_ago} candle(s) ago (page max {cfg['max_age']:g})")
+            continue
+        if page == "Low Volume" and (vol_x is None or vol_x < cfg["min_bo_vol_x"]):
+            note(f"Weak breakout volume {vol_x}x (page min {cfg['min_bo_vol_x']:g}x)")
+            continue
+        if not (get_buy_alerts_enabled() if cat == "Buy" else get_sell_alerts_enabled()):
+            note(f"{cat} alerts are off")
+            continue
+        key = get_instrument_key(sym)
+        price = float((get_ltp(key, token) if key else None) or price or 0)
+        if not price:
+            note("No live price")
+            continue
+        sign = 1 if cat == "Buy" else -1
+        run = (price - level) / level * 100 * sign if level else 0.0
+        if run > cfg["max_chase_pct"]:
+            note(f"Ran too far past level (page max {cfg['max_chase_pct']:g}%)", run)
+        elif stop and (price - stop) * sign < 0:
+            note("Price is beyond the stop", run)
+        elif time.time() - _catchup_retry.get((today, page, sym, cat), 0) >= CATCHUP_PAGE_RETRY_SECONDS:
+            note("Eligible: not tried yet", run)        # otherwise the last rejection stays on screen until the next retry
+            found.append((_entry_brk_level(sym, cat, price, token)[0] or 0, -bo_ago * 15, sym, cat, page, price, run, since, order))
+    return found
+
+
 def _catchup_run(now, seen: dict) -> str:
     """One check. Fills `seen` (one line per missed stock) and returns what happened."""
     cfg = _catchup_cfg()
@@ -13065,14 +13143,22 @@ def _catchup_run(now, seen: dict) -> str:
         if (r["reason"] or "").startswith(("A trade is already open", "Not tried")) and r["price"]:
             missed.setdefault((r["symbol"], r["category"]), r)
 
+    # Dashboard alerts only here: Low Volume / 9:20 are read live from their pages below, with their own rules and stop
+    with get_db() as conn:
+        dash = {(dict(a).get("symbol") or "").strip().upper() for a in conn.execute(
+            "SELECT symbol FROM alerts WHERE created_at >= ?",
+            ((now.replace(hour=0, minute=0, second=0, microsecond=0) - IST_OFFSET).isoformat(),)).fetchall()}
+    missed = {k: v for k, v in missed.items() if k[0] in dash}
+
+    def when(r):
+        return (datetime.fromisoformat(r["created_at"]) + IST_OFFSET).strftime("%H:%M")
+
     def note(sym, cat, result, r, run=None):
-        t = (datetime.fromisoformat(r["created_at"]) + IST_OFFSET).strftime("%H:%M")
-        seen[f"{sym}|{cat}"] = {"symbol": sym, "side": cat, "missed": t, "checked": hhmm, "result": result,
-                                "move": None if run is None else round(run, 2)}
+        _catchup_line(seen, "Dashboard", sym, cat, when(r), hhmm, result, run)
 
     if _catchup_has_open():
         for (sym, cat), r in missed.items():
-            if f"{sym}|{cat}" not in seen:
+            if f"Dashboard|{sym}|{cat}" not in seen:
                 note(sym, cat, "Waiting: a trade is open", r)
         return "A trade is open - waiting for it to close"
     count = get_setting("catchup_count", "").split(":")
@@ -13085,7 +13171,7 @@ def _catchup_run(now, seen: dict) -> str:
             continue
         age = (datetime.utcnow() - datetime.fromisoformat(r["created_at"])).total_seconds() / 60
         if sym in traded:
-            if not seen.get(f"{sym}|{cat}", {}).get("result", "").startswith("Taken"):
+            if not seen.get(f"Dashboard|{sym}|{cat}", {}).get("result", "").startswith("Taken"):
                 note(sym, cat, "Already traded today", r)
         elif age > cfg["max_age"]:
             note(sym, cat, f"Too old ({age:.0f} min)", r)
@@ -13103,22 +13189,41 @@ def _catchup_run(now, seen: dict) -> str:
                 note(sym, cat, f"Ran too far (max {cfg['max_run']:g}%)", r, run)
             else:
                 note(sym, cat, "Eligible: not tried yet", r, run)
-                found.append((_entry_brk_level(sym, cat, ltp, token)[0] or 0, -age, sym, cat, ltp, run, r))
-    for _lvl, _age, sym, cat, ltp, run, r in sorted(found, key=lambda x: x[:2], reverse=True):   # 52W first, then newest
-        _catchup_tried.add((today, sym, cat))        # one retry per alert
-        if get_volume_entry_enabled():
-            _volume_gated_entry(sym, cat, ltp, "Missed alert catch-up")
+                found.append((_entry_brk_level(sym, cat, ltp, token)[0] or 0, -age, sym, cat, "Dashboard", ltp, run, when(r), None))
+    problems: list = []
+    found += _catchup_page_signals(now, token, traded, seen, problems)
+    tried: set = set()
+    for _lvl, _age, sym, cat, page, price, run, since, order in sorted(found, key=lambda x: x[:2], reverse=True):   # 52W first, then newest
+        if sym in tried:
+            continue
+        tried.add(sym)
+        why = None
+        if page == "Dashboard":
+            _catchup_tried.add((today, sym, cat))        # one retry per Dashboard alert
+            if get_volume_entry_enabled():
+                _volume_gated_entry(sym, cat, price, "Missed alert catch-up")
+            else:
+                _open_trade_if_free(sym, cat, price, alert_name="Missed alert catch-up")
         else:
-            _open_trade_if_free(sym, cat, ltp, alert_name="Missed alert catch-up")
+            _catchup_retry[(today, page, sym, cat)] = time.time()
+            vol_ctx = None
+            if get_volume_entry_enabled():
+                why, vol_ctx = _lowvol_volume_rule(sym, cat, price, token)
+            if not why:
+                ok, why = _open_trade_if_free(sym, cat, price, **order)
+                if vol_ctx:
+                    _log_volume_alert(sym, cat, price, vol_ctx[0], vol_ctx[1], vol_ctx[2], "ENTERED" if ok else "STRONG_NOT_TAKEN")
         if _catchup_has_open():
             set_setting("catchup_count", f"{today}:{taken + 1}")
-            note(sym, cat, "Taken", r, run)
-            return f"Trade opened: {sym} {cat}"
-        with get_db() as conn:
-            last = conn.execute("SELECT reason FROM alert_decisions WHERE ist_date = ? AND symbol = ? ORDER BY id DESC LIMIT 1",
-                                (today, sym)).fetchone()
-        note(sym, cat, "Rejected: " + ((dict(last)["reason"] if last else "") or "entry was skipped"), r, run)
-    return f"Checked {len(missed)} missed alert(s), no new trade"
+            _catchup_line(seen, page, sym, cat, since, hhmm, "Taken", run)
+            return f"Trade opened: {sym} {cat} ({page})"
+        if not why:
+            with get_db() as conn:
+                last = conn.execute("SELECT reason FROM alert_decisions WHERE ist_date = ? AND symbol = ? ORDER BY id DESC LIMIT 1",
+                                    (today, sym)).fetchone()
+            why = (dict(last)["reason"] if last else "") or "entry was skipped"
+        _catchup_line(seen, page, sym, cat, since, hhmm, "Rejected: " + why, run)
+    return "; ".join([f"Checked {len(missed)} missed Dashboard alert(s) and the live page breakouts, no new trade"] + problems)
 
 
 def _catchup_loop() -> None:
@@ -13139,9 +13244,9 @@ def catchup_log_page():
 <a href="/">Dashboard</a> | <a href="/low-volume">Low Volume</a> | <a href="/bs920">9:20 Setup</a> | <a href="/settings">Settings</a>
 <h3>Missed-alert catch-up: today</h3>
 <p>Last check: <b>{{ log.checked or 'not run yet today' }}</b> {% if log.status %}- {{ log.status }}{% endif %}</p>
-<div style="overflow-x:auto"><table><tr><th>Stock</th><th>Side</th><th>Missed at</th><th>Last looked</th><th>Move %</th><th>Result</th></tr>
-{% for r in rows %}<tr><td>{{ r.symbol }}</td><td>{{ r.side }}</td><td>{{ r.missed }}</td><td>{{ r.checked }}</td><td>{{ '-' if r.move is none else r.move }}</td><td>{{ r.result }}</td></tr>
-{% else %}<tr><td colspan="6">No missed alerts recorded yet.</td></tr>{% endfor %}</table></div>
+<div style="overflow-x:auto"><table><tr><th>Page</th><th>Stock</th><th>Side</th><th>Missed / breakout at</th><th>Last looked</th><th>Move %</th><th>Result</th></tr>
+{% for r in rows %}<tr><td>{{ r.page or '-' }}</td><td>{{ r.symbol }}</td><td>{{ r.side }}</td><td>{{ r.missed }}</td><td>{{ r.checked }}</td><td>{{ '-' if r.move is none else r.move }}</td><td>{{ r.result }}</td></tr>
+{% else %}<tr><td colspan="7">Nothing recorded yet.</td></tr>{% endfor %}</table></div>
 <p>Move % is in the alert's direction: plus is favourable. Refreshes every 30 seconds.</p>""",
         log=log, rows=sorted(log["rows"].values(), key=lambda r: r["missed"], reverse=True))
 
