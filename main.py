@@ -21210,7 +21210,7 @@ def _vcp_uptrend(c: list, i: int) -> bool:
 
 def _vcp_chartink(c: list, i: int) -> bool:
     """The user's Chartink 'volatility-compression' filters as of day i (this week = up to day i).
-    NOT included: the cut-off Bracket(Weekly WMA8 - SMA8) * 6 / ... line."""
+    All filters included."""
     if i < 420 or c[i][4] <= 10:
         return False
     weeks = []                                       # [week key, high, low, close]
@@ -21239,7 +21239,8 @@ def _vcp_chartink(c: list, i: int) -> bool:
             and sma(wc, 40) > sma(wc, 40, 5) > sma(wc, 40, 10)
             and p >= 1.3 * min(w[2] for w in weeks[-50:]) and p >= 0.75 * max(w[1] for w in weeks[-50:])
             and ema(dc, 13, 20) > ema(wc, 26, 20)    # as written: 20 DAYS ago against 20 WEEKS ago
-            and p > sma(dc, 50))
+            and p > sma(dc, 50)
+            and (sum(k * v for k, v in enumerate(wc[-8:], 1)) / 36 - sma(wc, 8)) * 6 / 29 < 0.5)
 
 
 def _vcp_scan(c: list):
