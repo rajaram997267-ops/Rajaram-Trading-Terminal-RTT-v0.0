@@ -6369,7 +6369,7 @@ def api_ib_backtest():
 BT_LOCK_START = (9, 15)
 BT_LOCK_END = (16, 0)
 BT_LOCKED_PATHS = frozenset({
-    "/api/movers-autopsy", "/api/ib-backtest", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
+    "/api/movers-autopsy", "/api/ib-backtest", "/api/ob-test", "/api/vcp-test", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
     "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/trail15-backtest", "/api/bs920/backtest/run",
     "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
     "/api/gate-backtest/grid", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
@@ -21007,6 +21007,345 @@ def _register_history_pages(app, g):
 
 
 _register_history_pages(app, globals())
+
+# ---- Order block retest test over past Chartink alerts (read-only: places nothing, changes no entry) ----
+_ob_state: dict = {"state": "idle"}
+_OB_TF = {"5m": ("minutes/5", 5), "15m": ("minutes/15", 12), "1h": ("hours/1", 45), "1D": ("days/1", 150)}
+
+
+def _ob_eval(c: list, side: str, alert_at: str, price: float, sharp: float):
+    """c = completed candles [(YYYY-MM-DD HH:MM, o, h, l, c)] oldest first, ending with the NEXT session after the alert.
+    Order block = last opposite-colour candle before a sharp move; it exists only after the sharp candle closes."""
+    sign = 1 if side == "Buy" else -1
+    day = alert_at[:10]
+    start = next((i for i, x in enumerate(c) if x[0] > alert_at), len(c))    # first candle that starts after the alert
+    blocks = []                                                              # (sharp candle index, zone low, zone high)
+    for i in range(3, len(c)):
+        usual = sum(x[2] - x[3] for x in c[max(0, i - 10):i]) / min(i, 10)
+        if usual <= 0 or sign * (c[i][4] - c[i][1]) < sharp * usual:
+            continue
+        opp = next((x for x in reversed(c[max(0, i - 6):i]) if sign * (x[4] - x[1]) < 0), None)
+        if opp:
+            blocks.append((i, opp[3], opp[2]))
+    before = [x for x in blocks if x[0] < start - 1]                         # sharp candle had closed by the alert
+    ob = before[-1] if before else next((x for x in blocks if x[0] >= start - 1), None)
+    today = [x for x in c if x[0][:10] == day]
+    later = [x for x in c if x[0][:10] > day]
+
+    def pct(out, entry):
+        return sign * (out - entry) / entry * 100
+
+    res = {"day": pct(today[-1][4], price) if today else None, "next": pct(later[-1][4], price) if later else None,
+           "nbest": pct(max(x[2] for x in later) if sign == 1 else min(x[3] for x in later), price) if later else None,
+           "retest": False}
+    if not ob:
+        return res
+    i, low, high = ob
+    edge, far = (high, low) if sign == 1 else (low, high)
+    for k in range(max(i + 1, start), len(c)):
+        if sign * (c[k][3 if sign == 1 else 2] - edge) > 0:
+            continue                                                         # not back in the zone yet
+        entry = min(edge, c[k][1]) if sign == 1 else max(edge, c[k][1])
+        broke = next((x for x in c[k:] if sign * (x[4] - far) < 0), None)    # a close through the zone = exit there
+
+        def exit_by(rows):
+            if not rows or c[k][0][:10] > rows[-1][0][:10]:
+                return None                                                  # not entered yet at that close
+            return pct(broke[4] if broke and broke[0] <= rows[-1][0] else rows[-1][4], entry)
+
+        res.update(retest=True, held=not broke, time=c[k][0], zone=f"{low:g}-{high:g}",
+                   zday=exit_by(today), znext=exit_by(later))
+        break
+    return res
+
+
+def _ob_worker(days: int, sharp: float, tf: str) -> None:
+    try:
+        token = get_setting("upstox_access_token")
+        today = (datetime.utcnow() + IST_OFFSET).date()
+        with get_db() as conn:
+            arows = conn.execute(f"SELECT {ALERT_COLS} FROM alerts WHERE created_at >= ? ORDER BY created_at",
+                                 ((today - timedelta(days=days)).isoformat(),)).fetchall()
+        alerts = {}                                                           # first alert per stock, side and day
+        for r in arows:
+            a = dict(r)
+            t = datetime.fromisoformat(a["created_at"]) + IST_OFFSET
+            sym, side, price = (a.get("symbol") or "").strip().upper(), categorize(a), float(a.get("trigger_price") or 0)
+            if sym and price and side in ("Buy", "Sell") and t.date() < today and "09:15" <= t.strftime("%H:%M") < "15:15":
+                alerts.setdefault((t.date().isoformat(), sym, side), (t.strftime("%H:%M"), price))
+        done, rows, every, cache, skipped = {"Buy": [], "Sell": []}, [], [], {}, 0
+        for n, ((day, sym, side), (hhmm, price)) in enumerate(alerts.items(), 1):
+            _ob_state["progress"] = f"{n}/{len(alerts)} alerts"
+            if (sym, day) not in cache:
+                try:
+                    unit, back = _OB_TF[tf]
+                    d0 = datetime.fromisoformat(day).date()
+                    key = get_instrument_key(sym)
+                    raw = _vol_fetch_candles("https://api.upstox.com/v3/historical-candle/"
+                                             f"{urllib.parse.quote(key, safe='|')}/{unit}/{min(d0 + timedelta(days=7), today).isoformat()}"
+                                             f"/{(d0 - timedelta(days=back)).isoformat()}", token)
+                    rows_c = sorted((f"{str(x[0])[:10]} {'09:15' if tf == '1D' else str(x[0])[11:16]}", float(x[1]),
+                                     float(x[2]), float(x[3]), float(x[4])) for x in raw if str(x[0])[:10] < today.isoformat())
+                    nxt = min((x[0][:10] for x in rows_c if x[0][:10] > day), default=day)
+                    cache[(sym, day)] = [x for x in rows_c if x[0][:10] <= nxt]
+                except Exception:
+                    cache[(sym, day)] = []
+                time.sleep(0.12)
+            c = cache[(sym, day)]
+            if len(c) < 10:
+                skipped += 1
+                continue
+            r = _ob_eval(c, side, f"{day} {hhmm}", price, sharp)
+            done[side].append(r)
+            num = lambda v: "" if v is None else round(v, 2)
+            every.append([day, sym, side, hhmm, price, num(r["day"]), num(r["next"]), num(r["nbest"])])
+            if r["retest"]:
+                fmt = lambda v: "" if v is None else round(v, 2)
+                rows.append([day, sym, side, hhmm, r["zone"], r["time"], "held" if r["held"] else "broke",
+                             fmt(r["zday"]), fmt(r["znext"]), fmt(r["day"]), fmt(r["next"])])
+
+        def stats(v):
+            v = [y for y in v if y is not None]
+            return [len(v), round(100 * sum(y > 0 for y in v) / len(v), 1) if v else "", round(sum(v) / len(v), 2) if v else ""]
+
+        def line(side, name, g, zone=False):
+            return [side, name, len(g)] + stats([x["zday" if zone else "day"] for x in g]) + stats([x["znext" if zone else "next"] for x in g])
+
+        table = []
+        for side, g in done.items():
+            back = [x for x in g if x["retest"]]
+            table += [line(side, "All alerts: enter at alert", g),
+                      line(side, "Never returned to a zone: enter at alert", [x for x in g if not x["retest"]]),
+                      line(side, "Returned: enter at alert", back),
+                      line(side, "Returned: enter at zone, exit on break", back, True),
+                      line(side, "  of which zone held", [x for x in back if x["held"]], True),
+                      line(side, "  of which zone broke", [x for x in back if not x["held"]], True)]
+        _ob_state.update(state="done", table=table, rows=rows[::-1][:2000], every=every[::-1][:500], skipped=skipped)
+    except Exception as e:
+        _ob_state.update(state="error", error=str(e))
+
+
+@app.route("/api/ob-test")
+def api_ob_test():
+    if request.args.get("run") and _ob_state["state"] != "running":
+        try:
+            days = min(max(int(request.args.get("days", 20)), 2), 90)
+            sharp = min(max(float(request.args.get("sharp", 2)), 1), 6)
+        except ValueError:
+            return jsonify({"state": "error", "error": "days and sharp must be numbers"}), 400
+        tf = request.args.get("tf", "5m")
+        tf = tf if tf in _OB_TF else "5m"
+        _ob_state.clear()
+        _ob_state.update(state="running", progress="reading alerts")
+        threading.Thread(target=_ob_worker, args=(days, sharp, tf), daemon=True).start()
+    return jsonify(_ob_state)
+
+
+@app.route("/ob-test")
+def ob_test_page():
+    return """<!doctype html><title>Order block test</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{background:#0d0f14;color:#ddd;font:13px sans-serif;padding:14px}table{border-collapse:collapse;margin:10px 0}
+td,th{border:1px solid #333;padding:4px 8px}a{color:#6cf}div{overflow-x:auto}</style>
+<a href="/first-candle">Back</a><h3>Order block retest on past Chartink alerts</h3>
+Timeframe <select id="f"><option value="5m">5 minute</option><option value="15m">15 minute</option><option value="1h">1 hour</option><option value="1D">Daily</option></select>
+Calendar days <input id="d" type="number" value="20" size="4"> Sharp move = candle body at least <input id="k" type="number" value="2" step="0.5" size="3"> x usual range
+<button onclick="go(1)">Run</button><p id="s"></p><div id="o"></div>
+<script>
+function t(h,r){return '<table><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+r.map(a=>'<tr>'+a.map(x=>'<td>'+String(x).replace(/</g,'&lt;')+'</td>').join('')+'</tr>').join('')+'</table>'}
+async function go(run){const j=await(await fetch('/api/ob-test'+(run?'?run=1&tf='+f.value+'&days='+d.value+'&sharp='+k.value:''))).json();
+s.textContent=j.error||j.progress||j.state;if(j.state==='running'){setTimeout(go,2000);return}if(j.state!=='done')return;
+s.textContent='Done. '+j.skipped+' alerts skipped (no candle data). Stock moves in the alert direction, to the alert day close and the next session close; no charges.';
+const H=['Day','Symbol','Side','Alert','Zone','Returned','Result','Zone: day %','Zone: next %','Alert: day %','Alert: next %'];
+const done=j.rows.filter(r=>r[8]!==''),win=done.filter(r=>r[8]>0).sort((a,b)=>b[8]-a[8]);
+o.innerHTML='<h4>Came back to the zone and did well the next day: '+win.length+' of '+done.length+' (the other '+(done.length-win.length)+' did not)</h4>'+t(H,win)+'<h4>Every alert and the next session (latest 500)</h4>'+t(['Alert day','Symbol','Side','Alert time','Alert price','Alert day close %','Next day close %','Next day best %'],j.every)+'<h4>Summary</h4>'+t(['Side','Group','Alerts','Day count','Day win %','Day avg %','Next-day count','Next-day win %','Next-day avg %'],j.table)+'<h4>All returns to a zone, winners and losers</h4>'+t(['Day','Symbol','Side','Alert','Zone','Returned','Result','Zone: day %','Zone: next %','Alert: day %','Alert: next %'],j.rows)}
+go(0)
+</script>"""
+
+
+# ---- VCP (volatility contraction) breakouts on F&O stocks, daily candles (read-only) ----
+_vcp_state: dict = {"state": "idle"}
+
+
+def _vcp_falls(c: list, turn: float = 3.0) -> list:
+    """c = [(date, o, h, l, c, v)]. Swing falls as (high_index, high, low, size %); a swing ends on a `turn`% reversal."""
+    falls, up, hi, lo = [], True, 0, 0
+    for i in range(1, len(c)):
+        if up:
+            if c[i][2] >= c[hi][2]:
+                hi = i
+            elif c[i][3] <= c[hi][2] * (1 - turn / 100):
+                up, lo = False, i
+        elif c[i][3] <= c[lo][3]:
+            lo = i
+        elif c[i][2] >= c[lo][3] * (1 + turn / 100):
+            falls.append((hi, c[hi][2], c[lo][3], (c[hi][2] - c[lo][3]) / c[hi][2] * 100))
+            up, hi = True, i
+    if not up:
+        falls.append((hi, c[hi][2], c[lo][3], (c[hi][2] - c[lo][3]) / c[hi][2] * 100))
+    return falls
+
+
+def _vcp_pattern(c: list):
+    """Shrinking falls ending at the last candle of c: (pivot, last low, sizes) or None."""
+    seq = []
+    for f in reversed(_vcp_falls(c[-130:])):
+        if seq and seq[0][3] > f[3] * 0.75:
+            break
+        seq.insert(0, f)
+    seq = seq[-6:]
+    if len(seq) < 2 or not 8 <= seq[0][3] <= 35 or seq[-1][3] > 10 or len(c[-130:]) - seq[0][0] < 15:
+        return None
+    return seq[-1][1], seq[-1][2], " > ".join(f"{f[3]:.1f}" for f in seq)
+
+
+def _vcp_uptrend(c: list, i: int) -> bool:
+    if i < 260:
+        return False
+    cl = [x[4] for x in c[i - 260:i + 1]]
+    avg = lambda n, end=None: sum(cl[:end][-n:]) / n
+    s50, s150, s200, p = avg(50), avg(150), avg(200), cl[-1]
+    return (p > s50 > s150 > s200 and s200 > avg(200, -20)
+            and p >= 1.3 * min(x[3] for x in c[i - 251:i + 1]) and p >= 0.75 * max(x[2] for x in c[i - 251:i + 1]))
+
+
+def _vcp_chartink(c: list, i: int) -> bool:
+    """The user's Chartink 'volatility-compression' filters as of day i (this week = up to day i).
+    NOT included: the cut-off Bracket(Weekly WMA8 - SMA8) * 6 / ... line."""
+    if i < 420 or c[i][4] <= 10:
+        return False
+    weeks = []                                       # [week key, high, low, close]
+    for x in c[:i + 1]:
+        k = datetime.fromisoformat(x[0]).isocalendar()[:2]
+        if weeks and weeks[-1][0] == k:
+            w = weeks[-1]
+            w[1], w[2], w[3] = max(w[1], x[2]), min(w[2], x[3]), x[4]
+        else:
+            weeks.append([k, x[2], x[3], x[4]])
+    if len(weeks) < 76:
+        return False
+    wc, dc = [w[3] for w in weeks], [x[4] for x in c[:i + 1]]
+
+    def ema(v, n, ago=0):
+        e = v[0]
+        for p in v[1:len(v) - ago]:
+            e += (p - e) * 2 / (n + 1)
+        return e
+
+    def sma(v, n, ago=0):
+        return sum(v[len(v) - ago - n:len(v) - ago]) / n
+
+    p = dc[-1]
+    return (ema(wc, 13) > ema(wc, 26) > sma(wc, 50)
+            and sma(wc, 40) > sma(wc, 40, 5) > sma(wc, 40, 10)
+            and p >= 1.3 * min(w[2] for w in weeks[-50:]) and p >= 0.75 * max(w[1] for w in weeks[-50:])
+            and ema(dc, 13, 20) > ema(wc, 26, 20)    # as written: 20 DAYS ago against 20 WEEKS ago
+            and p > sma(dc, 50))
+
+
+def _vcp_scan(c: list):
+    """All past breakouts for one stock, plus the pattern still forming at the last candle."""
+    out, i = [], 261
+    while i < len(c):
+        if c[i][4] > c[i - 1][4] and _vcp_uptrend(c, i):
+            pat = _vcp_pattern(c[:i])
+            if pat and c[i][4] > pat[0] >= c[i - 1][4]:
+                pivot, buy, d1, d2 = pat[0], c[i][4], c[i - 1], c[i - 2]
+                v50 = sum(x[5] for x in c[i - 50:i]) / 50
+                r = {"ck": _vcp_chartink(c, i), "date": c[i][0], "pivot": pivot, "falls": pat[2],
+                     "inside": d1[2] <= d2[2] and d1[3] >= d2[3] and c[i][2] > d1[2],
+                     "vol": c[i][5] / v50 if v50 else 0}
+                for n in (1, 5, 10, 20):
+                    r[n] = (c[i + n][4] - buy) / buy * 100 if i + n < len(c) else None
+                after = c[i + 1:i + 11]
+                r["failed"] = True if any(x[4] < pivot for x in after) else (False if len(after) == 10 else None)
+                out.append(r)
+                i += 10                                  # one breakout per base
+        i += 1
+    now = None
+    if len(c) > 261 and _vcp_uptrend(c, len(c) - 1):
+        pat = _vcp_pattern(c)
+        if pat and c[-1][4] <= pat[0]:
+            now = [pat[0], c[-1][4], round((pat[0] - c[-1][4]) / pat[0] * 100, 1), pat[1], pat[2]]
+    return out, now
+
+
+def _vcp_worker(years: int) -> None:
+    try:
+        token = get_setting("upstox_access_token")
+        today = (datetime.utcnow() + IST_OFFSET).date()
+        frm = (today - timedelta(days=365 * years + 900)).isoformat()
+        universe, found, forming, failed_fetch, passing = _fno_universe(), [], [], 0, []
+        for n, (sym, key) in enumerate(universe, 1):
+            _vcp_state["progress"] = f"{n}/{len(universe)} stocks"
+            try:
+                raw = _vol_fetch_candles("https://api.upstox.com/v3/historical-candle/"
+                                         f"{urllib.parse.quote(key, safe='|')}/days/1/{today.isoformat()}/{frm}", token)
+                c = sorted((str(x[0])[:10], float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])) for x in raw)
+                c = [x for x in c if x[0] < today.isoformat()]
+                past, now = _vcp_scan(c)
+                found += [dict(r, sym=sym) for r in past]
+                if now:
+                    forming.append([sym] + now)
+                if c and _vcp_chartink(c, len(c) - 1):
+                    passing.append([sym, c[-1][4], "yes" if now else "no"])
+            except Exception:
+                failed_fetch += 1
+            time.sleep(0.12)
+
+        def line(name, g):
+            row = [name, len(g)]
+            for k in (1, 5, 10, 20):
+                v = [x[k] for x in g if x[k] is not None]
+                row.append(f"{100 * sum(y > 0 for y in v) / len(v):.0f}% / {sum(v) / len(v):+.2f}" if v else "-")
+            f = [x["failed"] for x in g if x["failed"] is not None]
+            row.append(f"{100 * sum(f) / len(f):.0f}%" if f else "-")
+            return row
+
+        table = [line("All breakouts", found),
+                 line("Passes your Chartink scan", [x for x in found if x["ck"]]),
+                 line("Fails your Chartink scan", [x for x in found if not x["ck"]]),
+                 line("Previous day inside bar", [x for x in found if x["inside"]]),
+                 line("No inside bar", [x for x in found if not x["inside"]]),
+                 line("Volume 1.5x or more", [x for x in found if x["vol"] >= 1.5]),
+                 line("Volume 1x to 1.5x", [x for x in found if 1 <= x["vol"] < 1.5]),
+                 line("Volume below average", [x for x in found if x["vol"] < 1])]
+        show = lambda v: "-" if v is None else round(v, 2)
+        rows = [[x["date"], x["sym"], x["pivot"], x["falls"], "yes" if x["inside"] else "no", round(x["vol"], 2),
+                 show(x[1]), show(x[5]), show(x[20])] for x in sorted(found, key=lambda x: x["date"], reverse=True)[:400]]
+        _vcp_state.update(state="done", table=table, rows=rows, forming=sorted(forming, key=lambda r: r[3]),
+                          skipped=failed_fetch, passing=passing)
+    except Exception as e:
+        _vcp_state.update(state="error", error=str(e))
+
+
+@app.route("/api/vcp-test")
+def api_vcp_test():
+    if request.args.get("run") and _vcp_state["state"] != "running":
+        years = request.args.get("years", "3")
+        _vcp_state.clear()
+        _vcp_state.update(state="running", progress="starting")
+        threading.Thread(target=_vcp_worker, args=(int(years) if years in ("1", "2", "3", "5") else 3,), daemon=True).start()
+    return jsonify(_vcp_state)
+
+
+@app.route("/vcp-test")
+def vcp_test_page():
+    return """<!doctype html><title>VCP test</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{background:#0d0f14;color:#ddd;font:13px sans-serif;padding:14px}table{border-collapse:collapse;margin:10px 0}
+td,th{border:1px solid #333;padding:4px 8px}a{color:#6cf}div{overflow-x:auto}</style>
+<a href="/first-candle">Back</a><h3>VCP breakouts: F&amp;O stocks, daily</h3>
+Years <select id="y"><option>1</option><option>2</option><option selected>3</option><option>5</option></select> <button onclick="go(1)">Run</button><p id="s"></p><div id="o"></div>
+<script>
+function t(h,r){return '<table><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+r.map(a=>'<tr>'+a.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</table>'}
+async function go(run){const j=await(await fetch('/api/vcp-test'+(run?'?run=1&years='+y.value:''))).json();
+s.textContent=j.error||j.progress||j.state;if(j.state==='running'){setTimeout(go,2000);return}if(j.state!=='done')return;
+s.textContent='Done. '+j.skipped+' stocks had no data. Moves are from the breakout day close, no charges.';
+o.innerHTML='<h4>Passing your Chartink scan now</h4>'+t(['Stock','Close','VCP forming'],j.passing)+'<h4>Forming now</h4>'+t(['Stock','Pivot','Close','% under','Last low','Falls %'],j.forming)
++'<h4>Winners % / average move %</h4>'+t(['Condition','Breakouts','Next day','5 days','10 days','20 days','Back below pivot in 10'],j.table)
++'<h4>Past breakouts (latest 400)</h4>'+t(['Day','Stock','Pivot','Falls %','Inside bar','Volume x','Next day %','5 days %','20 days %'],j.rows)}
+go(0)
+</script>"""
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
