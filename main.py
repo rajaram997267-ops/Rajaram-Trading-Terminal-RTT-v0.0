@@ -6372,7 +6372,7 @@ BT_LOCKED_PATHS = frozenset({
     "/api/movers-autopsy", "/api/ib-backtest", "/api/ob-test", "/api/vcp-test", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
     "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/trail15-backtest", "/api/bs920/backtest/run",
     "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
-    "/api/gate-backtest/grid", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
+    "/api/gate-backtest/grid", "/api/rsi-setup/run", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
 })
 
 
@@ -21347,6 +21347,10 @@ o.innerHTML='<h4>Passing your Chartink scan now</h4>'+t(['Stock','Close','VCP fo
 go(0)
 </script>"""
 
+
+# RSI(14) x 20 EMA backtest page (/rsi-setup)
+import rsi_backtest
+rsi_backtest.register(sys.modules[__name__])
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
