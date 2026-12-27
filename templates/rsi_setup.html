@@ -621,6 +621,7 @@
     <label>Average <select id="kind"><option value="EMA">20 EMA</option><option value="SMA">20 SMA</option></select></label>
     <label>Calendar days <input id="days" type="number" value="30" min="5" max="120" style="width:80px"></label>
     <button id="run">Run backtest</button>
+    <label>or replay exits from a CSV <input type="file" id="csvFile" accept=".csv"></label>
   </div>
   <div id="status"></div>
   <div id="cov"></div>
@@ -642,12 +643,20 @@
       $("out").innerHTML = table("Summary", ["Set", "Side", "Trades", "Win", "Average", "Total", "Profit factor"],
           r.groups.map(g => row([g.group, g.side, g.n, g.win == null ? "-" : g.win + "%", num(g.avg), num(g.total), g.pf]))) +
         table("Exit rules on the same entries (" + r.replayed + " trades, stock price %). Average best move available: " + (r.move ?? "-") + "%", ["Exit rule", "Trades", "Win", "Average", "Total", "Profit factor", "Best on"],
-          r.exits.map(g => row([g.rule, g.n, g.win + "%", num(g.avg), num(g.total), g.pf, g.top]))) +
+          (r.exits || []).map(g => row([g.rule, g.n, g.win + "%", num(g.avg), num(g.total), g.pf, g.top]))) +
         table("Trades with recipes (latest " + r.trades.length + " of " + r.taken + ")", ["Date", "Stock", "Side", "Entry time", "Entry", "RSI", "Exit time", "Exit", "Reason", "Result"],
           r.trades.map(t => row([t.date, t.symbol, "<span class='tag " + t.side + "'>" + t.side + "</span>", t.in, t.entry, t.rsi, t.out, t.exit, t.why, num(t.pnl)])));
     }
     if (j.state === "running") setTimeout(poll, 3000);
   }
+  $("csvFile").onchange = async ev => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    const res = await fetch("/api/rsi-setup/replay", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ csv: await f.text() }) });
+    ev.target.value = "";
+    if (!res.ok) { const e = await res.json(); $("status").textContent = e.error; return; }
+    poll();
+  };
   $("run").onclick = async () => {
     const res = await fetch("/api/rsi-setup/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ days: $("days").value, kind: $("kind").value }) });
     if (!res.ok) { const e = await res.json(); $("status").textContent = e.error; return; }
