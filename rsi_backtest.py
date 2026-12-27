@@ -40,7 +40,7 @@ def exit_trade(bars, i, side):
         hit = cur[3] < prev[2] if side == "Buy" else cur[3] > prev[1]
         if hit and cur[0] - prev[0] == 15:
             return cur[3], cur[0] + 15, "15-min trail"
-    return bars[-1][3], min(bars[-1][0] + 15, 930), "day end"
+    return bars[-1][3], min(bars[-1][0] + 15, 915), "day end"
 
 
 def recipe_fails(sym, side, t, price, date, days, order, daily, on, cfg):
@@ -122,7 +122,7 @@ def one_stock(sym, key, token, p, on, cfg):
         done = [c for c in live if datetime.strptime(c[0][:19], "%Y-%m-%dT%H:%M:%S") + timedelta(minutes=5) <= now]
         raw = list({c[0]: c for c in raw + done}.values())
     for c in raw:
-        if int(c[0][11:13]) * 60 + int(c[0][14:16]) < 930:
+        if int(c[0][11:13]) * 60 + int(c[0][14:16]) < 915:
             days.setdefault(c[0][:10], []).append(c)
     order = sorted(days)
     daily = (fetch(key, "days/1", start - timedelta(days=m.BRK_LOOKBACK_DAYS), end, token)
@@ -151,12 +151,55 @@ def one_stock(sym, key, token, p, on, cfg):
         fails = recipe_fails(sym, side, t, price, d, days, order, daily, on, cfg)
         out, xt, why = exit_trade(bars[d], i, side)
         pnl = (out - price) / price * 100 * (1 if side == "Buy" else -1)
+        ex, best = {}, None
+        if not fails and p.get("exits"):
+            try:
+                ex, best = replay(sym, key, token, d, side, t, price, days, order)
+            except Exception as e:
+                job["error"] = f"{sym} exit replay: {type(e).__name__} {e}"[:150]
         if not fails and not p.get("scan"):
             busy = (d, xt)
         trades.append({"date": d, "symbol": sym, "side": side, "in": hhmm, "entry": round(price, 2),
                        "out": f"{xt // 60:02d}:{xt % 60:02d}", "exit": round(out, 2), "why": why,
-                       "rsi": round(rsi[n], 1), "pnl": round(pnl, 3), "ok": not fails})
+                       "rsi": round(rsi[n], 1), "pnl": round(pnl, 3), "ok": not fails, "ex": ex, "best": best})
     return trades
+
+
+def replay(sym, key, token, d, side, t, price, days, order):
+    """One RSI entry through every Exit Compare rule, on STOCK prices. ({rule: % result}, best favourable %)."""
+    q = urllib.parse.quote(key, safe="|")
+    raw = m._vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{q}/minutes/1/{d}/{d}", token)
+    time.sleep(0.15)
+    spot = [c for c in raw if c[0][11:16] < "15:15"]
+    if not spot:
+        return {}, None
+    # a Sell gains when the stock falls, so it is priced on the mirrored series
+    px = spot if side == "Buy" else [[c[0], 2 * price - c[1], 2 * price - c[3], 2 * price - c[2], 2 * price - c[4], *c[5:]] for c in spot]
+    i = order.index(d)
+    warm = [tuple(c[1:5]) for c in days[order[i - 1]]] if i else []
+    entry = datetime.strptime(d, "%Y-%m-%d") + timedelta(minutes=t)
+    trade = {"direction": side, "entry_ist": entry, "entry_price": price, "qty": 1, "strike": None,
+             "vol_slots": m._volume_slots_from_raw([c for x in order[max(0, i - 10):i] for c in days[x]])}
+    params = m._ec_params()
+    if (params["eod_h"], params["eod_m"]) > (15, 15):
+        params.update(eod_h=15, eod_m=15)
+    res = m._ec_replay_trade(trade, spot, warm, px, params)
+    best = max([(c[2] - price) / price * 100 for c in px if int(c[0][11:13]) * 60 + int(c[0][14:16]) >= t] or [0])
+    return {k: v["pct"] for k, v in res.items() if v.get("pct") is not None}, max(best, 0)
+
+
+def exit_table(rows):
+    done = [r for r in rows if r.get("ex")]
+    labels = dict(m._EC_STRATS)
+    top = {}
+    for r in done:       # "best on": trades where this rule gave the highest result
+        hi = max(r["ex"].values())
+        for k, v in r["ex"].items():
+            top[k] = top.get(k, 0) + (v == hi)
+    out = [{"rule": labels.get(k, k), "top": top.get(k, 0), **stats([{"pnl": r["ex"][k]} for r in done if k in r["ex"]])}
+           for k in labels if any(k in r["ex"] for r in done)]
+    move = sum(r["best"] for r in done) / len(done) if done else None
+    return sorted(out, key=lambda x: x["total"], reverse=True), len(done), None if move is None else round(move, 3)
 
 
 def stats(rows):
@@ -185,7 +228,9 @@ def worker(token, p, on, ignored, cfg):
                 rows = [r for r in trades if (r["ok"] or not ok_only) and side in (None, r["side"])]
                 groups.append({"group": label, "side": side or "Both", **stats(rows)})
         taken = sorted((r for r in trades if r["ok"]), key=lambda r: (r["date"], r["in"]), reverse=True)
-        job["result"] = {"groups": groups, "trades": taken[:500], "taken": len(taken), "applied": on,
+        exits, replayed, move = exit_table(taken)
+        taken = [{k: v for k, v in r.items() if k not in ("ex", "best")} for r in taken]
+        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "groups": groups, "trades": taken[:500], "taken": len(taken), "applied": on,
                          "ignored": ignored, "kind": p["kind"], "from": str(p["start"]), "to": str(p["end"])}
         job["state"] = "done"
     except Exception as e:
@@ -207,7 +252,7 @@ def run():
             ticked = [i["key"] for i in m._entry_bar_state()["items"]
                       if i["on"] and (i["group"] == "gate" or cfg["enabled"])]
             end = (datetime.utcnow() + m.IST_OFFSET).date() - timedelta(days=1)
-            p = {"end": end, "start": end - timedelta(days=n), "kind": "SMA" if d.get("kind") == "SMA" else "EMA",
+            p = {"exits": True, "end": end, "start": end - timedelta(days=n), "kind": "SMA" if d.get("kind") == "SMA" else "EMA",
                  "from": m.get_entry_time_filter(), "to": m.get_entry_cutoff_time()}
             job.update(state="running", done=0, total=0, failed=0, error=None, result=None)
             threading.Thread(target=worker, daemon=True, args=(
@@ -332,7 +377,7 @@ def auto_scan(token, kind, date, boundary):
             if _warm.get(sym, ("",))[0] != today:
                 days = {}
                 for c in fetch(key, "minutes/5", date - timedelta(days=20), date - timedelta(days=1), token):
-                    if c[0][11:16] < "15:30":
+                    if c[0][11:16] < "15:15":
                         days.setdefault(c[0][:10], []).append(c)
                 _warm[sym] = (today, [x[3] for d in sorted(days) for x in bars15(days[d])])
             live = m._vol_fetch_candles("https://api.upstox.com/v3/historical-candle/intraday/"
