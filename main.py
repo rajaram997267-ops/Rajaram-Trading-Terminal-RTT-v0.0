@@ -6372,7 +6372,7 @@ BT_LOCKED_PATHS = frozenset({
     "/api/movers-autopsy", "/api/ib-backtest", "/api/ob-test", "/api/vcp-test", "/api/ema5-backtest", "/api/lv-research", "/api/lv-research.csv",
     "/api/ib-research", "/api/ib-research.csv", "/api/flow-gate-backtest", "/api/trail15-backtest", "/api/bs920/backtest/run",
     "/api/exit-compare/run", "/api/alert-stats-range", "/api/gate-backtest/prepare", "/api/gate-backtest/run",
-    "/api/gate-backtest/grid", "/api/rsi-setup/run", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
+    "/api/gate-backtest/grid", "/api/rsi-setup/run", "/api/rsi-setup/replay", "/api/exit-lab/replay", "/api/exit-lab/rsi-simple-history",
 })
 
 

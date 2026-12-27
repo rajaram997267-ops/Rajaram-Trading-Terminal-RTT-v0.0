@@ -1,6 +1,6 @@
 """RSI(14) crossing its 20 EMA/SMA on 15-min candles, all F&O stocks. Entry gates: the Entry recipes that are ON now.
 Exit: 15-min trail, else last candle of the day. Results are % on the STOCK price (no option premium, no costs). Read-only."""
-import threading, time, urllib.parse
+import csv, threading, time, urllib.parse
 from datetime import datetime, timedelta
 from flask import jsonify, render_template, request
 
@@ -437,6 +437,70 @@ def auto():
                     "live": m.get_live_trading_enabled(), "note": _auto["note"]})
 
 
+def csv_trades(text):
+    """The 'Trades with recipes' section of this page's own CSV."""
+    lines = text.lstrip("\ufeff").splitlines()
+    head = next(i for i, x in enumerate(lines) if x.startswith('"DATE","STOCK"'))
+    out = []
+    for r in csv.DictReader(lines[head:]):
+        if not r.get("RESULT"):
+            break
+        h, mm = r["ENTRY TIME"].split(":")
+        out.append({"date": r["DATE"], "symbol": r["STOCK"], "side": r["SIDE"], "in": r["ENTRY TIME"], "t": int(h) * 60 + int(mm),
+                    "entry": float(r["ENTRY"]), "rsi": r["RSI"], "out": r["EXIT TIME"], "exit": r["EXIT"], "why": r["REASON"],
+                    "pnl": float(r["RESULT"].rstrip("%"))})
+    return out
+
+
+def replay_worker(token, trades):
+    """Only the CSV's own trades: no RSI scan."""
+    try:
+        by_sym = {}
+        for r in trades:
+            by_sym.setdefault(r["symbol"], []).append(r)
+        job.update(total=len(by_sym))
+        for sym, rows in by_sym.items():
+            try:
+                key = m.get_instrument_key(sym)
+                first, last = (datetime.strptime(f(r["date"] for r in rows), "%Y-%m-%d").date() for f in (min, max))
+                days = {}
+                for c in fetch(key, "minutes/5", first - timedelta(days=20), last, token):
+                    if c[0][11:16] < "15:15":
+                        days.setdefault(c[0][:10], []).append(c)
+                order = sorted(days)
+                for r in rows:
+                    r["ex"], r["best"] = replay(sym, key, token, r["date"], r["side"], r["t"], r["entry"], days, order)
+            except Exception as e:
+                job["failed"] += 1
+                job["error"] = f"{sym}: {type(e).__name__} {e}"[:150]
+            job["done"] += 1
+        exits, replayed, move = exit_table(trades)
+        shown = [{k: v for k, v in r.items() if k not in ("ex", "best", "t")} for r in trades]
+        dates = [r["date"] for r in trades]
+        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "groups": [], "trades": shown, "taken": len(shown),
+                         "applied": ["as in the CSV"], "ignored": [], "kind": "(CSV)", "from": min(dates), "to": max(dates)}
+        job["state"] = "done"
+    except Exception as e:
+        job.update(state="error", error=f"{type(e).__name__}: {e}"[:200])
+
+
+def replay_csv():
+    token = m.get_setting("upstox_access_token")
+    if not token:
+        return jsonify({"error": "No Upstox token saved. Log in to Upstox first."}), 400
+    try:
+        trades = csv_trades((request.get_json(silent=True) or {}).get("csv") or "")
+        assert trades
+    except Exception:
+        return jsonify({"error": "That is not an RSI Setup CSV with trades in it."}), 400
+    with lock:
+        if job["state"] == "running":
+            return jsonify({"error": "A run is already going. Wait for it, or restart the service."}), 409
+        job.update(state="running", done=0, total=0, failed=0, error=None, result=None)
+        threading.Thread(target=replay_worker, args=(token, trades), daemon=True).start()
+    return jsonify({"state": "running"})
+
+
 def register(main_module):
     global m
     m = main_module
@@ -444,6 +508,7 @@ def register(main_module):
     m.app.add_url_rule("/api/rsi-setup/enter", "rsi_enter", enter, methods=["POST"])
     m.app.add_url_rule("/api/rsi-setup/auto", "rsi_auto", auto, methods=["GET", "POST"])
     threading.Thread(target=auto_loop, daemon=True).start()
+    m.app.add_url_rule("/api/rsi-setup/replay", "rsi_replay", replay_csv, methods=["POST"])
     m.app.add_url_rule("/rsi-setup", "rsi_setup", lambda: render_template("rsi_setup.html"))
     m.app.add_url_rule("/api/rsi-setup/run", "rsi_run", run, methods=["POST"])
     m.app.add_url_rule("/api/rsi-setup/status", "rsi_status", lambda: jsonify(job))
