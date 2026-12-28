@@ -126,22 +126,22 @@
 
   <div class="tabbar">
     <a href="/" class="{% if active_tab == 'dashboard' %}active{% endif %}">Dashboard</a>
-    <a href="/paper-trading" class="{% if active_tab == 'paper' %}active{% endif %}">Paper Trading</a>
-    <a href="/live-trading" class="{% if active_tab == 'live' %}active{% endif %}">Live Trading</a>
-    <a href="/stats" class="{% if active_tab == 'stats' %}active{% endif %}">Stats</a>
-    <a href="/websocket-stats" class="{% if active_tab == 'websocket_stats' %}active{% endif %}">WS Speed</a>
-    <a href="/settings" class="{% if active_tab == 'settings' %}active{% endif %}">Settings</a>
-    <a href="/shadow" class="{% if active_tab == 'shadow' %}active{% endif %}">Manual vs RSI</a>
-    <a href="/exit-lab" class="{% if active_tab == 'exit_lab' %}active{% endif %}">Exit Lab</a>
-    <a href="/first-candle" class="{% if active_tab == 'first_candle' %}active{% endif %}">First Candle</a>
-    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
-    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
-    <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
-    <a href="/rsi-setup">RSI Setup</a>
-    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
-    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
     <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
     <a href="/bs920" class="{% if active_tab == 'bs920' %}active{% endif %}">9:20 Setup</a>
+    <a href="/rsi-setup">RSI Setup</a>
+    <a href="/paper-trading" class="{% if active_tab == 'paper' %}active{% endif %}">Paper Trading</a>
+    <a href="/live-trading" class="{% if active_tab == 'live' %}active{% endif %}">Live Trading</a>
+    <a href="/settings" class="{% if active_tab == 'settings' %}active{% endif %}">Settings</a>
+    <a href="/stats" class="{% if active_tab == 'stats' %}active{% endif %}">Stats</a>
+    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/first-candle" class="{% if active_tab == 'first_candle' %}active{% endif %}">First Candle</a>
+    <a href="/websocket-stats" class="{% if active_tab == 'websocket_stats' %}active{% endif %}">WS Speed</a>
+    <a href="/shadow" class="{% if active_tab == 'shadow' %}active{% endif %}">Manual vs RSI</a>
+    <a href="/exit-lab" class="{% if active_tab == 'exit_lab' %}active{% endif %}">Exit Lab</a>
+    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
+    <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
   </div>
 
   <div class="chart-box">
@@ -445,5 +445,6 @@
     loadBreakdown();
   </script>
   {% include "_csv_export.html" %}
+{% include "_tabs.html" %}
 </body>
 </html>

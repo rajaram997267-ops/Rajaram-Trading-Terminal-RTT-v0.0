@@ -69,23 +69,23 @@
   <div class="sub">What the market and each stock looked like at yesterday's close, read before 9:15: sector rotation, trend stage, breadth, volume spikes and results days. Built once a day after 16:00 IST from daily candles.</div>
   <div class="tabbar">
     <a href="/">Dashboard</a>
-    <a href="/paper-trading">Paper Trading</a>
-    <a href="/live-trading">Live Trading</a>
-    <a href="/stats">Stats</a>
-    <a href="/websocket-stats">WS Speed</a>
-    <a href="/settings">Settings</a>
-    <a href="/shadow">Manual vs RSI</a>
-    <a href="/exit-lab" class="{% if active_tab == 'exit_lab' %}active{% endif %}">Exit Lab</a>
-    <a href="/first-candle" class="{% if active_tab == 'first_candle' %}active{% endif %}">First Candle</a>
-    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
-    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
-    <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
-    <a href="/rsi-setup">RSI Setup</a>
-    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
-    <a href="/preopen-context" class="{% if active_tab == 'preopen_context' %}active{% endif %}">Pre-Open Context</a>
-    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
     <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
     <a href="/bs920" class="{% if active_tab == 'bs920' %}active{% endif %}">9:20 Setup</a>
+    <a href="/rsi-setup">RSI Setup</a>
+    <a href="/paper-trading">Paper Trading</a>
+    <a href="/live-trading">Live Trading</a>
+    <a href="/settings">Settings</a>
+    <a href="/stats">Stats</a>
+    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/first-candle" class="{% if active_tab == 'first_candle' %}active{% endif %}">First Candle</a>
+    <a href="/websocket-stats">WS Speed</a>
+    <a href="/shadow">Manual vs RSI</a>
+    <a href="/exit-lab" class="{% if active_tab == 'exit_lab' %}active{% endif %}">Exit Lab</a>
+    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
+    <a href="/exit-compare" class="{% if active_tab == 'exit_compare' %}active{% endif %}">Exit Compare</a>
+    <a href="/preopen-context" class="{% if active_tab == 'preopen_context' %}active{% endif %}">Pre-Open Context</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
   </div>
 
   <div class="ctl">
@@ -264,5 +264,6 @@
     load();
   </script>
   {% include "_csv_export.html" %}
+{% include "_tabs.html" %}
 </body>
 </html>

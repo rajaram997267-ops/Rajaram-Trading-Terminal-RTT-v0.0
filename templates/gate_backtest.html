@@ -85,22 +85,22 @@
   <div class="sub">Replays the Live Confirmation Gate on your past closed paper trades, so settings can be compared without waiting weeks. Read-only.</div>
   <div class="tabbar">
     <a href="/">Dashboard</a>
-    <a href="/paper-trading">Paper Trading</a>
-    <a href="/live-trading">Live Trading</a>
-    <a href="/stats">Stats</a>
-    <a href="/websocket-stats">WS Speed</a>
-    <a href="/settings">Settings</a>
-    <a href="/shadow">Manual vs RSI</a>
-    <a href="/exit-lab">Exit Lab</a>
-    <a href="/first-candle">First Candle</a>
-    <a href="/alert-stats">Alert Stats</a>
-    <a href="/gate-backtest" class="active">Gate Backtest</a>
-    <a href="/exit-compare">Exit Compare</a>
-    <a href="/rsi-setup">RSI Setup</a>
-    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
-    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
     <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
     <a href="/bs920" class="{% if active_tab == 'bs920' %}active{% endif %}">9:20 Setup</a>
+    <a href="/rsi-setup">RSI Setup</a>
+    <a href="/paper-trading">Paper Trading</a>
+    <a href="/live-trading">Live Trading</a>
+    <a href="/settings">Settings</a>
+    <a href="/stats">Stats</a>
+    <a href="/alert-stats">Alert Stats</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/first-candle">First Candle</a>
+    <a href="/websocket-stats">WS Speed</a>
+    <a href="/shadow">Manual vs RSI</a>
+    <a href="/exit-lab">Exit Lab</a>
+    <a href="/gate-backtest" class="active">Gate Backtest</a>
+    <a href="/exit-compare">Exit Compare</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
   </div>
 
   <div class="box">
@@ -238,5 +238,6 @@
   prepStatus();
 </script>
   {% include "_csv_export.html" %}
+{% include "_tabs.html" %}
 </body>
 </html>
