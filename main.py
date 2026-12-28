@@ -21351,8 +21351,6 @@ go(0)
 # RSI(14) x 20 EMA backtest page (/rsi-setup)
 import rsi_backtest
 rsi_backtest.register(sys.modules[__name__])
-import trade_review
-trade_review.register(sys.modules[__name__])
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
