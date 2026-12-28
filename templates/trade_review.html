@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <script>(function(){try{var t=localStorage.getItem('rtt-theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RTT v0.0 - Trade Review</title>
+  <style>
+    :root { --bg:#0b0e14; --panel:#131722; --border:#1e222d; --text:#e6e9f0; --muted:#6b7280; --green:#00c896; --gold:#ffb800; --red:#ff5370; }
+    :root[data-theme="light-gray"] { --red:#dc2626; --bg:#e9ebee; --panel:#ffffff; --border:#d0d4da; --text:#1a1d23; --muted:#6b7280; --green:#0e9f6e; --gold:#b45309; }
+    :root[data-theme="sky-blue"] { --red:#dc2626; --bg:#eaf4fb; --panel:#ffffff; --border:#bfe0f2; --text:#10222c; --muted:#4a6572; --green:#0e9f6e; --gold:#b45309; }
+    :root[data-theme="off-white"] { --red:#dc2626; --bg:#f7f5f0; --panel:#ffffff; --border:#e2ddd2; --text:#1f1c16; --muted:#6b6455; --green:#0e9f6e; --gold:#b45309; }
+    * { box-sizing: border-box; }
+    body { font-family:'Segoe UI',Arial,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:24px 32px 48px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .tabbar { display:flex; gap:4px; border-bottom:1px solid var(--border); margin:18px 0 20px; overflow-x:auto; }
+    .tabbar a { padding:10px 14px; color:var(--muted); text-decoration:none; font-size:14px; border-bottom:2px solid transparent; white-space:nowrap; }
+    .tabbar a.active { color:var(--text); border-bottom-color:var(--green); }
+    .tabbar a:hover { color:var(--text); }
+    .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:0 0 12px; font-size:13px; color:var(--muted); }
+    .controls input, .controls select { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }
+    .controls button { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; }
+    .controls button:hover { border-color:var(--green); }
+    #status, #cov { font-size:13px; color:var(--muted); margin:0 0 10px; min-height:18px; }
+    h3 { margin:24px 0 4px; font-size:16px; }
+    .wrap { overflow-x:auto; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px; }
+    table { border-collapse:collapse; width:100%; font-size:12px; }
+    th, td { border-bottom:1px solid var(--border); padding:8px 10px; text-align:left; white-space:nowrap; }
+    th { color:var(--muted); font-size:11px; text-transform:uppercase; }
+    tr:last-child td { border-bottom:none; }
+    tr.actual td { font-weight:600; border-top:2px solid var(--border); }
+    .pos { color:var(--green); } .neg { color:var(--red); } .mut { color:var(--muted); }
+    .tag { font-size:10px; padding:1px 6px; border-radius:8px; border:1px solid var(--border); }
+    .tag.Buy { color:var(--green); border-color:var(--green); } .tag.Sell { color:var(--red); border-color:var(--red); }
+    .foot { margin-top:14px; font-size:11px; color:var(--muted); line-height:1.6; max-width:1000px; }
+  </style>
+</head>
+<body>
+  <h2 style="margin:0">Trade Review <span style="color:var(--muted);font-weight:400;font-size:14px">RTT v0.0</span></h2>
+  <div class="sub">Your closed paper trades: what winners and losers have in common.</div>
+  <div class="tabbar">
+    <a href="/">Dashboard</a>
+    <a href="/low-volume" class="{% if active_tab == 'lowvol' %}active{% endif %}">Low Volume</a>
+    <a href="/bs920" class="{% if active_tab == 'bs920' %}active{% endif %}">9:20 Setup</a>
+    <a href="/rsi-setup">RSI Setup</a>
+    <a href="/paper-trading">Paper Trading</a>
+    <a href="/live-trading">Live Trading</a>
+    <a href="/settings">Settings</a>
+    <a href="/stats">Stats</a>
+    <a href="/trade-review" class="active">Trade Review</a>
+    <a href="/alert-stats" class="{% if active_tab == 'alert_stats' %}active{% endif %}">Alert Stats</a>
+    <a href="/market-eye" class="{% if active_tab == 'market_eye' %}active{% endif %}">Market EYE &#128065;&#65039;</a>
+    <a href="/first-candle">First Candle</a>
+    <a href="/websocket-stats">WS Speed</a>
+    <a href="/shadow">Manual vs RSI</a>
+    <a href="/exit-lab">Exit Lab</a>
+    <a href="/gate-backtest" class="{% if active_tab == 'gate_backtest' %}active{% endif %}">Gate Backtest</a>
+    <a href="/exit-compare">Exit Compare</a>
+    <a href="/fut-spot" class="{% if active_tab == 'fut_spot' %}active{% endif %}">Futures vs Spot</a>
+  </div>
+  <div class="controls"><label>Cost per trade % <input id="cost" type="number" value="0" min="0" step="0.1" style="width:80px"></label><button id="go">Refresh</button></div>
+  <div id="status">Loading...</div>
+  <div id="out"></div>
+  <div class="foot">Average and range are % on the option premium after your cost figure. The range is a rough 95% estimate. Under 30 trades is too few to judge. With this many groups, some will look good by chance.</div>
+{% include "_csv_export.html" %}
+<script>
+  const esc = v => String(v ?? "-").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  const table = (title, head, rows) => "<h3>" + esc(title) + "</h3><div class='wrap'><table><tr>" + head.map(h => "<th>" + h + "</th>").join("") + "</tr>" + rows.map(r => "<tr>" + r.map(c => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</table></div>";
+  const head = ["Group", "Trades", "Win %", "Average %", "Likely range %", "Verdict", "Profit factor", "Total Rs"];
+  const line = g => [g.name, g.n, g.win, g.avg, g.range, g.verdict, g.pf, g.rs.toLocaleString("en-IN")];
+  async function load() {
+    const status = document.getElementById("status");
+    status.textContent = "Loading...";
+    try {
+      const j = await (await fetch("/api/trade-review?cost=" + encodeURIComponent(document.getElementById("cost").value))).json();
+      if (!j.all) { status.textContent = "No closed paper trades yet."; return; }
+      status.textContent = "";
+      document.getElementById("out").innerHTML = table("All trades", head, [line(Object.assign({ name: "All" }, j.all))]) +
+        table("Winners vs losers (average, with number of trades)", ["Measure", "Winners", "Losers"], j.compare.map(c => [c.name, c.winners, c.losers])) +
+        Object.entries(j.groups).map(([k, v]) => table(k, head, v.map(line))).join("");
+    } catch (e) { status.textContent = "Could not load the trades."; }
+  }
+  document.getElementById("go").onclick = load;
+  load();
+</script>
+{% include "_tabs.html" %}
+</body>
+</html>
