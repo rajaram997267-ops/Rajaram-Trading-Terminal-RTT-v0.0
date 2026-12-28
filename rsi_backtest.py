@@ -154,7 +154,7 @@ def one_stock(sym, key, token, p, on, cfg):
         ex, best = {}, None
         if not fails and p.get("exits"):
             try:
-                ex, best = replay(sym, key, token, d, side, t, price, days, order)
+                ex, best = replay(sym, key, token, d, side, t, price, days, order, p["kind"])
             except Exception as e:
                 job["error"] = f"{sym} exit replay: {type(e).__name__} {e}"[:150]
         if not fails and not p.get("scan"):
@@ -165,7 +165,7 @@ def one_stock(sym, key, token, p, on, cfg):
     return trades
 
 
-def replay(sym, key, token, d, side, t, price, days, order):
+def replay(sym, key, token, d, side, t, price, days, order, kind="EMA"):
     """One RSI entry through every Exit Compare rule, on STOCK prices. ({rule: % result}, best favourable %)."""
     q = urllib.parse.quote(key, safe="|")
     raw = m._vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{q}/minutes/1/{d}/{d}", token)
@@ -185,12 +185,63 @@ def replay(sym, key, token, d, side, t, price, days, order):
         params.update(eod_h=15, eod_m=15)
     res = m._ec_replay_trade(trade, spot, warm, px, params)
     best = max([(c[2] - price) / price * 100 for c in px if int(c[0][11:13]) * 60 + int(c[0][14:16]) >= t] or [0])
-    return {k: v["pct"] for k, v in res.items() if v.get("pct") is not None}, max(best, 0)
+    out = {k: v["pct"] for k, v in res.items() if v.get("pct") is not None}
+    out.update(extra_exits(d, side, t, price, days, order, px, kind))
+    return out, max(best, 0)
+
+
+EXTRA = {"x_rsi": "RSI cross-back over its 20 average", "x_atr2": "ATR trail 2 x ATR14 (15-min close)",
+         "x_atr3": "ATR trail 3 x ATR14 (15-min close)", "x_t30": "Time exit 30 min", "x_t60": "Time exit 60 min",
+         "x_t120": "Time exit 120 min", "x_sl": "Stock stop 0.5% / target 1%"}
+
+
+def extra_exits(d, side, t, price, days, order, px, kind):
+    """The added exit rules. px = 1-min candles of the day, already mirrored for a Sell. % on the stock price."""
+    flat = [(x, b) for x in order for b in bars15(days[x])]
+    i = next((n for n, (x, b) in enumerate(flat) if x == d and b[0] + 15 == t), None)
+    mins = lambda c: int(c[0][11:13]) * 60 + int(c[0][14:16])
+    after = [c for c in px if mins(c) >= t]
+    if i is None or not after:
+        return {}
+    pct = lambda x: round((x - price) / price * 100, 4)
+    eod, sign = pct(after[-1][4]), 1 if side == "Buy" else -1
+    out = {f"x_t{n}": pct(([c for c in after if mins(c) < t + n] or after)[-1][4]) for n in (30, 60, 120)}
+    out["x_sl"] = eod
+    stop, target = price * 0.995, price * 1.01
+    for c in after:                       # stop is checked first when one candle touches both
+        if c[3] <= stop:
+            out["x_sl"] = pct(min(c[1], stop))
+            break
+        if c[2] >= target:
+            out["x_sl"] = pct(max(c[1], target))
+            break
+    rsi = m.calculate_rsi([b[3] for _, b in flat], 14)
+    avg = average_line(rsi, 20, kind)
+    # Wilder ATR14 on the 15-min candles
+    atr, a = [], None
+    for n, (_, b) in enumerate(flat):
+        prev = flat[n - 1][1][3] if n else b[3]
+        tr = max(b[1] - b[2], abs(b[1] - prev), abs(b[2] - prev))
+        a = tr if a is None else (a * 13 + tr) / 14
+        atr.append(a)
+    later = [n for n in range(i + 1, len(flat)) if flat[n][0] == d]
+    hit = next((n for n in later if None not in (rsi[n], avg[n]) and (rsi[n] - avg[n]) * sign < 0), None)
+    out["x_rsi"] = eod if hit is None else pct(price + (flat[hit][1][3] - price) * sign)
+    for k in (2, 3):
+        peak, out[f"x_atr{k}"] = price, eod
+        for n in later:
+            b = flat[n][1]
+            close = price + (b[3] - price) * sign
+            if close < peak - k * atr[n - 1]:          # against the peak reached before this candle
+                out[f"x_atr{k}"] = pct(close)
+                break
+            peak = max(peak, price + (b[1 if sign > 0 else 2] - price) * sign)
+    return out
 
 
 def exit_table(rows):
     done = [r for r in rows if r.get("ex")]
-    labels = dict(m._EC_STRATS)
+    labels = {**dict(m._EC_STRATS), **EXTRA}
     top = {}
     for r in done:       # "best on": trades where this rule gave the highest result
         hi = max(r["ex"].values())
