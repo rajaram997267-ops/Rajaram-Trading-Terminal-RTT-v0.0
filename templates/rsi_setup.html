@@ -613,6 +613,7 @@
   {% include "_entry_bar.html" %}
   <script>window.BADGE_KEYS = ["sector", "secflow", "iblv", "dib", "ema", "brk", "sflow", "pressure", "mover", "lot", "r16", "oi", "fut", "volstrength", "dayvol", "r16line", "fcline"];</script>
   {% include "_badge_bar.html" %}
+  <div class="controls" id="flt"><b>RSI conditions</b></div>
   <h3>Signals with badges</h3>
   <div class="controls"><button id="autoBtn">Auto entry: ...</button> <button id="scan">Scan latest signals</button> <span id="scanStatus"></span></div>
   <div id="cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;align-items:start"></div>
@@ -642,7 +643,7 @@
       $("cov").textContent = r.from + " to " + r.to + ", 20 " + r.kind + ". Recipes applied: " + (r.applied.join(", ") || "none") + ". ON but NOT applied (no past data): " + (r.ignored.join(", ") || "none") + ".";
       $("out").innerHTML = table("Summary", ["Set", "Side", "Trades", "Win", "Average", "Total", "Profit factor"],
           r.groups.map(g => row([g.group, g.side, g.n, g.win == null ? "-" : g.win + "%", num(g.avg), num(g.total), g.pf]))) +
-        table("Exit rules on the same entries (" + r.replayed + " trades, stock price %). Average best move available: " + (r.move ?? "-") + "%", ["Exit rule", "Trades", "Win", "Average", "Total", "Profit factor", "Best on"],
+        table("Exit rules on the same entries (" + r.replayed + " of " + r.taken + " trades" + (r.missing ? ", missing: " + r.missing.replace(/[<>&]/g, " ") : "") + ", stock price %). Average best move available: " + (r.move ?? "-") + "%", ["Exit rule", "Trades", "Win", "Average", "Total", "Profit factor", "Best on"],
           (r.exits || []).map(g => row([g.rule, g.n, g.win + "%", num(g.avg), num(g.total), g.pf, g.top]))) +
         table("Trades with recipes (latest " + r.trades.length + " of " + r.taken + ")", ["Date", "Stock", "Side", "Entry time", "Entry", "RSI", "Exit time", "Exit", "Reason", "Result"],
           r.trades.map(t => row([t.date, t.symbol, "<span class='tag " + t.side + "'>" + t.side + "</span>", t.in, t.entry, t.rsi, t.out, t.exit, t.why, num(t.pnl)])));
@@ -1289,5 +1290,17 @@
   })();
 </script>
 {% include "_tabs.html" %}
+<script>
+  (function () {
+    const box = document.getElementById("flt");
+    async function load(opts) {
+      const list = await (await fetch("/api/rsi-setup/filters", opts)).json();
+      box.innerHTML = "<b>RSI conditions</b>" + list.map(f => "<label><input type='checkbox' data-k='" + f.key + "'" + (f.on ? " checked" : "") + "> " + f.label + "</label>").join("");
+    }
+    box.onchange = () => load({ method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.fromEntries([...box.querySelectorAll("input")].map(i => [i.dataset.k, i.checked]))) });
+    load();
+  })();
+</script>
 </body>
 </html>
