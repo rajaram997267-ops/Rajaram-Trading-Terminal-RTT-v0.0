@@ -1,6 +1,6 @@
 """RSI(14) crossing its 20 EMA/SMA on 15-min candles, all F&O stocks. Entry gates: the Entry recipes that are ON now.
 Exit: 15-min trail, else last candle of the day. Results are % on the STOCK price (no option premium, no costs). Read-only."""
-import csv, threading, time, urllib.parse
+import csv, json, threading, time, urllib.parse
 from datetime import datetime, timedelta
 from flask import jsonify, render_template, request
 
@@ -100,15 +100,58 @@ def recipe_fails(sym, side, t, price, date, days, order, daily, on, cfg):
     return fails
 
 
+def candles(url, token):
+    """_vol_fetch_candles, waiting and retrying when Upstox is busy or rate-limiting."""
+    for wait in (5, 15, 45, None):
+        try:
+            return m._vol_fetch_candles(url, token)
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if wait is None or (code is not None and code != 429 and code < 500):
+                raise
+            time.sleep(wait)
+
+
 def fetch(key, unit, start, end, token):
     """Upstox v3 candles, in 28-day chunks (minute data is limited to one month per request)."""
     q, rows, to = urllib.parse.quote(key, safe="|"), [], end
     while to >= start:
         frm = max(start, to - timedelta(days=27 if unit.startswith("minutes") else 3000))
-        rows += m._vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{q}/{unit}/{to}/{frm}", token)
+        rows += candles(f"https://api.upstox.com/v3/historical-candle/{q}/{unit}/{to}/{frm}", token)
         time.sleep(0.15)
         to = frm - timedelta(days=1)
     return sorted(rows, key=lambda c: c[0])
+
+
+FILTERS = {"first": "First cross only", "rsi50": "RSI 50 rule", "vol": "Volume Strong at signal candle",
+           "early": "Entry 09:30 to 11:00"}
+
+
+def filters():
+    """RSI Setup's own tick boxes (saved), all ON until changed. No other page reads these."""
+    try:
+        saved = json.loads(m.get_setting("rsi_filters") or "{}")
+    except ValueError:
+        saved = {}
+    return {k: bool(saved.get(k, True)) for k in FILTERS}
+
+
+def setup_fails(flt, side, t, rsi, first):
+    out = []
+    if flt.get("first") and not first:
+        out.append("not the first cross")
+    if flt.get("rsi50") and not (rsi > 50 if side == "Buy" else rsi < 50):
+        out.append("RSI wrong side of 50")
+    if flt.get("early") and not 570 <= t <= 660:
+        out.append("outside 09:30-11:00")
+    return out
+
+
+def filters_api():
+    if request.method == "POST":
+        d = request.get_json(silent=True) or {}
+        m.set_setting("rsi_filters", json.dumps({k: bool(d.get(k)) for k in FILTERS}))
+    return jsonify([{"key": k, "label": v, "on": filters()[k]} for k, v in FILTERS.items()])
 
 
 def one_stock(sym, key, token, p, on, cfg):
@@ -134,7 +177,8 @@ def one_stock(sym, key, token, p, on, cfg):
     flat = [(d, i) for d in order for i in range(len(bars[d]))]
     rsi = m.calculate_rsi([bars[d][i][3] for d, i in flat], 14)
     avg = average_line(rsi, 20, p["kind"])
-    trades, busy = [], None
+    trades, busy, crossed = [], None, set()
+    flt = p.get("flt") or {}
     for n in range(1, len(flat)):
         d, i = flat[n]
         if d < str(start) or None in (rsi[n - 1], avg[n - 1]):
@@ -143,12 +187,18 @@ def one_stock(sym, key, token, p, on, cfg):
         side = "Buy" if before <= 0 < now else "Sell" if before >= 0 > now else None
         t = bars[d][i][0] + 15
         hhmm = f"{t // 60:02d}:{t % 60:02d}"
+        first = (d, side) not in crossed
+        if side:
+            crossed.add((d, side))
         if not side or t >= 915 or (p["from"] and hhmm < p["from"]) or (p["to"] and hhmm > p["to"]):
             continue
         if busy and busy[0] == d and t < busy[1]:
             continue                       # this stock still has an open trade
         price = bars[d][i][3]
         fails = recipe_fails(sym, side, t, price, d, days, order, daily, on, cfg)
+        fails += setup_fails(flt, side, t, rsi[n], first)
+        if flt.get("vol") and "vol_strong" not in on and not fails:
+            fails += recipe_fails(sym, side, t, price, d, days, order, daily, ["vol_strong"], cfg)
         out, xt, why = exit_trade(bars[d], i, side)
         pnl = (out - price) / price * 100 * (1 if side == "Buy" else -1)
         ex, best = {}, None
@@ -168,7 +218,7 @@ def one_stock(sym, key, token, p, on, cfg):
 def replay(sym, key, token, d, side, t, price, days, order, kind="EMA"):
     """One RSI entry through every Exit Compare rule, on STOCK prices. ({rule: % result}, best favourable %)."""
     q = urllib.parse.quote(key, safe="|")
-    raw = m._vol_fetch_candles(f"https://api.upstox.com/v3/historical-candle/{q}/minutes/1/{d}/{d}", token)
+    raw = candles(f"https://api.upstox.com/v3/historical-candle/{q}/minutes/1/{d}/{d}", token)
     time.sleep(0.15)
     spot = [c for c in raw if c[0][11:16] < "15:15"]
     if not spot:
@@ -191,7 +241,7 @@ def replay(sym, key, token, d, side, t, price, days, order, kind="EMA"):
 
 
 EXTRA = {"x_rsi": "RSI cross-back over its 20 average", "x_atr2": "ATR trail 2 x ATR14 (15-min close)",
-         "x_atr3": "ATR trail 3 x ATR14 (15-min close)", "x_t30": "Time exit 30 min", "x_t60": "Time exit 60 min",
+         "x_atr3": "ATR trail 3 x ATR14 (15-min close)", "x_t15": "Exit at 1st 15-min candle close", "x_t30": "Exit at 2nd 15-min candle close (30 min)", "x_t60": "Time exit 60 min",
          "x_t120": "Time exit 120 min", "x_sl": "Stock stop 0.5% / target 1%"}
 
 
@@ -205,7 +255,7 @@ def extra_exits(d, side, t, price, days, order, px, kind):
         return {}
     pct = lambda x: round((x - price) / price * 100, 4)
     eod, sign = pct(after[-1][4]), 1 if side == "Buy" else -1
-    out = {f"x_t{n}": pct(([c for c in after if mins(c) < t + n] or after)[-1][4]) for n in (30, 60, 120)}
+    out = {f"x_t{n}": pct(([c for c in after if mins(c) < t + n] or after)[-1][4]) for n in (15, 30, 60, 120)}
     out["x_sl"] = eod
     stop, target = price * 0.995, price * 1.01
     for c in after:                       # stop is checked first when one candle touches both
@@ -281,7 +331,7 @@ def worker(token, p, on, ignored, cfg):
         taken = sorted((r for r in trades if r["ok"]), key=lambda r: (r["date"], r["in"]), reverse=True)
         exits, replayed, move = exit_table(taken)
         taken = [{k: v for k, v in r.items() if k not in ("ex", "best")} for r in taken]
-        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "groups": groups, "trades": taken[:500], "taken": len(taken), "applied": on,
+        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "groups": groups, "trades": taken[:500], "taken": len(taken), "applied": on + [FILTERS[k] for k, v in (p.get("flt") or {}).items() if v],
                          "ignored": ignored, "kind": p["kind"], "from": str(p["start"]), "to": str(p["end"])}
         job["state"] = "done"
     except Exception as e:
@@ -303,7 +353,7 @@ def run():
             ticked = [i["key"] for i in m._entry_bar_state()["items"]
                       if i["on"] and (i["group"] == "gate" or cfg["enabled"])]
             end = (datetime.utcnow() + m.IST_OFFSET).date() - timedelta(days=1)
-            p = {"exits": True, "end": end, "start": end - timedelta(days=n), "kind": "SMA" if d.get("kind") == "SMA" else "EMA",
+            p = {"flt": filters(), "exits": True, "end": end, "start": end - timedelta(days=n), "kind": "SMA" if d.get("kind") == "SMA" else "EMA",
                  "from": m.get_entry_time_filter(), "to": m.get_entry_cutoff_time()}
             job.update(state="running", done=0, total=0, failed=0, error=None, result=None)
             threading.Thread(target=worker, daemon=True, args=(
@@ -353,7 +403,7 @@ def signals():
                       if i["on"] and i["key"] in CAN and (i["group"] == "gate" or cfg["enabled"])]
                 end = (datetime.utcnow() + m.IST_OFFSET).date()
                 kind = "SMA" if (request.get_json(silent=True) or {}).get("kind") == "SMA" else "EMA"
-                p = {"end": end, "start": end - timedelta(days=7), "kind": kind,
+                p = {"flt": filters(), "end": end, "start": end - timedelta(days=7), "kind": kind,
                      "from": m.get_entry_time_filter(), "to": m.get_entry_cutoff_time()}
                 sig.update(state="running", done=0, total=0, failed=0, date=None, items=[])
                 threading.Thread(target=scan_worker, args=(token, p, on, cfg), daemon=True).start()
@@ -400,7 +450,7 @@ _warm = {}          # symbol -> (date, past sessions' 15-min closes); small enou
 _auto = {"last": None, "note": ""}
 
 
-def auto_enter(sym, side, price, name):
+def auto_enter(sym, side, price, name, strong_only=False):
     """Same checks, in the same order, as an automatic Chartink alert."""
     skip = None
     if not (m.get_buy_alerts_enabled() if side == "Buy" else m.get_sell_alerts_enabled()):
@@ -411,7 +461,7 @@ def auto_enter(sym, side, price, name):
         skip = m.new_entry_blocked_by_clock()
     if skip:
         return skip
-    if m.get_volume_entry_enabled():
+    if strong_only or m.get_volume_entry_enabled():
         m._volume_gated_entry(sym, side, price, name, "RSI Setup")    # Strong only, then the normal open
         return "sent to the volume rule"
     created, why = m._open_trade_if_free(sym, side, price, alert_name=name, scan_name="RSI Setup")
@@ -420,7 +470,7 @@ def auto_enter(sym, side, price, name):
 
 def auto_scan(token, kind, date, boundary):
     """boundary = minute of day at which the latest 15-min candle closed."""
-    today = str(date)
+    today, flt = str(date), filters()
     if sig["date"] != today:
         sig.update(date=today, items=[])
     for sym, key in m._fno_universe():
@@ -448,7 +498,12 @@ def auto_scan(token, kind, date, boundary):
             name, price = f"RSI {kind}20 {side}", bars[-1][3]
             ist = datetime.utcnow() + m.IST_OFFSET
             late = ist.hour * 60 + ist.minute - boundary > 6
-            result = "found too late to enter" if late else auto_enter(sym, side, price, name)
+            n0, sign = len(_warm[sym][1]), 1 if side == "Buy" else -1
+            first = not any(None not in (rsi[j - 1], avg[j - 1]) and (rsi[j - 1] - avg[j - 1]) * sign <= 0 < (rsi[j] - avg[j]) * sign
+                            for j in range(max(n0, 1), len(rsi) - 1))
+            fails = setup_fails(flt, side, boundary, rsi[-1], first)
+            result = ("blocked: " + ", ".join(fails) if fails else "found too late to enter" if late
+                      else auto_enter(sym, side, price, name, flt["vol"]))
             sig["items"].insert(0, {"symbol": sym, "category": side, "trigger_price": price, "date": today,
                                     "triggered_at": f"{boundary // 60:02d}:{boundary % 60:02d}", "alert_name": name,
                                     "scan_name": f"{name} | {result}", "sector": m.get_sector(sym)})
@@ -503,32 +558,54 @@ def csv_trades(text):
     return out
 
 
+_done = {}          # trades already replayed, so a second upload only fetches what is missing
+
+
 def replay_worker(token, trades):
     """Only the CSV's own trades: no RSI scan."""
     try:
-        by_sym = {}
+        by_sym, why = {}, {}
         for r in trades:
+            r["id"] = (r["date"], r["symbol"], r["side"], r["t"], r["entry"])
+            r["ex"], r["best"] = _done.get(r["id"], ({}, None))
             by_sym.setdefault(r["symbol"], []).append(r)
         job.update(total=len(by_sym))
+
+        def note(sym, e):
+            reason = f"{type(e).__name__} {e}"[:80]
+            why[reason] = why.get(reason, 0) + 1
+            job["failed"] += 1
+            job["error"] = f"{sym}: {reason}"
+
         for sym, rows in by_sym.items():
+            todo = [r for r in rows if not r["ex"]]
             try:
-                key = m.get_instrument_key(sym)
-                first, last = (datetime.strptime(f(r["date"] for r in rows), "%Y-%m-%d").date() for f in (min, max))
-                days = {}
-                for c in fetch(key, "minutes/5", first - timedelta(days=20), last, token):
-                    if c[0][11:16] < "15:15":
-                        days.setdefault(c[0][:10], []).append(c)
-                order = sorted(days)
-                for r in rows:
-                    r["ex"], r["best"] = replay(sym, key, token, r["date"], r["side"], r["t"], r["entry"], days, order)
+                if todo:
+                    key = m.get_instrument_key(sym)
+                    first, last = (datetime.strptime(f(r["date"] for r in todo), "%Y-%m-%d").date() for f in (min, max))
+                    days = {}
+                    for c in fetch(key, "minutes/5", first - timedelta(days=20), last, token):
+                        if c[0][11:16] < "15:15":
+                            days.setdefault(c[0][:10], []).append(c)
+                    order = sorted(days)
             except Exception as e:
-                job["failed"] += 1
-                job["error"] = f"{sym}: {type(e).__name__} {e}"[:150]
+                note(sym, e)
+                todo = []
+            for r in todo:
+                try:
+                    r["ex"], r["best"] = replay(sym, key, token, r["date"], r["side"], r["t"], r["entry"], days, order)
+                    if r["ex"]:
+                        _done[r["id"]] = (r["ex"], r["best"])
+                    else:
+                        note(sym, ValueError("no 1-minute candles returned"))
+                except Exception as e:
+                    note(sym, e)
             job["done"] += 1
         exits, replayed, move = exit_table(trades)
-        shown = [{k: v for k, v in r.items() if k not in ("ex", "best", "t")} for r in trades]
+        shown = [{k: v for k, v in r.items() if k not in ("ex", "best", "t", "id")} for r in trades]
         dates = [r["date"] for r in trades]
-        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "groups": [], "trades": shown, "taken": len(shown),
+        missing = "; ".join(f"{n} x {k}" for k, n in sorted(why.items(), key=lambda x: -x[1])[:3])
+        job["result"] = {"exits": exits, "replayed": replayed, "move": move, "missing": missing, "groups": [], "trades": shown, "taken": len(shown),
                          "applied": ["as in the CSV"], "ignored": [], "kind": "(CSV)", "from": min(dates), "to": max(dates)}
         job["state"] = "done"
     except Exception as e:
@@ -560,6 +637,7 @@ def register(main_module):
     m.app.add_url_rule("/api/rsi-setup/auto", "rsi_auto", auto, methods=["GET", "POST"])
     threading.Thread(target=auto_loop, daemon=True).start()
     m.app.add_url_rule("/api/rsi-setup/replay", "rsi_replay", replay_csv, methods=["POST"])
+    m.app.add_url_rule("/api/rsi-setup/filters", "rsi_filters", filters_api, methods=["GET", "POST"])
     m.app.add_url_rule("/rsi-setup", "rsi_setup", lambda: render_template("rsi_setup.html"))
     m.app.add_url_rule("/api/rsi-setup/run", "rsi_run", run, methods=["POST"])
     m.app.add_url_rule("/api/rsi-setup/status", "rsi_status", lambda: jsonify(job))
