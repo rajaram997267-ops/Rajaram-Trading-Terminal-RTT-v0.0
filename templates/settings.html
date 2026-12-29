@@ -388,6 +388,7 @@
       <option value="TRAIL15" {% if exit_strategy == "TRAIL15" %}selected{% endif %}>18) 15-min trail, no stop - all pages (new - test on paper)</option>
       <option value="TIME15_STOP" {% if exit_strategy == "TIME15_STOP" %}selected{% endif %}>19) Exit after 15 min + -2% stop - all pages (new - test on paper)</option>
       <option value="TIME15" {% if exit_strategy == "TIME15" %}selected{% endif %}>20) Exit after 15 min, no stop - all pages (new - test on paper)</option>
+      <option value="RSI_MOMENTUM_STOP" {% if exit_strategy == "RSI_MOMENTUM_STOP" %}selected{% endif %}>21) RSI Momentum + -2% stop - all pages (new - test on paper)</option>
     </select>
     <span class="token-status" id="strategyStatus">{{ strategy_descriptions.get(exit_strategy, "") }}</span>
     <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
