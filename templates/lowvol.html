@@ -593,6 +593,7 @@
         <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
+        <option value="gamma">Sort: &gamma; score high first</option>
         <option value="brk1">Sort: 1 Week Breakout first</option>
         <option value="brk2">Sort: 1 Month Breakout first</option>
         <option value="brk3">Sort: 52 Week High Breakout first</option>
@@ -928,6 +929,7 @@
       else if (SORT_MODE === "flow") arr.sort((x, y) => { const kx = flowKey(x), ky = flowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "stockflow") arr.sort((x, y) => { const kx = stockFlowKey(x), ky = stockFlowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "ema5" || SORT_MODE === "ema5x") { const kf = SORT_MODE === "ema5" ? emaKey : emaKeyAgainst; arr.sort((x, y) => { const kx = kf(x), ky = kf(y); return (ky === null ? -1 : ky) - (kx === null ? -1 : kx); }); }
+      else if (SORT_MODE === "gamma") arr.sort((x, y) => (y.gamma ? y.gamma.score : -1) - (x.gamma ? x.gamma.score : -1));
       else if (BRK_KEYS[SORT_MODE]) { const kf = BRK_KEYS[SORT_MODE]; arr.sort((x, y) => { const kx = kf(x), ky = kf(y); return (ky === null ? -1 : ky) - (kx === null ? -1 : kx); }); }
       else if (SORT_MODE === "dayvol") arr.sort((x, y) => ((y.day_vol && y.day_vol.x_daily) || -1) - ((x.day_vol && x.day_vol.x_daily) || -1));
       return arr;   // "status": the server already ordered them

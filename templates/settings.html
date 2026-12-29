@@ -1138,6 +1138,8 @@
       { key: "brk3", name: "Priority 1 - 52 Week High Breakout", hint: "Alert price above the highest high of the previous 52 weeks (Sell: below the lowest low). Tick several priorities to allow each; an alert needs one of the ticked ones. When alerts arrive together on the Low Volume or 9:20 pages, priority 1 is entered first", unit: "", opts: [3], fmt: v => "52 Week High" },
       { key: "brk2", name: "Priority 2 - 1 Month Breakout", hint: "Strongest level is 1 month: above the highest high of the previous 21 sessions but not above the 52-week high (Sell: breakdown)", unit: "", opts: [2], fmt: v => "1 Month" },
       { key: "brk1", name: "Priority 3 - 1 Week Breakout", hint: "Strongest level is 1 week: above the highest high of the previous 5 sessions but not above the 1-month high (Sell: breakdown)", unit: "", opts: [1], fmt: v => "1 Week" },
+      { key: "gamma", name: "Gamma setup score (\u03b3)", hint: "Applies only when expiry is close enough to reach the score: above 60 = expiry day only, above 30 = last 2 days. On other days this condition is ignored", unit: "",
+        opts: [30, 50, 60, 65, 70, 75, 80, 85], fmt: v => String(v) },
       { key: "opt_volume", name: "Option liquidity: contracts traded today", hint: "Lots traded today in the option this alert would buy (skips contracts nobody trades)", unit: "lots",
         opts: [10, 25, 50, 100, 250, 500, 1000], fmt: v => v + " lots" },
       { key: "opt_active", name: "Option liquidity: active minutes", hint: "Minutes with trades in that option during the last 10 minutes", unit: "min",

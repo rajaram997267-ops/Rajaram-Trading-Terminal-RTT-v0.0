@@ -602,6 +602,7 @@
         <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
+        <option value="gamma">Sort: &gamma; score high first</option>
         <option value="brk1">Sort: 1 Week Breakout first</option>
         <option value="brk2">Sort: 1 Month Breakout first</option>
         <option value="brk3">Sort: 52 Week High Breakout first</option>
@@ -997,7 +998,7 @@
 
     let SORT_MODE = "status", LASTBS = null;
     function sortBsItems(items) {
-      const kf = { ema5: emaKey, ema5x: emaKeyAgainst, stockflow: stockFlowKey, ...BRK_KEYS }[SORT_MODE];
+      const kf = { ema5: emaKey, ema5x: emaKeyAgainst, stockflow: stockFlowKey, gamma: a => a.gamma ? a.gamma.score : null, ...BRK_KEYS }[SORT_MODE];
       if (!kf) return items;
       return items.map((a, i) => [a, i]).sort((x, y) => { const kx = kf(x[0]), ky = kf(y[0]); return ((ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx)) || (x[1] - y[1]); }).map(p => p[0]);
     }

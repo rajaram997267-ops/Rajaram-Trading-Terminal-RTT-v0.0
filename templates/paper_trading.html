@@ -4,6 +4,7 @@
 {%- if sn == 'Low Volume Scanner' or an == 'Low Volume breakout' -%}<span class="src-badge src-lv">LOW VOLUME</span>
 {%- elif sn.startswith('9:20') or an.startswith('9:20') -%}<span class="src-badge src-920">9:20 SETUP</span>
 {%- elif sn or an -%}<span class="src-badge src-index">INDEX</span>{%- endif -%}
+{%- if t.entry_gamma is not none %} <span class="src-badge src-index" title="Gamma setup score at entry">&gamma; {{ t.entry_gamma }}</span>{%- endif -%}
 {%- endmacro %}
 <html lang="en">
 <head>
@@ -285,9 +286,10 @@
   // Which page opened the trade (same rule as the server-side src_badge macro).
   function srcBadge(t) {
     const sn = t.scan_name || "", an = t.alert_name || "";
-    if (sn === "Low Volume Scanner" || an === "Low Volume breakout") return '<span class="src-badge src-lv">LOW VOLUME</span>';
-    if (sn.startsWith("9:20") || an.startsWith("9:20")) return '<span class="src-badge src-920">9:20 SETUP</span>';
-    return (sn || an) ? '<span class="src-badge src-index">INDEX</span>' : "";
+    const gm = t.entry_gamma != null ? ` <span class="src-badge src-index" title="Gamma setup score at entry">&gamma; ${Number(t.entry_gamma)}</span>` : "";
+    if (sn === "Low Volume Scanner" || an === "Low Volume breakout") return '<span class="src-badge src-lv">LOW VOLUME</span>' + gm;
+    if (sn.startsWith("9:20") || an.startsWith("9:20")) return '<span class="src-badge src-920">9:20 SETUP</span>' + gm;
+    return ((sn || an) ? '<span class="src-badge src-index">INDEX</span>' : "") + gm;
   }
 </script>
 </head>

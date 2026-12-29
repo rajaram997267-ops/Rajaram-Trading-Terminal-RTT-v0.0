@@ -592,6 +592,7 @@
         <option value="stockflow">Sort: Stock money flow in ₹ cr (strongest in alert direction first)</option>
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
+        <option value="gamma">Sort: &gamma; score high first</option>
         <option value="brk1">Sort: 1 Week Breakout first</option>
         <option value="brk2">Sort: 1 Month Breakout first</option>
         <option value="brk3">Sort: 52 Week High Breakout first</option>
@@ -1115,7 +1116,7 @@
     // Sort choice for the alert columns. "volume" = the server's order (Strong volume first);
     // "share" = highest 9:15 buy share first (selling share for Sell alerts), alerts with no
     // reading yet last, ties keeping the server order. Remembered in this browser.
-    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "stockflow", "ema5", "ema5x", "brk1", "brk2", "brk3"];
+    const SORT_KEYS = ["share", "pressure", "oipct", "oirise", "futpct", "futlead", "turnover", "range16", "range16x", "dayvol", "flow", "stockflow", "ema5", "ema5x", "brk1", "brk2", "brk3", "gamma"];
     let sortMode = "volume";
     try { const sv = localStorage.getItem("rtt_dash_sort"); if (SORT_KEYS.indexOf(sv) >= 0) sortMode = sv; } catch (e) {}
     function shareOf(a) { return (a && a.fc && typeof a.fc.share === "number") ? a.fc.share : null; }
@@ -1131,7 +1132,7 @@
     function futLeadKey(a) { const f = a && a.fut_spot; return (f && typeof f.lead_dir_pp === "number") ? f.lead_dir_pp : null; }
     function sortAlerts(list) {
       if (SORT_KEYS.indexOf(sortMode) < 0) return list;
-      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, stockflow: stockFlowKey, ema5: emaKey, ema5x: emaKeyAgainst, ...BRK_KEYS }[sortMode];
+      const keyOf = { share: shareOf, pressure: pressureOf, oipct: oiPctOf, oirise: oiRiseOf, futpct: futPctKey, futlead: futLeadKey, turnover: lotValueOf, range16: r16PctOf, range16x: r16MoveOf, dayvol: dvXOf, flow: flowKey, stockflow: stockFlowKey, ema5: emaKey, ema5x: emaKeyAgainst, gamma: a => a.gamma ? a.gamma.score : null, ...BRK_KEYS }[sortMode];
       return list.map((a, i) => [a, i]).sort((x, y) => {
         const sx = keyOf(x[0]), sy = keyOf(y[0]);
         if (sx === null && sy === null) return x[1] - y[1];
