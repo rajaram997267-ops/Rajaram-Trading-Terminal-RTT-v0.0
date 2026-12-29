@@ -200,16 +200,18 @@
   <div class="chart-box">
     <h3>Gamma score bands: all days</h3>
 <p style="font-size:12px;opacity:.75">Closed paper trades. The score here has <b>no</b> days-to-expiry reduction, saved at entry for new trades, or estimated from option candles for this series. "Best move" is the stock's move in the trade's direction after entry. A band is worth trusting only if it does well in both Older and Newer. <span id="gammaSplit"></span></p>
-<button type="button" onclick="gammaRebuild()">Rebuild past &gamma;</button> <a href="/api/gamma-effect/csv">Download CSV</a> <span id="gammaJob" style="font-size:12px"></span>
+<button type="button" onclick="gammaRebuild()">Rebuild past &gamma;</button> <a href="/api/gamma-effect/csv">Download CSV</a> <label style="margin:0 8px">Side <select id="gammaSide" onchange="gammaLoad()"><option value="">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select></label> <span id="gammaJob" style="font-size:12px"></span>
 <div style="overflow-x:auto"><table><thead><tr><th>Days</th><th>&gamma; band</th><th>Trades</th><th>Win %</th><th>Avg P&amp;L %</th><th>Best move 30m %</th><th>Best move 60m %</th><th>Older P&amp;L %</th><th>Newer P&amp;L %</th></tr></thead><tbody id="gammaBody"></tbody></table></div>
 <script>
+let gammaTimer;
 async function gammaLoad() {
+  clearTimeout(gammaTimer);
   try {
-    const d = await (await fetch("/api/gamma-effect")).json(), j = d.job, v = x => x === null ? "-" : x;
+    const d = await (await fetch("/api/gamma-effect?side=" + document.getElementById("gammaSide").value)).json(), j = d.job, v = x => x === null ? "-" : x;
     document.getElementById("gammaBody").innerHTML = d.rows.map(r => `<tr${r.trades < 30 ? ' style="opacity:.55"' : ""}><td>${r.group}</td><td>${r.band}</td><td>${r.trades}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${v(r.m30)}</td><td>${v(r.m60)}</td><td>${v(r.older)}</td><td>${v(r.newer)}</td></tr>`).join("");
     document.getElementById("gammaSplit").textContent = d.split ? "Newer = from " + d.split + ". Faded rows have under 30 trades." : "";
     document.getElementById("gammaJob").textContent = j.state === "idle" ? "" : `${j.state}: ${j.checked}/${j.total} checked, ${j.filled} filled, ${j.older} older series skipped, ${j.failed} failed${j.error ? " - " + j.error : ""}`;
-    if (j.state === "running") setTimeout(gammaLoad, 10000);
+    if (j.state === "running") gammaTimer = setTimeout(gammaLoad, 10000);
   } catch (e) { document.getElementById("gammaJob").textContent = "Could not load."; }
 }
 async function gammaRebuild() { await fetch("/api/gamma-effect/rebuild", { method: "POST" }); gammaLoad(); }
