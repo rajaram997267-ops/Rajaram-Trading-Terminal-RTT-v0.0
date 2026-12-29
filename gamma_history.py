@@ -4,7 +4,7 @@ OI walls come from each strike's 1-minute candles (expired-instruments API, need
 _gamma_chain_summary / _gamma_score as the live chip then produce the score. Read-only except entry_gamma*."""
 import json, math, threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta
-from flask import jsonify
+from flask import jsonify, request
 
 API = "https://api.upstox.com"
 PACE = 1.0            # seconds between Upstox calls
@@ -212,9 +212,12 @@ def register(app, g):
         table()
         with g["get_db"]() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT t.pnl, t.pnl_pct, t.entry_time, s.raw, s.dte, s.move30, s.move60 FROM gamma_study s "
+                "SELECT t.direction, t.pnl, t.pnl_pct, t.entry_time, s.raw, s.dte, s.move30, s.move60 FROM gamma_study s "
                 "JOIN paper_trades t ON t.id = s.trade_id WHERE t.status = 'CLOSED' AND t.pnl IS NOT NULL "
                 "ORDER BY t.entry_time").fetchall()]
+        side = request.args.get("side")
+        if side in ("Buy", "Sell"):
+            rows = [r for r in rows if r["direction"] == side]
         split = rows[len(rows) // 2]["entry_time"][:10] if rows else ""
         def avg(rs, k):
             v = [r[k] for r in rs if r[k] is not None]
