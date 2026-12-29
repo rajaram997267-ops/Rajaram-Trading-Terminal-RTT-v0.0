@@ -9,7 +9,7 @@ from flask import jsonify
 API = "https://api.upstox.com"
 PACE = 1.0            # seconds between Upstox calls
 RATE = 0.065          # risk-free rate used in Black-Scholes
-job = {"state": "idle", "total": 0, "checked": 0, "filled": 0, "failed": 0, "error": None}
+job = {"state": "idle", "total": 0, "checked": 0, "filled": 0, "older": 0, "failed": 0, "error": None}
 _cache: dict = {}
 
 
@@ -31,6 +31,16 @@ def bs_gamma(price, s, k, t, call):
     v = (lo + hi) / 2
     d1 = (math.log(s / k) + (RATE + v * v / 2) * t) / (v * math.sqrt(t))
     return math.exp(-d1 * d1 / 2) / math.sqrt(2 * math.pi) / (s * v * math.sqrt(t))
+
+
+class OlderSeries(Exception):
+    """The trade belongs to a series whose contracts the app no longer holds."""
+
+
+def previous_monthly(expiry: str):
+    """Last Tuesday of the month before `expiry`; trades up to that day used an earlier series."""
+    d = datetime.strptime(expiry, "%Y-%m-%d").date().replace(day=1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - 1) % 7)
 
 
 def register(app, g):
@@ -61,34 +71,63 @@ def register(app, g):
         done = [c for c in rows if datetime.fromisoformat(c[0]).replace(tzinfo=None) + timedelta(minutes=1) <= when]
         return max(done, key=lambda c: c[0]) if done else None
 
+    def candle_path(u, day):
+        today = (datetime.utcnow() + g["IST_OFFSET"]).strftime("%Y-%m-%d")
+        return (f"/v3/historical-candle/intraday/{u}/minutes/1" if day == today
+                else f"/v3/historical-candle/{u}/minutes/1/{day}/{day}")
+
+    def stock_moves(u, category, when, spot):
+        """Best move of the STOCK in the trade's direction, 30 and 60 minutes after entry."""
+        rows = (get(candle_path(u, when.strftime("%Y-%m-%d"))) or {}).get("candles") or []
+        out = []
+        for mins in (30, 60):
+            win = [c for c in rows
+                   if when <= datetime.fromisoformat(c[0]).replace(tzinfo=None) < when + timedelta(minutes=mins)]
+            best = (max(c[2] for c in win) - spot if category == "Buy" else spot - min(c[3] for c in win)) if win else None
+            out.append(None if best is None else round(max(best, 0) / spot * 100, 3))
+        return out
+
+    def fill_moves():
+        """Trades that saved their score live at entry still need the stock move."""
+        with g["get_db"]() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT t.id, t.symbol, t.direction, t.entry_time FROM gamma_study s JOIN paper_trades t "
+                "ON t.id = s.trade_id WHERE s.move60 IS NULL").fetchall()]
+        for tr in rows:
+            try:
+                when = datetime.fromisoformat(tr["entry_time"]) + g["IST_OFFSET"]
+                u = urllib.parse.quote(g["get_instrument_key"](tr["symbol"]), safe="")
+                spot = last_before(candle_path(u, when.strftime("%Y-%m-%d")), when)[4]
+                m30, m60 = stock_moves(u, tr["direction"], when, spot)
+                with g["get_db"]() as conn:
+                    conn.execute("UPDATE gamma_study SET move30 = ?, move60 = ? WHERE trade_id = ?", (m30, m60, tr["id"]))
+                    conn.commit()
+            except Exception as e:
+                job["error"] = f"{tr['symbol']} move: {type(e).__name__}"
+
     def score(symbol, category, when):
         """(score WITHOUT the day multiplier, score as the app shows it or None, days to expiry, move30, move60)."""
         key = g["get_instrument_key"](symbol)
         u = urllib.parse.quote(key, safe="")
         day = when.strftime("%Y-%m-%d")
-        later = sorted(e for e in get(f"/v2/expired-instruments/expiries?instrument_key={u}") if e >= day)
-        if not later:
-            raise ValueError("expiry not yet in expired data")
+        # contracts the app still holds (no Upstox Plus needed); only their own monthly series can be rebuilt
+        contracts = held.get(symbol.strip().upper()) or []
+        later = sorted({c["expiry"] for c in contracts if c["expiry"] >= day})
+        if not later or when.date() <= previous_monthly(later[0]):
+            raise OlderSeries()
         dte = (datetime.strptime(later[0], "%Y-%m-%d") - datetime.strptime(day, "%Y-%m-%d")).days
-        stock = f"/v3/historical-candle/{u}/minutes/1/{day}/{day}"
+        stock = candle_path(u, day)
         spot = last_before(stock, when)[4]
-        moves = []
-        for mins in (30, 60):              # best move of the STOCK in the trade's direction after entry
-            win = [c for c in get(stock)["candles"]
-                   if when <= datetime.fromisoformat(c[0]).replace(tzinfo=None) < when + timedelta(minutes=mins)]
-            best = (max(c[2] for c in win) - spot if category == "Buy" else spot - min(c[3] for c in win)) if win else None
-            moves.append(None if best is None else round(max(best, 0) / spot * 100, 3))
+        moves = stock_moves(u, category, when, spot)
         chain: dict = {}
-        for c in get(f"/v2/expired-instruments/option/contract?instrument_key={u}&expiry_date={later[0]}"):
-            if abs(float(c["strike_price"]) / spot - 1) > 0.15:
+        for c in contracts:
+            if c["expiry"] != later[0] or abs(c["strike"] / spot - 1) > 0.15:
                 continue                   # far strikes are skipped to save calls
-            ek = urllib.parse.quote(c["instrument_key"], safe="")
-            bar = last_before(f"/v2/expired-instruments/historical-candle/{ek}/1minute/{day}/{day}", when)
+            bar = last_before(candle_path(urllib.parse.quote(c["instrument_key"], safe=""), day), when)
             if not bar:
                 continue
-            side = "call_options" if c["instrument_type"] == "CE" else "put_options"
-            row = chain.setdefault(float(c["strike_price"]), {"strike_price": float(c["strike_price"]),
-                                                              "underlying_spot_price": spot})
+            side = "call_options" if c["opt_type"].upper() in ("CE", "CALL") else "put_options"
+            row = chain.setdefault(c["strike"], {"strike_price": c["strike"], "underlying_spot_price": spot})
             row[side] = {"market_data": {"oi": bar[6]}, "option_greeks": {}, "close": bar[4]}
         if not chain:
             raise ValueError("no option candles")
@@ -106,6 +145,8 @@ def register(app, g):
         shown = g["_gamma_score"](summary, dte, category)
         return raw["score"], shown["score"] if shown else None, dte, moves[0], moves[1]
 
+    held: dict = {}
+
     def table():
         with g["get_db"]() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
@@ -117,6 +158,9 @@ def register(app, g):
             table()
             if not g["_option_chain_cache"]:
                 g["_load_instrument_master"]()
+            held.clear()
+            held.update(g["_option_chain_cache"])      # snapshot: the daily reload drops expired contracts
+            fill_moves()
             with g["get_db"]() as conn:
                 trades = [dict(r) for r in conn.execute(
                     "SELECT id, symbol, direction, entry_time FROM paper_trades WHERE direction IN ('Buy','Sell') "
@@ -139,9 +183,11 @@ def register(app, g):
                         conn.commit()
                     job["filled"] += 1
                     job["error"] = None
+                except OlderSeries:
+                    job["older"] += 1
                 except urllib.error.HTTPError as e:
                     job["failed"] += 1
-                    job["error"] = f"Upstox HTTP {e.code} (expired data needs Upstox Plus)"
+                    job["error"] = f"Upstox HTTP {e.code}"
                     if e.code in (401, 403):
                         break
                 except Exception as e:
@@ -158,7 +204,7 @@ def register(app, g):
 
     def start():
         if job["state"] != "running":
-            job.update(state="running", total=0, checked=0, filled=0, failed=0, error=None)
+            job.update(state="running", total=0, checked=0, filled=0, older=0, failed=0, error=None)
             threading.Thread(target=worker, daemon=True).start()
         return jsonify(job)
 
@@ -185,5 +231,19 @@ def register(app, g):
                             "newer": avg([r for r in rs if r["entry_time"][:10] >= split], "pnl_pct")})
         return jsonify({"job": job, "rows": out, "split": split})
 
+    def csv_file():
+        table()
+        with g["get_db"]() as conn:
+            rows = conn.execute(
+                "SELECT t.id, t.symbol, t.direction, t.entry_time, s.raw AS gamma, s.dte, s.move30, s.move60, "
+                "t.pnl, t.pnl_pct, t.status FROM gamma_study s JOIN paper_trades t ON t.id = s.trade_id "
+                "ORDER BY t.entry_time").fetchall()
+        cols = ["id", "symbol", "direction", "entry_time", "gamma", "dte", "move30", "move60", "pnl", "pnl_pct", "status"]
+        text = ",".join(cols) + "\n" + "".join(
+            ",".join("" if r[c] is None else str(r[c]) for c in cols) + "\n" for r in rows)
+        return text, 200, {"Content-Type": "text/csv",
+                           "Content-Disposition": "attachment; filename=RTT-gamma-trades.csv"}
+
+    app.add_url_rule("/api/gamma-effect/csv", "gamma_csv", csv_file)
     app.add_url_rule("/api/gamma-effect", "gamma_effect", effect)
     app.add_url_rule("/api/gamma-effect/rebuild", "gamma_rebuild", start, methods=["POST"])

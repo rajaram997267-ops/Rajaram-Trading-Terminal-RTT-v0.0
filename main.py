@@ -9035,6 +9035,15 @@ def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: 
             return
         try:
             g, _dte, _err = _entry_gamma(symbol, category, access_token)
+            rec = _gamma_cache.get((symbol or "").strip().upper())
+            raw = _gamma_score(rec.get("chain"), 0, category) if rec and rec.get("dte") is not None else None
+            if raw:                                      # every day, for the Stats page bands
+                with get_db() as conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
+                                 "dte INTEGER, move30 DOUBLE PRECISION, move60 DOUBLE PRECISION)")
+                    conn.execute("INSERT INTO gamma_study (trade_id, raw, dte) VALUES (?,?,?) "
+                                 "ON CONFLICT (trade_id) DO NOTHING", (trade_id, raw["score"], rec["dte"]))
+                    conn.commit()
             if g:
                 with get_db() as conn:
                     conn.execute("UPDATE paper_trades SET entry_gamma = ?, entry_gamma_dte = ? WHERE id = ?",
