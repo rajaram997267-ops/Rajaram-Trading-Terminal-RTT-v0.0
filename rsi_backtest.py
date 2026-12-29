@@ -370,7 +370,10 @@ def scan_worker(token, p, on, cfg):
         stocks, items = m._fno_universe(), []
         sig.update(total=len(stocks))
         today = str(p["end"])
-        for sym, key in stocks:
+        for n, (sym, key) in enumerate(stocks):
+            if n % 10 == 0 and m._catchup_has_open():
+                sig.update(state="stopped: a trade opened, so the scan was halted", items=[])
+                return
             try:
                 for r in one_stock(sym, key, token, {**p, "scan": True}, on, cfg):
                     name = f"RSI {p['kind']}20 {r['side']}"
@@ -382,6 +385,11 @@ def scan_worker(token, p, on, cfg):
             sig["done"] += 1
         last = max((i["date"] for i in items), default=today)
         items = sorted((i for i in items if i["date"] == last), key=lambda i: i["triggered_at"], reverse=True)
+        # only the latest closed 15-min candle (signals stop at 15:00, the last candle an entry is allowed on)
+        now = datetime.utcnow() + m.IST_OFFSET
+        t = min(555 + (now.hour * 60 + now.minute - 555) // 15 * 15, 900) if last == str(now.date()) else 900
+        latest = f"{t // 60:02d}:{t % 60:02d}"
+        items = [i for i in items if i["triggered_at"] == latest]
         prev = m._get_prev_closes(token) if last == today else {}
         for i in items:
             pc = prev.get(i["symbol"])
@@ -396,6 +404,8 @@ def signals():
     if request.method == "POST":
         if not token:
             return jsonify({"error": "No Upstox token saved. Log in to Upstox first."}), 400
+        if m._catchup_has_open():
+            return jsonify({"error": "Scan blocked: a trade is open. Scan again after it closes."}), 409
         with lock:
             if sig["state"] != "running" and job["state"] != "running":
                 cfg = m.get_entry_rule()
@@ -471,8 +481,7 @@ def auto_enter(sym, side, price, name, strong_only=False):
 def auto_scan(token, kind, date, boundary):
     """boundary = minute of day at which the latest 15-min candle closed."""
     today, flt = str(date), filters()
-    if sig["date"] != today:
-        sig.update(date=today, items=[])
+    sig.update(date=today, items=[])          # cards show the latest candle only
     for sym, key in m._fno_universe():
         try:
             if _warm.get(sym, ("",))[0] != today:
@@ -519,6 +528,11 @@ def auto_tick():
     if (now.weekday() > 4 or not 570 <= boundary < 915 or mins - boundary > 4 or _auto["last"] == stamp
             or (mins == boundary and now.second < 20) or m.get_setting("rsi_auto_enabled") != "true"):
         return
+    if m._catchup_has_open():
+        _auto["note"] = "RSI scan paused: a trade is open"
+        return
+    if _auto["note"].startswith("RSI scan paused"):
+        _auto["note"] = ""
     token = m.get_setting("upstox_access_token")
     if token:
         _auto["last"] = stamp
