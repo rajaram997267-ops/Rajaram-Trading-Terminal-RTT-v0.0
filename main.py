@@ -5478,6 +5478,7 @@ def _gamma_capture_loop() -> None:
 
 def _gamma_worker(token: str, today: str) -> None:
     global _gamma_busy
+    tries: dict = {}
     try:
         while True:
             with _gamma_lock:
@@ -5487,12 +5488,15 @@ def _gamma_worker(token: str, today: str) -> None:
             try:
                 _gamma_cache[sym] = _gamma_fetch(sym, token, today)
                 _gamma_log(sym, _gamma_cache[sym], today)
-            except urllib.error.HTTPError as e:
-                if e.code == 429:
-                    time.sleep(2.0)
             except Exception as e:
-                print(f"[gamma] {sym}: {type(e).__name__}: {e}", flush=True)
-            time.sleep(0.15)
+                code = getattr(e, "code", None)
+                print(f"[gamma] {sym}: {type(e).__name__} {code or e}", flush=True)
+                tries[sym] = tries.get(sym, 0) + 1
+                if tries[sym] < 3 and code not in (401, 403):      # try again instead of leaving it blank
+                    with _gamma_lock:
+                        _gamma_pending.add(sym)
+                    time.sleep(30.0 if code == 429 else 2.0)
+            time.sleep(0.3)
     finally:
         _gamma_busy = False
 
