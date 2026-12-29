@@ -919,6 +919,7 @@ def init_db():
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_mae_pct DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_gamma INTEGER",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_gamma_dte INTEGER",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_gamma_rebuilt INTEGER",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_ref_spot DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_ref_premium DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_deadline DOUBLE PRECISION",
@@ -21433,6 +21434,9 @@ go(0)
 # RSI(14) x 20 EMA backtest page (/rsi-setup)
 import rsi_backtest
 rsi_backtest.register(sys.modules[__name__])
+
+import gamma_history
+gamma_history.register(app, globals())
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
