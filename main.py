@@ -2347,7 +2347,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15", "LV_STOP", "IB_STOP"):
+                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "RSI_MOMENTUM_STOP", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15", "LV_STOP", "IB_STOP"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -2779,7 +2779,7 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     # LOW VOLUME trades (Enter button / auto entry of the Low Volume tab) always run the LV_STOP rule: the stop is the
     # low (Buy) / high (Sell) of the low-volume candle, on the stock. It replaces the default strategy, routing, rotation
     # and Auto for this trade, so the stop is the one that was decided before entry.
-    if get_exit_strategy() in ("TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15"):
+    if get_exit_strategy() in ("TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15", "RSI_MOMENTUM_STOP"):
         # 15-minute trail chosen in Settings: it is the exit of EVERY trade, from every page. No Low Volume / 9:20 / inside-bar stop or target,
         # no routing, rotation or Auto pick.
         entry_strategy = get_exit_strategy()
@@ -9252,6 +9252,7 @@ _FCV_STRATEGY_LABELS = {
     "TRAIL15": "18) 15-min trail (no stop)",
     "TIME15_STOP": "19) Exit after 15 min + -2% stop",
     "TIME15": "20) Exit after 15 min (no stop)",
+    "RSI_MOMENTUM_STOP": "21) RSI Momentum + -2% stop",
     "LV_STOP": "Low Volume candle stop",
     "IB_STOP": "Inside-bar candle stop",
 }
@@ -11220,7 +11221,7 @@ def _run_paper_trade_check_impl() -> dict:
             # strategy - it's a second Upstox call on top of the option's
             # own, so no reason to pay for it otherwise.
             spot_candles = None
-            if strategy in ("EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND"):
+            if strategy in ("EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "RSI_MOMENTUM_STOP"):
                 spot_key = get_instrument_key(symbol)
                 if spot_key:
                     spot_candles = get_5min_candles_with_warmup(spot_key, access_token, min_candles=(75 if strategy == "SUPERTREND" else 30))
@@ -11256,7 +11257,7 @@ def _run_paper_trade_check_impl() -> dict:
             # OPEN/CLOSED status, so live can always find it.
             rsi_momentum_triggered = False
             rsi_momentum_info: dict = {}
-            if strategy == "RSI_MOMENTUM" and spot_candles:
+            if strategy in ("RSI_MOMENTUM", "RSI_MOMENTUM_STOP") and spot_candles:
                 rsi_confirm_candles = get_rsi_confirm_candles()
                 rsi_midday_active = _is_midday_session(get_rsi_midday_start(), get_rsi_midday_end())
                 if rsi_midday_active:
@@ -11841,6 +11842,15 @@ def _run_paper_trade_check_impl() -> dict:
                             exited, exit_price = True, last_price
                             exit_reason = "5-EMA (spot) reversal after ATR phase"
 
+            elif strategy == "RSI_MOMENTUM_STOP" and last_price is not None:
+                # #21: hard -2% stop on the option first, then the same RSI momentum exit as #10.
+                if pct_change is not None and pct_change <= -2.0:
+                    exited, exit_price = True, last_price
+                    exit_reason = "Stop-loss (-2%)"
+                elif rsi_momentum_triggered:
+                    exited, exit_price = True, last_price
+                    exit_reason = "RSI momentum exit"
+
             elif strategy == "RSI_MOMENTUM" and last_price is not None:
                 # #10 (RSI Momentum Exit - Rajaram's method): runs off the
                 # UNDERLYING's RSI and EMA-of-Close, not the option
@@ -12157,7 +12167,7 @@ def _run_paper_trade_check_impl() -> dict:
             if live_last_price is not None and live_entry_ref:
                 live_pct_now = (live_last_price - live_entry_ref) / live_entry_ref * 100
                 new_live_mae_pct = live_pct_now if new_live_mae_pct is None else min(new_live_mae_pct, live_pct_now)
-            if strategy == "RSI_MOMENTUM":
+            if strategy in ("RSI_MOMENTUM", "RSI_MOMENTUM_STOP"):
                 # Pure RSI Momentum for live, by explicit user choice - no
                 # broker floor, no percentage trail. The SAME trigger
                 # computed once above (rsi_momentum_triggered) that
@@ -12166,7 +12176,7 @@ def _run_paper_trade_check_impl() -> dict:
                 if not live_exited and trade["live_status"] == "OPEN" and rsi_momentum_triggered:
                     live_exited = True
                     rsi_disp = f"{rsi_momentum_info['rsi']:.1f}" if rsi_momentum_info.get("rsi") is not None else "?"
-                    live_exit_reason_val = f"RSI momentum exit (RSI {rsi_disp} on last closed 5m candle) - no broker floor, by design"
+                    live_exit_reason_val = f"RSI momentum exit (RSI {rsi_disp} on last closed 5m candle)" + ("" if strategy == "RSI_MOMENTUM_STOP" else " - no broker floor, by design")
             elif strategy == "CAMARILLA_LADDER":
                 # Hybrid, live side. Pre-T1 (stage 0): RSI Simple Exit's
                 # bare rule (camarilla_rsi_triggered above - no EMA leg,
@@ -15150,7 +15160,7 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
                     t["atr_value"] = round(current_atr, 2)
                     t["stop_info"] = f"ATR structural stop (spot): {stop_price_spot:.2f}"
 
-        elif strategy == "RSI_MOMENTUM":
+        elif strategy in ("RSI_MOMENTUM", "RSI_MOMENTUM_STOP"):
             # Runs off the underlying, same fresh-fetch pattern as the
             # JOAT family above. Shows the live RSI/EMA reading and which
             # tuning (Deep ITM widening / mid-day tightening) is active
@@ -15506,7 +15516,7 @@ def attach_running_balance(closed_trades_desc: list[dict], starting_capital: flo
 # proxy below instead of a fabricated fixed R.
 FIXED_RISK_STRATEGIES_PAPER = frozenset({
     "HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4",
-    "ATR_TRAIL", "EMA_SPOT_TRAIL", "VOL_FADE_STOP", "TRAIL15_STOP", "TIME15_STOP",
+    "ATR_TRAIL", "EMA_SPOT_TRAIL", "VOL_FADE_STOP", "TRAIL15_STOP", "TIME15_STOP", "RSI_MOMENTUM_STOP",
 })
 PAPER_HARD_STOP_PCT = 2.0
 
@@ -19821,10 +19831,11 @@ def paper_trading_live_toggle():
     return jsonify({"status": "ok", "live_trading_enabled": enabled})
 
 
-VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15")
+VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15", "RSI_MOMENTUM_STOP")
 
 STRATEGY_DESCRIPTIONS = {
     "TRAIL15_STOP": "17) 15-min trail + -2% stop: ONE exit rule for EVERY new trade from every page (Index, Low Volume, 9:20 Setup) - it replaces the Low Volume, 9:20 and inside-bar stops and targets. The option is sold when a 15-minute candle of the STOCK closes below the previous 15-minute candle's low (Buy) / above its high (Sell); only candles that close after the trade opened count, and the close must be read again ~11 s later with the same value. A hard -2% stop on the option protects the trade throughout (paper: this app; live: the resting -2% stop order at the broker). Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
+    "RSI_MOMENTUM_STOP": "21) RSI Momentum + -2% stop: the exit of 10) with a hard -2% stop on the option (live: resting broker stop), for every new trade from every page. Test on paper first.",
     "TIME15_STOP": "19) Exit after 15 min + -2% stop: every new trade from every page is sold 15 minutes after it opened, with a -2% stop on the option in the meantime (live: resting broker stop). The end-of-day exit and volume exit (if on) still apply. Test on paper first.",
     "TIME15": "20) Exit after 15 min (no stop): every new trade from every page is sold 15 minutes after it opened, with NO price stop. Live: nothing rests at the broker, only this app closes the position. Test on paper first.",
     "TRAIL15": "18) 15-min trail (no stop): the same 15-minute trail as 17) for EVERY new trade from every page, with NO price stop of any kind - a 15-minute candle can close far beyond the previous one, so a loss can be much larger than -2%. Live: no broker stop is placed, nothing rests at the broker, only this app closes the position. Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
