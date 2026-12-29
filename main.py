@@ -917,6 +917,8 @@ def init_db():
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_exit_rsi DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS mae_pct DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS live_mae_pct DOUBLE PRECISION",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_gamma INTEGER",
+            "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS entry_gamma_dte INTEGER",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_ref_spot DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_ref_premium DOUBLE PRECISION",
             "ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS gate_deadline DOUBLE PRECISION",
@@ -1728,11 +1730,13 @@ ENTRY_RULE_DEFAULT = {
     "brk3": {"on": False, "min": 3.0},                # priority 1: the alert's daily breakout level is exactly 52 week high (min is fixed, not a setting)
     "brk2": {"on": False, "min": 2.0},                # priority 2: exactly 1 month
     "brk1": {"on": False, "min": 1.0},                # priority 3: exactly 1 week
+    "gamma": {"on": False, "min": 75.0},              # gamma setup score >= x (only when expiry is close enough to reach x)
     "if_missing": "skip",                             # "skip" or "allow" when a reading is not available yet
 }
 _ENTRY_RULE_LIMITS = {"ratio": (0.0, 100.0), "share": (0.0, 100.0), "pressure": (0.0, 100.0),
                       "sector25": (0.0, 20.0), "oi": (0.0, 20.0), "opt_volume": (0.0, 100000.0), "opt_active": (0.0, 10.0),
-                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk3": (3.0, 3.0), "brk2": (2.0, 2.0), "brk1": (1.0, 1.0)}
+                      "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk3": (3.0, 3.0), "brk2": (2.0, 2.0), "brk1": (1.0, 1.0),
+                      "gamma": (0.0, 100.0)}
 _entry_rule_log: list = []
 
 
@@ -1873,6 +1877,26 @@ def _entry_option_liquidity(symbol: str, category: str, price_val, token: str):
     return lots, active, option.get("label") or option.get("trading_symbol") or "", None
 
 
+def _entry_gamma(symbol: str, category: str, token: str) -> tuple[dict | None, int | None, str | None]:
+    """(score dict, days to expiry, error). Uses the chip's cache when fresh, otherwise reads the chain now."""
+    sym = (symbol or "").strip().upper()
+    today = _ist_today_str()
+    try:
+        rec = _gamma_cache.get(sym)
+        if not rec or rec["date"] != today or time.monotonic() - rec["at"] >= GAMMA_TTL_SECONDS:
+            rec = _gamma_fetch(sym, token, today)
+            _gamma_cache[sym] = rec
+    except Exception as e:
+        return None, None, f"gamma score not available ({type(e).__name__})"
+    dte = rec.get("dte")
+    if dte is None:
+        return None, None, "gamma score not available (no expiry found)"
+    if dte > GAMMA_MAX_DTE:
+        return None, dte, None
+    out = _gamma_score(rec.get("chain"), dte, category)
+    return out, dte, None if out else "gamma score not available (no gamma in option chain)"
+
+
 def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: str, token: str | None,
                         price_val=None) -> tuple[bool, str, dict | None]:
     """(allowed, reason, detail). detail is saved on the trade (None when the rule is off). Evaluates every ON condition; a failed condition blocks the trade, a reading that is not
@@ -1962,6 +1986,18 @@ def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: 
             ok = lvl in allowed
             names = " / ".join(BRK_LEVEL_NAMES[n] for n in allowed)
             (passed if ok else failed).append(f"daily breakout: {txt} - " + ("is one of" if ok else "is not one of") + f" the ticked levels ({names})")
+    if cfg["gamma"]["on"]:
+        g, dte, err = _entry_gamma(sym, category, token) if token else (None, None, "no Upstox token")
+        need = cfg["gamma"]["min"]
+        # the score is capped at 100 x the days-to-expiry gate: when the cap is below the threshold, no stock could
+        # ever pass, so the condition does not apply that day (instead of silently blocking every trade)
+        if dte is not None and 100 * GAMMA_DTE_GATE.get(dte, 0.0) < need:
+            passed.append(f"gamma >= {need:g} not applied ({dte} days to expiry)")
+        elif err:
+            missing.append(err)
+        else:
+            ok = g["score"] >= need
+            (passed if ok else failed).append(f"gamma {g['score']} " + ("meets" if ok else "is below") + f" {need:g}")
     liq_pair = None
     if cfg["opt_volume"]["on"] or cfg["opt_active"]["on"]:
         lots, active, _lbl, err = (_entry_option_liquidity(sym, category, price_val, token) if token
@@ -8931,6 +8967,15 @@ def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: 
         access_token = get_setting("upstox_access_token")
         if not access_token:
             return
+        try:
+            g, _dte, _err = _entry_gamma(symbol, category, access_token)
+            if g:
+                with get_db() as conn:
+                    conn.execute("UPDATE paper_trades SET entry_gamma = ?, entry_gamma_dte = ? WHERE id = ?",
+                                 (g["score"], g["dte"], trade_id))
+                    conn.commit()
+        except Exception as e:
+            print(f"[gamma] could not save on trade {trade_id}: {type(e).__name__}", flush=True)
         entry_ist = datetime.fromisoformat(entry_iso_utc) + IST_OFFSET
         reading = _build_volume_reading((symbol or "").strip().upper(), access_token, as_of_ist=entry_ist)
         if reading.get("status") != "ok":
@@ -9643,6 +9688,7 @@ def _entry_bar_state() -> dict:
         rec("brk3", "P1: 52W High Breakout", "Priority 1. Alert price is above the previous 52-week high (Sell: below the 52-week low). Several breakout levels can be ticked; an alert needs one of them."),
         rec("brk2", "P2: 1M Breakout", "Priority 2. Strongest level is the 1-month breakout: above the previous 21-session high but not the 52-week high (Sell: breakdown)."),
         rec("brk1", "P3: 1W Breakout", "Priority 3. Strongest level is the 1-week breakout: above the previous 5-session high but not the 1-month high (Sell: breakdown)."),
+        rec("gamma", f"\u03b3 \u2265 {cfg['gamma']['min']:g} (near expiry)", "Gamma setup score. Applies only when expiry is close enough for a stock to reach this score (75+ = expiry day only)."),
         rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
         rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),
     ]
