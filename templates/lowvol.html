@@ -903,19 +903,19 @@
     }
     // Gamma setup (display only): how loaded the nearest expiry looks, shown only within ~2 days of that stock's expiry.
     function gammaSpanHtml(a) {
-      const g = a && a.gamma;
+      const g = a && a.gamma_all;
       if (!g || typeof g.score !== "number") return "";
-      const cls = g.score >= 60 ? "strong" : g.score >= 35 ? "moderate" : "weak";
+      const cls = g.score >= 75 ? "strong" : g.score >= 45 ? "moderate" : "weak";
       const tip = "Gamma setup " + g.score + "/100 (expiry " + g.expiry + ", " + g.dte + " day" + (g.dte === 1 ? "" : "s") + " away). " +
         (g.gamma_1pct != null ? "ATM delta moves about " + g.gamma_1pct + " for a 1% stock move. " : "") +
         (g.wall_strike != null ? "Biggest " + g.wall_side + " OI wall " + g.wall_strike + " (" + g.wall_dist_pct + "% from price, " + g.wall_share_pct + "% of that side's OI). " : "") +
         (g.pcr != null ? "PCR " + g.pcr + ". " : "") +
         "Not a direction signal: it says how explosive a move could be, not which way. Default weights, untested on NSE stock options.";
-      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">&gamma; ${g.score}</span>`;
+      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">&gamma; ${g.score} &middot; ${g.dte}d${a.gamma ? " (expiry-adjusted " + a.gamma.score + ")" : ""}</span>`;
     }
     function dayVolLineHtml(a) {
       const d = a && a.day_vol;
-      if (!d) return "";
+      if (!d) { const gx = gammaSpanHtml(a); return gx ? `<div class="row-vol">${gx}</div>` : ""; }
       const cls = d.x_daily >= 1 ? "strong" : d.x_daily >= 0.5 ? "moderate" : "weak";
       const tip = "Today's volume so far (" + dvFmt(d.today) + ", through " + d.through + ") vs the average FULL-DAY volume of the last 10 sessions (" + dvFmt(d.avg_daily) + ")." +
         (d.x_same !== null && d.x_same !== undefined ? " Against the same time of day it is " + d.x_same + "x." : "");
@@ -929,7 +929,7 @@
       else if (SORT_MODE === "flow") arr.sort((x, y) => { const kx = flowKey(x), ky = flowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "stockflow") arr.sort((x, y) => { const kx = stockFlowKey(x), ky = stockFlowKey(y); return (ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx); });
       else if (SORT_MODE === "ema5" || SORT_MODE === "ema5x") { const kf = SORT_MODE === "ema5" ? emaKey : emaKeyAgainst; arr.sort((x, y) => { const kx = kf(x), ky = kf(y); return (ky === null ? -1 : ky) - (kx === null ? -1 : kx); }); }
-      else if (SORT_MODE === "gamma") arr.sort((x, y) => (y.gamma ? y.gamma.score : -1) - (x.gamma ? x.gamma.score : -1));
+      else if (SORT_MODE === "gamma") arr.sort((x, y) => (y.gamma_all ? y.gamma_all.score : -1) - (x.gamma_all ? x.gamma_all.score : -1));
       else if (BRK_KEYS[SORT_MODE]) { const kf = BRK_KEYS[SORT_MODE]; arr.sort((x, y) => { const kx = kf(x), ky = kf(y); return (ky === null ? -1 : ky) - (kx === null ? -1 : kx); }); }
       else if (SORT_MODE === "dayvol") arr.sort((x, y) => ((y.day_vol && y.day_vol.x_daily) || -1) - ((x.day_vol && x.day_vol.x_daily) || -1));
       return arr;   // "status": the server already ordered them
