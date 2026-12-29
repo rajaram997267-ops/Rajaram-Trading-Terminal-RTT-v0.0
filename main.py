@@ -5411,8 +5411,8 @@ def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> di
     expiry, dte = _gamma_nearest_expiry(symbol, today)
     rec = {"date": today, "at": time.monotonic(), "dte": dte, "expiry": expiry, "chain": None}
     key = get_instrument_key(symbol)
-    if not key or expiry is None or (dte > GAMMA_MAX_DTE and not force):
-        return rec                                      # too far from expiry: no API call at all
+    if not key or expiry is None:
+        return rec
     url = "https://api.upstox.com/v2/option/chain?" + urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
     req = urllib.request.Request(url, headers={
         "Authorization": f"Bearer {_mkt_token(token)}", "Accept": "application/json", "User-Agent": BROWSER_USER_AGENT})
@@ -5420,6 +5420,60 @@ def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> di
         data = json.loads(resp.read().decode()).get("data") or []
     rec["chain"] = _gamma_chain_summary(data)
     return rec
+
+
+_GAMMA_DDL = ("CREATE TABLE IF NOT EXISTS gamma_daily (date TEXT, symbol TEXT, dte INTEGER, buy_first INTEGER, "
+              "sell_first INTEGER, buy_last INTEGER, sell_last INTEGER, first_at TEXT, PRIMARY KEY (date, symbol))")
+
+
+def _gamma_log(symbol: str, rec: dict, today: str) -> None:
+    """Keeps the day's first and latest unreduced scores, so past days can be studied."""
+    now = datetime.utcnow() + IST_OFFSET
+    if now.weekday() >= 5 or not "09:20" <= now.strftime("%H:%M") <= "15:30":
+        return
+    b, s = (_gamma_score(rec.get("chain"), 0, c) for c in ("Buy", "Sell"))
+    if not b or not s:
+        return
+    try:
+        with get_db() as conn:
+            conn.execute(_GAMMA_DDL)
+            conn.execute("INSERT INTO gamma_daily VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (date, symbol) DO UPDATE SET "
+                         "buy_last = excluded.buy_last, sell_last = excluded.sell_last",
+                         (today, symbol, rec["dte"], b["score"], s["score"], b["score"], s["score"], now.strftime("%H:%M")))
+            conn.commit()
+    except Exception as e:
+        print(f"[gamma] log {symbol}: {type(e).__name__}", flush=True)
+
+
+def _gamma_day(date_str: str) -> dict:
+    try:
+        with get_db() as conn:
+            conn.execute(_GAMMA_DDL)
+            return {r["symbol"]: dict(r) for r in conn.execute("SELECT * FROM gamma_daily WHERE date = ?", (date_str,)).fetchall()}
+    except Exception:
+        return {}
+
+
+def _gamma_capture_loop() -> None:
+    """Every 30 minutes in market hours, scores every F&O stock even when no page is open."""
+    global _gamma_busy
+    while True:
+        try:
+            now = datetime.utcnow() + IST_OFFSET
+            token = get_setting("upstox_access_token")
+            if token and now.weekday() < 5 and "09:20" <= now.strftime("%H:%M") <= "15:30":
+                if not _option_chain_cache:
+                    _load_instrument_master()
+                with _gamma_lock:
+                    _gamma_pending.update(sym for sym, _k in _fno_universe())
+                    start = not _gamma_busy
+                    _gamma_busy = True
+                if start:
+                    threading.Thread(target=_gamma_worker, args=(token, _ist_today_str()), daemon=True).start()
+        except Exception as e:
+            print(f"[gamma] capture: {type(e).__name__}: {e}", flush=True)
+        in_hours = "09:20" <= (datetime.utcnow() + IST_OFFSET).strftime("%H:%M") <= "15:30"
+        time.sleep(1800 if in_hours else 120)
 
 
 def _gamma_worker(token: str, today: str) -> None:
@@ -5432,6 +5486,7 @@ def _gamma_worker(token: str, today: str) -> None:
                 sym = _gamma_pending.pop()
             try:
                 _gamma_cache[sym] = _gamma_fetch(sym, token, today)
+                _gamma_log(sym, _gamma_cache[sym], today)
             except urllib.error.HTTPError as e:
                 if e.code == 429:
                     time.sleep(2.0)
@@ -5447,7 +5502,7 @@ def _gamma_for(symbol: str, category: str, token: str, today: str) -> dict | Non
     sym = (symbol or "").strip().upper()
     hit = _gamma_cache.get(sym)
     far = hit and hit["date"] == today and hit.get("dte") is not None and hit["dte"] > GAMMA_MAX_DTE
-    ttl = 1800 if far else GAMMA_TTL_SECONDS
+    ttl = 900 if far else GAMMA_TTL_SECONDS
     fresh = hit and hit["date"] == today and time.monotonic() - hit["at"] < ttl
     if not fresh and token:
         with _gamma_lock:
@@ -5455,9 +5510,11 @@ def _gamma_for(symbol: str, category: str, token: str, today: str) -> dict | Non
             if not _gamma_busy:
                 _gamma_busy = True
                 threading.Thread(target=_gamma_worker, args=(token, today), daemon=True).start()
-    if not hit or hit["date"] != today or hit.get("dte") is None or hit["dte"] > GAMMA_MAX_DTE:
+    if not hit or hit["date"] != today or hit.get("dte") is None:
         return None
-    out = _gamma_score(hit.get("chain"), hit["dte"], category)
+    out = _gamma_score(hit.get("chain"), 0, category)          # 0 = no days-to-expiry reduction
+    if out:
+        out["dte"] = hit["dte"]
     if out:
         out["expiry"] = hit["expiry"]
     return out
@@ -5471,7 +5528,11 @@ def _attach_gamma(items: list, token: str) -> None:
             if a.get("category") in ("Buy", "Sell") and a.get("symbol"):
                 g = _gamma_for(a["symbol"], a["category"], token, today)
                 if g:
-                    a["gamma"] = g
+                    a["gamma_all"] = g
+                    hit = _gamma_cache.get(a["symbol"].strip().upper())
+                    shown = _gamma_score(hit.get("chain"), hit["dte"], a["category"]) if g["dte"] <= GAMMA_MAX_DTE else None
+                    if shown:
+                        a["gamma"] = {**shown, "expiry": g["expiry"]}
     except Exception as e:
         print(f"[gamma] attach failed: {type(e).__name__}: {e}", flush=True)
 
@@ -16485,9 +16546,15 @@ def api_first_candle_board():
         sec25 = _sector_0925_for_dates([date_str], token).get(date_str) or {}
     except Exception:
         sec25 = {}
+    gday = _gamma_day(date_str)
     for r in rows:
         d = decisions.get(r["symbol"])
         r["decision"] = d["decision"] if d else None
+        gm = gday.get(r["symbol"])
+        side = "buy" if r.get("category") == "Buy" else "sell"
+        r["gamma_first"] = gm[side + "_first"] if gm else None
+        r["gamma_last"] = gm[side + "_last"] if gm else None
+        r["gamma_dte"] = gm["dte"] if gm else None
         r["decision_reason"] = d["reason"] if d else None
         r["alert_names"] = (st.get("names") or {}).get(r["symbol"], [])
         _p = (st.get("prices") or {}).get(r["symbol"])
@@ -21434,6 +21501,8 @@ go(0)
 # RSI(14) x 20 EMA backtest page (/rsi-setup)
 import rsi_backtest
 rsi_backtest.register(sys.modules[__name__])
+
+threading.Thread(target=_gamma_capture_loop, daemon=True).start()
 
 import gamma_history
 gamma_history.register(app, globals())
