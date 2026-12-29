@@ -2,13 +2,14 @@
 Upstox stores no historical greeks, so gamma is derived with Black-Scholes from the ATM option price, and the
 OI walls come from each strike's 1-minute candles (expired-instruments API, needs Upstox Plus). The same
 _gamma_chain_summary / _gamma_score as the live chip then produce the score. Read-only except entry_gamma*."""
-import json, math, threading, time, urllib.parse, urllib.request
+import json, math, threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta
 from flask import jsonify
 
 API = "https://api.upstox.com"
+PACE = 1.0            # seconds between Upstox calls
 RATE = 0.065          # risk-free rate used in Black-Scholes
-job = {"state": "idle", "total": 0, "checked": 0, "filled": 0, "far": 0, "failed": 0, "error": None}
+job = {"state": "idle", "total": 0, "checked": 0, "filled": 0, "failed": 0, "error": None}
 _cache: dict = {}
 
 
@@ -34,14 +35,25 @@ def bs_gamma(price, s, k, t, call):
 
 def register(app, g):
     def get(path):
+        if path in _cache:
+            return _cache[path]
         token = g["_mkt_token"](g["get_setting"]("upstox_access_token"))
-        if path not in _cache:
-            req = urllib.request.Request(API + path, headers={
-                "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": g["BROWSER_USER_AGENT"]})
-            time.sleep(0.15)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                _cache[path] = json.loads(r.read().decode()).get("data") or []
-        return _cache[path]
+        req = urllib.request.Request(API + path, headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": g["BROWSER_USER_AGENT"]})
+        for attempt in range(4):
+            time.sleep(PACE)          # stays under Upstox's 2000 calls per 30 minutes, shared with the live app
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    _cache[path] = json.loads(r.read().decode()).get("data") or []
+                return _cache[path]
+            except urllib.error.HTTPError as e:
+                if e.code != 429 or attempt == 3:
+                    raise
+                time.sleep(90)
+
+    def market_open():
+        now = datetime.utcnow() + g["IST_OFFSET"]
+        return now.weekday() < 5 and "09:00" <= now.strftime("%H:%M") < "15:40"
 
     def last_before(path, when):
         """Last 1-minute candle that had CLOSED by `when` (IST)."""
@@ -50,7 +62,7 @@ def register(app, g):
         return max(done, key=lambda c: c[0]) if done else None
 
     def score(symbol, category, when):
-        """(score, dte) or (None, None) when the trade was more than GAMMA_MAX_DTE days from expiry."""
+        """(score WITHOUT the day multiplier, score as the app shows it or None, days to expiry, move30, move60)."""
         key = g["get_instrument_key"](symbol)
         u = urllib.parse.quote(key, safe="")
         day = when.strftime("%Y-%m-%d")
@@ -58,11 +70,18 @@ def register(app, g):
         if not later:
             raise ValueError("expiry not yet in expired data")
         dte = (datetime.strptime(later[0], "%Y-%m-%d") - datetime.strptime(day, "%Y-%m-%d")).days
-        if dte > g["GAMMA_MAX_DTE"]:
-            return None, None
-        spot = last_before(f"/v3/historical-candle/{u}/minutes/1/{day}/{day}", when)[4]
+        stock = f"/v3/historical-candle/{u}/minutes/1/{day}/{day}"
+        spot = last_before(stock, when)[4]
+        moves = []
+        for mins in (30, 60):              # best move of the STOCK in the trade's direction after entry
+            win = [c for c in get(stock)["candles"]
+                   if when <= datetime.fromisoformat(c[0]).replace(tzinfo=None) < when + timedelta(minutes=mins)]
+            best = (max(c[2] for c in win) - spot if category == "Buy" else spot - min(c[3] for c in win)) if win else None
+            moves.append(None if best is None else round(max(best, 0) / spot * 100, 3))
         chain: dict = {}
         for c in get(f"/v2/expired-instruments/option/contract?instrument_key={u}&expiry_date={later[0]}"):
+            if abs(float(c["strike_price"]) / spot - 1) > 0.15:
+                continue                   # far strikes are skipped to save calls
             ek = urllib.parse.quote(c["instrument_key"], safe="")
             bar = last_before(f"/v2/expired-instruments/historical-candle/{ek}/1minute/{day}/{day}", when)
             if not bar:
@@ -80,32 +99,46 @@ def register(app, g):
             leg = chain[k].get(side)
             if leg:
                 leg["option_greeks"]["gamma"] = bs_gamma(leg["close"], spot, k, t, call)
-        out = g["_gamma_score"](g["_gamma_chain_summary"](list(chain.values())), dte, category)
-        if not out:
+        summary = g["_gamma_chain_summary"](list(chain.values()))
+        raw = g["_gamma_score"](summary, 0, category)          # day 0 multiplier is 1.0 = the unreduced score
+        if not raw:
             raise ValueError("score not computable")
-        return out["score"], dte
+        shown = g["_gamma_score"](summary, dte, category)
+        return raw["score"], shown["score"] if shown else None, dte, moves[0], moves[1]
+
+    def table():
+        with g["get_db"]() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
+                         "dte INTEGER, move30 DOUBLE PRECISION, move60 DOUBLE PRECISION)")
+            conn.commit()
 
     def worker():
         try:
+            table()
             if not g["_option_chain_cache"]:
                 g["_load_instrument_master"]()
             with g["get_db"]() as conn:
                 trades = [dict(r) for r in conn.execute(
-                    "SELECT id, symbol, direction, entry_time FROM paper_trades "
-                    "WHERE entry_gamma IS NULL AND direction IN ('Buy','Sell') ORDER BY id DESC").fetchall()]
+                    "SELECT id, symbol, direction, entry_time FROM paper_trades WHERE direction IN ('Buy','Sell') "
+                    "AND id NOT IN (SELECT trade_id FROM gamma_study) ORDER BY id DESC").fetchall()]
             job["total"] = len(trades)
             for tr in trades:
+                while market_open():
+                    job["error"] = "paused during market hours, continues after 15:40"
+                    time.sleep(300)
                 try:
                     when = datetime.fromisoformat(tr["entry_time"]) + g["IST_OFFSET"]
-                    sc, dte = score(tr["symbol"], tr["direction"], when)
-                    if sc is None:
-                        job["far"] += 1
-                    else:
-                        with g["get_db"]() as conn:
+                    raw, shown, dte, m30, m60 = score(tr["symbol"], tr["direction"], when)
+                    with g["get_db"]() as conn:
+                        conn.execute("INSERT INTO gamma_study (trade_id, raw, dte, move30, move60) VALUES (?,?,?,?,?) "
+                                     "ON CONFLICT (trade_id) DO NOTHING", (tr["id"], raw, dte, m30, m60))
+                        if shown is not None and dte <= g["GAMMA_MAX_DTE"]:
                             conn.execute("UPDATE paper_trades SET entry_gamma = ?, entry_gamma_dte = ?, "
-                                         "entry_gamma_rebuilt = 1 WHERE id = ?", (sc, dte, tr["id"]))
-                            conn.commit()
-                        job["filled"] += 1
+                                         "entry_gamma_rebuilt = 1 WHERE id = ? AND entry_gamma IS NULL",
+                                         (shown, dte, tr["id"]))
+                        conn.commit()
+                    job["filled"] += 1
+                    job["error"] = None
                 except urllib.error.HTTPError as e:
                     job["failed"] += 1
                     job["error"] = f"Upstox HTTP {e.code} (expired data needs Upstox Plus)"
@@ -115,6 +148,8 @@ def register(app, g):
                     job["failed"] += 1
                     job["error"] = f"{tr['symbol']}: {type(e).__name__}: {e}"[:160]
                 job["checked"] += 1
+                for p in [p for p in _cache if "candle" in p]:      # keep memory small on the server
+                    del _cache[p]
         except Exception as e:
             job["error"] = f"{type(e).__name__}: {e}"[:160]
         finally:
@@ -123,27 +158,32 @@ def register(app, g):
 
     def start():
         if job["state"] != "running":
-            job.update(state="running", total=0, checked=0, filled=0, far=0, failed=0, error=None)
+            job.update(state="running", total=0, checked=0, filled=0, failed=0, error=None)
             threading.Thread(target=worker, daemon=True).start()
         return jsonify(job)
 
     def effect():
+        table()
         with g["get_db"]() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT pnl, pnl_pct, entry_gamma, entry_gamma_dte, entry_gamma_rebuilt FROM paper_trades "
-                "WHERE status = 'CLOSED' AND pnl IS NOT NULL").fetchall()]
-        def stats(name, rs):
-            n = len(rs)
-            return {"name": name, "trades": n, "rebuilt": sum(1 for r in rs if r["entry_gamma_rebuilt"]),
-                    "win": round(100 * sum(1 for r in rs if r["pnl"] > 0) / n, 1) if n else None,
-                    "avg": round(sum(r["pnl_pct"] or 0 for r in rs) / n, 2) if n else None,
-                    "pnl": round(sum(r["pnl"] for r in rs))}
-        d0 = [r for r in rows if r["entry_gamma"] is not None and r["entry_gamma_dte"] == 0]
-        return jsonify({"job": job, "rows": [
-            stats("Expiry day: γ 75 and above", [r for r in d0 if r["entry_gamma"] >= 75]),
-            stats("Expiry day: γ below 75", [r for r in d0 if r["entry_gamma"] < 75]),
-            stats("1-2 days before expiry", [r for r in rows if r["entry_gamma"] is not None and r["entry_gamma_dte"] > 0]),
-            stats("No γ (far from expiry or not rebuilt)", [r for r in rows if r["entry_gamma"] is None])]})
+                "SELECT t.pnl, t.pnl_pct, t.entry_time, s.raw, s.dte, s.move30, s.move60 FROM gamma_study s "
+                "JOIN paper_trades t ON t.id = s.trade_id WHERE t.status = 'CLOSED' AND t.pnl IS NOT NULL "
+                "ORDER BY t.entry_time").fetchall()]
+        split = rows[len(rows) // 2]["entry_time"][:10] if rows else ""
+        def avg(rs, k):
+            v = [r[k] for r in rs if r[k] is not None]
+            return round(sum(v) / len(v), 2) if v else None
+        out = []
+        for group, inday in (("All days", lambda d: True), ("Expiry day", lambda d: d == 0),
+                             ("1-2 days before", lambda d: 1 <= d <= 2), ("3+ days before", lambda d: d > 2)):
+            for band, lo, hi in (("below 30", 0, 30), ("30-44", 30, 45), ("45-59", 45, 60), ("60-74", 60, 75), ("75+", 75, 101)):
+                rs = [r for r in rows if inday(r["dte"]) and lo <= r["raw"] < hi]
+                out.append({"group": group, "band": band, "trades": len(rs),
+                            "win": round(100 * sum(r["pnl"] > 0 for r in rs) / len(rs), 1) if rs else None,
+                            "avg": avg(rs, "pnl_pct"), "m30": avg(rs, "move30"), "m60": avg(rs, "move60"),
+                            "older": avg([r for r in rs if r["entry_time"][:10] < split], "pnl_pct"),
+                            "newer": avg([r for r in rs if r["entry_time"][:10] >= split], "pnl_pct")})
+        return jsonify({"job": job, "rows": out, "split": split})
 
     app.add_url_rule("/api/gamma-effect", "gamma_effect", effect)
     app.add_url_rule("/api/gamma-effect/rebuild", "gamma_rebuild", start, methods=["POST"])
