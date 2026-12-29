@@ -241,7 +241,7 @@ def replay(sym, key, token, d, side, t, price, days, order, kind="EMA"):
 
 
 EXTRA = {"x_rsi": "RSI cross-back over its 20 average", "x_atr2": "ATR trail 2 x ATR14 (15-min close)",
-         "x_atr3": "ATR trail 3 x ATR14 (15-min close)", "x_t15": "Exit at 1st 15-min candle close", "x_t30": "Exit at 2nd 15-min candle close (30 min)", "x_t60": "Time exit 60 min",
+         "x_atr3": "ATR trail 3 x ATR14 (15-min close)",  "x_t60": "Time exit 60 min",
          "x_t120": "Time exit 120 min", "x_sl": "Stock stop 0.5% / target 1%"}
 
 
@@ -255,7 +255,7 @@ def extra_exits(d, side, t, price, days, order, px, kind):
         return {}
     pct = lambda x: round((x - price) / price * 100, 4)
     eod, sign = pct(after[-1][4]), 1 if side == "Buy" else -1
-    out = {f"x_t{n}": pct(([c for c in after if mins(c) < t + n] or after)[-1][4]) for n in (15, 30, 60, 120)}
+    out = {f"x_t{n}": pct(([c for c in after if mins(c) < t + n] or after)[-1][4]) for n in (60, 120)}
     out["x_sl"] = eod
     stop, target = price * 0.995, price * 1.01
     for c in after:                       # stop is checked first when one candle touches both

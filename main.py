@@ -1039,6 +1039,13 @@ def get_live_trading_enabled() -> bool:
     return get_setting("live_trading_enabled", "false") == "true"
 
 
+def _time15_exit_reason(entry_time: str) -> str | None:
+    """Strategies 19 / 20: sell 15 minutes after the trade opened (entry_time is stored in UTC)."""
+    if datetime.utcnow() - datetime.fromisoformat(entry_time) >= timedelta(minutes=15):
+        return "15-minute time exit"
+    return None
+
+
 def get_exit_strategy() -> str:
     """Which exit strategy new trades use. Defaults to TRAIL_FROM_2 (hard
     -2% stop-loss, full quantity trails from +2% in 0.2% steps) since
@@ -2340,7 +2347,7 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                         live_quantity = lots * lot_size
                         label = f"{symbol} {option['strike']:g} {opt_type} exp {option['expiry']}"
 
-                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "LV_STOP", "IB_STOP"):
+                        if get_live_entry_mode() == "GTT" and get_live_broker_stop_enabled() and entry_strategy not in ("RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15", "LV_STOP", "IB_STOP"):
                             # GTT mode: entry AND trailing stop-loss are
                             # ONE combined order - Upstox's engine
                             # places the entry when the ENTRY leg fires
@@ -2510,9 +2517,9 @@ def _execute_live_entry(trade_id: int, symbol: str, category: str, price_val: fl
                                         "(low-volume or inside-bar) low (Buy) / high (Sell) on the stock; this app sells at market when a candle CLOSES beyond it (15-min low volume, 5-min inside bar). "
                                         "No safety net if this app goes down."
                                     )
-                                elif entry_strategy == "TRAIL15":
+                                elif entry_strategy in ("TRAIL15", "TIME15"):
                                     sl_note = (
-                                        "15-min trail (no stop): no broker-side stop placed by design - only the stock's 15-minute trail "
+                                        "15-min rule (no stop): no broker-side stop placed by design - only the strategy's own 15-minute exit "
                                         "(or the end-of-day exit) closes this position. No safety net if this app goes down."
                                     )
                                 elif entry_strategy == "VOL_FADE":
@@ -2772,7 +2779,7 @@ def open_trade_for_symbol(symbol: str, category: str, price_val: float, alert_na
     # LOW VOLUME trades (Enter button / auto entry of the Low Volume tab) always run the LV_STOP rule: the stop is the
     # low (Buy) / high (Sell) of the low-volume candle, on the stock. It replaces the default strategy, routing, rotation
     # and Auto for this trade, so the stop is the one that was decided before entry.
-    if get_exit_strategy() in ("TRAIL15_STOP", "TRAIL15"):
+    if get_exit_strategy() in ("TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15"):
         # 15-minute trail chosen in Settings: it is the exit of EVERY trade, from every page. No Low Volume / 9:20 / inside-bar stop or target,
         # no routing, rotation or Auto pick.
         entry_strategy = get_exit_strategy()
@@ -9243,6 +9250,8 @@ _FCV_STRATEGY_LABELS = {
     "VOL_FADE": "16) Volume leaves Strong (no stop)",
     "TRAIL15_STOP": "17) 15-min trail + -2% stop",
     "TRAIL15": "18) 15-min trail (no stop)",
+    "TIME15_STOP": "19) Exit after 15 min + -2% stop",
+    "TIME15": "20) Exit after 15 min (no stop)",
     "LV_STOP": "Low Volume candle stop",
     "IB_STOP": "Inside-bar candle stop",
 }
@@ -11175,6 +11184,8 @@ def _run_paper_trade_check_impl() -> dict:
                     trail15_exit_reason = _trail15_exit_reason(symbol, trade["direction"], trade["entry_time"], access_token)
             except Exception:
                 trail15_exit_reason = None
+            if trail15_exit_reason is None and strategy in ("TIME15_STOP", "TIME15"):
+                trail15_exit_reason = _time15_exit_reason(trade["entry_time"])   # same close path, paper and live
 
             # LV_STOP (Low Volume trades): the stop is a price on the STOCK, the low of the low-volume candle (Buy) / its
             # high (Sell), fixed at entry; it triggers when a 5-min candle CLOSES beyond it. Computed once here so the
@@ -11673,10 +11684,10 @@ def _run_paper_trade_check_impl() -> dict:
                     exited, exit_price = True, last_price
                     exit_reason = "Stop-loss (-2%)"
 
-            elif strategy in ("TRAIL15_STOP", "TRAIL15"):
+            elif strategy in ("TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15"):
                 # #17 / #18: the stock's 15-minute trail (trail15_exit_reason, handled above) is the exit rule for every trade from every page.
                 # #17 adds a hard -2% stop on the option; #18 has no price stop. Explicit so it never falls into the 5-EMA fallback at the end.
-                if strategy == "TRAIL15_STOP" and pct_change is not None and pct_change <= -2.0:
+                if strategy in ("TRAIL15_STOP", "TIME15_STOP") and pct_change is not None and pct_change <= -2.0:
                     exited, exit_price = True, last_price
                     exit_reason = "Stop-loss (-2%)"
 
@@ -12051,7 +12062,7 @@ def _run_paper_trade_check_impl() -> dict:
                     retry_sl_trigger_price = round(retry_fill * 0.98, 1)
                     retry_sl_limit_price = round(retry_fill * 0.96, 1)
                     retry_sl_note = None
-                    if not get_live_broker_stop_enabled() or strategy in ("VOL_FADE", "TRAIL15", "LV_STOP", "IB_STOP"):
+                    if not get_live_broker_stop_enabled() or strategy in ("VOL_FADE", "TRAIL15", "TIME15", "LV_STOP", "IB_STOP"):
                         sl_result = {"ok": False, "skipped": True}
                     else:
                         sl_result = place_live_order(
@@ -12290,7 +12301,7 @@ def _run_paper_trade_check_impl() -> dict:
                 elif lv_target_reason and not live_exited and trade["live_status"] == "OPEN":
                     live_exited = True
                     live_exit_reason_val = lv_target_reason + " (live)"
-            elif strategy in ("VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15"):
+            elif strategy in ("VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15"):
                 # The volume exit (volume_exit_reason) / the 15-minute trail (trail15_exit_reason) and the end-of-day exit are handled below; no default +2% / 0.5%
                 # trail is applied on top, so live closes the same way the rule was tested. VOL_FADE_STOP's -2% floor
                 # is the real broker stop placed at entry; VOL_FADE has no stop at all.
@@ -14966,6 +14977,11 @@ def attach_stop_info(open_trades: list[dict], access_token: str | None) -> None:
             t["atr_value"] = None
             continue
 
+        if strategy in ("TIME15", "TIME15_STOP"):
+            t["stop_info"] = "Time exit 15 min after entry" + (f"; also stop -2% on the option ({entry * 0.98:.2f})" if strategy == "TIME15_STOP" else "; no price stop")
+            t["atr_value"] = None
+            continue
+
         if strategy in ("TRAIL15", "TRAIL15_STOP"):
             # display only: the level the NEXT completed 15-min candle is judged against (the exit itself is _trail15_exit_reason)
             buy = t.get("direction") == "Buy"
@@ -15490,7 +15506,7 @@ def attach_running_balance(closed_trades_desc: list[dict], starting_capital: flo
 # proxy below instead of a fabricated fixed R.
 FIXED_RISK_STRATEGIES_PAPER = frozenset({
     "HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4",
-    "ATR_TRAIL", "EMA_SPOT_TRAIL", "VOL_FADE_STOP", "TRAIL15_STOP",
+    "ATR_TRAIL", "EMA_SPOT_TRAIL", "VOL_FADE_STOP", "TRAIL15_STOP", "TIME15_STOP",
 })
 PAPER_HARD_STOP_PCT = 2.0
 
@@ -15502,7 +15518,7 @@ PAPER_HARD_STOP_PCT = 2.0
 # of that strategy's own PAPER-side logic - so the real contractual risk
 # on the live side is simpler and more uniform than the paper side.
 NO_BROKER_STOP_STRATEGIES_LIVE = frozenset({
-    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE", "TRAIL15", "LV_STOP", "IB_STOP",
+    "RSI_MOMENTUM", "CAMARILLA_LADDER", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE", "TRAIL15", "TIME15", "LV_STOP", "IB_STOP",
 })
 LIVE_HARD_STOP_PCT = 2.0
 
@@ -16480,6 +16496,7 @@ _EC_STRATS = (("RSI_SIMPLE", "RSI Simple"), ("RSI_MOMENTUM", "RSI Momentum"),
               # Added in v6: the universal 15-minute trail (Settings): exit when a 15-min candle of the stock closes below the previous
               # 15-min candle's low (Buy) / above its high (Sell), priced at the option; plus the same with the -2% stop underneath.
               ("TRAIL15", "15-min trail (all trades)"), ("TRAIL15_STOP", "15-min trail + -2% stop"),
+              ("TIME15", "Exit after 15 min"), ("TIME15_STOP", "Exit after 15 min + -2% stop"), ("TIME30", "Exit after 30 min"),
               # Added in v5: the Inside-bar and Low Volume CANDLE stops (the stop is on the STOCK: a 5-min close beyond the
               # inside bar's / low-volume candle's low (Buy) or high (Sell)), with and without a target of _EC_CANDLE_R x the
               # stock stop distance. They only exist on trades where that candle was there at entry (see _EC_PARTIAL).
@@ -16489,7 +16506,7 @@ _EC_PARTIAL = {"IB_CANDLE", "IB_CANDLE_T", "LV_CANDLE", "LV_CANDLE_T"}   # not e
 _EC_CANDLE_R = 2.0            # target of the candle-stop variants, as a multiple of the stock's stop distance
 _EC_TARGET_PCT = 3.0          # profit target on the option premium
 _EC_TARGET_MINUTES = 25       # time exit if the target has not been reached
-_EC_VERSION = "v9"   # bump when the replay gains new results, so older rows are recomputed
+_EC_VERSION = "v10"   # bump when the replay gains new results, so older rows are recomputed
 
 
 def _ec_candles_v(spot_1m: list) -> list:
@@ -16807,6 +16824,12 @@ def _ec_replay_trade(trade: dict, spot_1m: list, warm: list, opt_1m: list, param
                                f"{'low' if direction == 'Buy' else 'high'} {T15i['level']:g}; option priced at {T15:%H:%M}") if T15i
                       else hold_to_eod("15-min trail never fired between entry and the exit time - held to end of day"))
     out["TRAIL15_STOP"] = with_stop(out["TRAIL15"], T15)
+
+    for mins, key in ((15, "TIME15"), (30, "TIME30")):
+        T = min(entry_ist + timedelta(minutes=mins), eod)
+        out[key] = _ec_book(entry_price, qty, price_at(T), T, f"{mins} minutes after entry")
+        if key == "TIME15":
+            out["TIME15_STOP"] = with_stop(out[key], T)
 
     # ---- Inside-bar / Low Volume candle stops (v5) - before the FIB block, which can return early
     out.update(_ec_candle_rules(direction, entry_ist, entry_price, qty, spot_1m, opt_1m, eod))
@@ -19798,10 +19821,12 @@ def paper_trading_live_toggle():
     return jsonify({"status": "ok", "live_trading_enabled": enabled})
 
 
-VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15")
+VALID_STRATEGIES = ("HALF_HALF_HARD4", "TRAIL_FROM_2", "FULL_AT_2", "FULL_AT_4", "ATR_TRAIL", "EMA_SPOT_TRAIL", "EMA_SPOT_PURE", "JOAT_HYBRID", "JOAT_TEST_B", "JOAT_TEST_C", "RSI_MOMENTUM", "CAMARILLA_LADDER", "RSI_SIMPLE", "FIRST5MIN_FIB", "SUPERTREND", "VOL_FADE_STOP", "VOL_FADE", "TRAIL15_STOP", "TRAIL15", "TIME15_STOP", "TIME15")
 
 STRATEGY_DESCRIPTIONS = {
     "TRAIL15_STOP": "17) 15-min trail + -2% stop: ONE exit rule for EVERY new trade from every page (Index, Low Volume, 9:20 Setup) - it replaces the Low Volume, 9:20 and inside-bar stops and targets. The option is sold when a 15-minute candle of the STOCK closes below the previous 15-minute candle's low (Buy) / above its high (Sell); only candles that close after the trade opened count, and the close must be read again ~11 s later with the same value. A hard -2% stop on the option protects the trade throughout (paper: this app; live: the resting -2% stop order at the broker). Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
+    "TIME15_STOP": "19) Exit after 15 min + -2% stop: every new trade from every page is sold 15 minutes after it opened, with a -2% stop on the option in the meantime (live: resting broker stop). The end-of-day exit and volume exit (if on) still apply. Test on paper first.",
+    "TIME15": "20) Exit after 15 min (no stop): every new trade from every page is sold 15 minutes after it opened, with NO price stop. Live: nothing rests at the broker, only this app closes the position. Test on paper first.",
     "TRAIL15": "18) 15-min trail (no stop): the same 15-minute trail as 17) for EVERY new trade from every page, with NO price stop of any kind - a 15-minute candle can close far beyond the previous one, so a loss can be much larger than -2%. Live: no broker stop is placed, nothing rests at the broker, only this app closes the position. Other exits: the end-of-day exit, the Settings volume exit if on, or you closing it by hand. Test on paper first.",
     "IB_STOP": "Inside-bar trade (assigned automatically to Index page alert trades when a 5-minute inside bar sits just before the breakout candle; switch it on/off and set the target in Settings): the stop is the inside bar's low for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 5-minute candle of the stock CLOSES below it (Buy) / above it (Sell), read 20 s after the candle ends and confirmed on a second read. Target = the stop distance x the multiple in Settings (default 2, i.e. risk:reward 1:2), also on the stock. If no inside bar is found the normal exit strategy runs. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
     "LV_STOP": "Low Volume trade (assigned automatically to every trade opened from the Low Volume tab, not selectable in Settings): the stop is the low of the low-volume candle for a Buy, its high for a Sell, on the STOCK, fixed when the trade opens. The option is sold when a 15-minute candle of the stock CLOSES below it (Buy) / above it (Sell) - touching it inside a candle does not exit. The close is used only 20 s after the candle ends and must be read again 11+ s later with the same value (guards against a provisional close). In live trading nothing rests at the broker; this app sells at market. Optional target (Settings, OFF by default): a multiple of the stop distance, fixed when the trade opens; the option is sold when the stock touches it. Other exits: the Settings volume exit if on, the end-of-day exit, or you closing it by hand.",
