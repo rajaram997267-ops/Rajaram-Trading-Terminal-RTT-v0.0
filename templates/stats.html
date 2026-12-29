@@ -198,7 +198,24 @@
   </div>
 
   <div class="chart-box">
-    <h3>Shadow test: would exiting when volume turns Weak have helped?</h3>
+    <h3>Gamma setup score at entry: does 75+ do better?</h3>
+<p style="font-size:12px;opacity:.75">Closed paper trades. "Rebuilt" scores are estimated from past option candles (Upstox Plus); the rest were recorded live.</p>
+<button type="button" onclick="gammaRebuild()">Rebuild past &gamma;</button> <span id="gammaJob" style="font-size:12px"></span>
+<div style="overflow-x:auto"><table><thead><tr><th>Group</th><th>Trades</th><th>Rebuilt</th><th>Win %</th><th>Avg P&amp;L %</th><th>Total P&amp;L (Rs)</th></tr></thead><tbody id="gammaBody"></tbody></table></div>
+<script>
+async function gammaLoad() {
+  try {
+    const d = await (await fetch("/api/gamma-effect")).json(), j = d.job, v = x => x === null ? "-" : x;
+    document.getElementById("gammaBody").innerHTML = d.rows.map(r => `<tr><td>${r.name}</td><td>${r.trades}</td><td>${r.rebuilt}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${r.pnl.toLocaleString("en-IN")}</td></tr>`).join("");
+    document.getElementById("gammaJob").textContent = j.state === "idle" ? "" : `${j.state}: ${j.checked}/${j.total} checked, ${j.filled} filled, ${j.far} far from expiry, ${j.failed} failed${j.error ? " - " + j.error : ""}`;
+    if (j.state === "running") setTimeout(gammaLoad, 5000);
+  } catch (e) { document.getElementById("gammaJob").textContent = "Could not load."; }
+}
+async function gammaRebuild() { await fetch("/api/gamma-effect/rebuild", { method: "POST" }); gammaLoad(); }
+gammaLoad();
+</script>
+
+<h3>Shadow test: would exiting when volume turns Weak have helped?</h3>
     <div class="sub">Trades closed by their own exit rule and tracked from entry. Measurement only - nothing is exited by this.</div>
     <div class="table-scroll"><table class="breakdown" id="shadowTable"></table></div>
     <div class="breakdown-note" id="shadowNote"></div>
