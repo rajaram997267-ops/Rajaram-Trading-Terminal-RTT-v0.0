@@ -14,6 +14,7 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import time
+import adx
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -5315,6 +5316,10 @@ def _attach_range16(items: list, token: str) -> None:
     except Exception as e:
         print(f"[range16] attach failed: {type(e).__name__}: {e}", flush=True)
     _attach_gamma(items, token)
+    try:
+        adx.attach(items, globals())
+    except Exception as e:
+        print(f"[adx] attach failed: {type(e).__name__}: {e}", flush=True)
 
 
 # ---- "Gamma setup" chip (display only - never gates an entry or an exit) ----
@@ -5335,7 +5340,7 @@ _gamma_busy = False
 
 
 def _gamma_side(r: dict, side: str, field: str):
-    return ((r.get(side) or {}).get("option_greeks") or {}).get(field) if field == "gamma" else \
+    return ((r.get(side) or {}).get("option_greeks") or {}).get(field) if field in ("gamma", "iv") else \
         ((r.get(side) or {}).get("market_data") or {}).get(field)
 
 
@@ -5403,6 +5408,42 @@ def _gamma_nearest_expiry(symbol: str, today: str):
     return ex[0], (datetime.strptime(ex[0], "%Y-%m-%d") - datetime.strptime(today, "%Y-%m-%d")).days
 
 
+def _net_gex(data: list, spot: float, expiry: str) -> dict:
+    """Forward-test only. Net GEX in Rs crore per 1% move (calls +, puts -: an ASSUMPTION about who holds what),
+    and the flip level: the price nearest to spot where that net changes sign. OI is taken as shares."""
+    end = datetime.strptime(str(expiry)[:10], "%Y-%m-%d").replace(hour=15, minute=30)
+    t = max((end - (datetime.utcnow() + IST_OFFSET)).total_seconds(), 3600) / (365 * 86400)
+    net, legs = None, []
+    for r in data:
+        k = r.get("strike_price")
+        if not k:
+            continue
+        for side, sign in (("call_options", 1), ("put_options", -1)):
+            oi, gm, iv = (_gamma_side(r, side, f) for f in ("oi", "gamma", "iv"))
+            if oi and gm is not None:
+                net = (net or 0.0) + sign * float(gm) * float(oi) * spot * spot * 0.01 / 1e7
+            if oi and iv and float(iv) > 0:
+                legs.append((float(k), sign * float(oi), float(iv) / 100.0))    # Upstox IV is in percent
+
+    def at(s):
+        total = 0.0
+        for k, oi, v in legs:
+            sd = v * math.sqrt(t)
+            d1 = (math.log(s / k) + (0.065 + v * v / 2) * t) / sd
+            total += oi * math.exp(-d1 * d1 / 2) / (s * sd) * s * s
+        return total
+
+    flips = []
+    if legs:
+        prices = [spot * (0.85 + 0.0025 * i) for i in range(121)]
+        vals = [at(s) for s in prices]
+        for (a, va), (b, vb) in zip(zip(prices, vals), zip(prices[1:], vals[1:])):
+            if va * vb < 0:
+                flips.append(a + (b - a) * va / (va - vb))
+    return {"gex": None if net is None else round(net, 2),
+            "flip": round(min(flips, key=lambda x: abs(x - spot)), 2) if flips else None}
+
+
 def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> dict:
     if not _option_chain_cache:
         with _atm_iv_master_lock:
@@ -5419,11 +5460,34 @@ def _gamma_fetch(symbol: str, token: str, today: str, force: bool = False) -> di
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode()).get("data") or []
     rec["chain"] = _gamma_chain_summary(data)
+    if rec["chain"]:
+        try:
+            rec["chain"].update(_net_gex(data, rec["chain"]["spot"], expiry))
+        except Exception as e:                       # never let the new columns break the gamma score
+            print(f"[gex] {symbol}: {type(e).__name__}: {e}", flush=True)
     return rec
 
 
 _GAMMA_DDL = ("CREATE TABLE IF NOT EXISTS gamma_daily (date TEXT, symbol TEXT, dte INTEGER, buy_first INTEGER, "
               "sell_first INTEGER, buy_last INTEGER, sell_last INTEGER, first_at TEXT, PRIMARY KEY (date, symbol))")
+
+
+_gamma_schema_ready = False
+
+
+def _gamma_schema(conn) -> None:
+    global _gamma_schema_ready
+    if _gamma_schema_ready:
+        return
+    conn.execute(_GAMMA_DDL)
+    conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
+                 "dte INTEGER, move30 DOUBLE PRECISION, move60 DOUBLE PRECISION)")
+    for table, cols in (("gamma_daily", ("gex_first", "flip_first", "gex_last", "flip_last")),
+                        ("gamma_study", ("gex", "flip", "flip_dist"))):
+        for c in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {c} DOUBLE PRECISION")
+    conn.commit()
+    _gamma_schema_ready = True
 
 
 def _gamma_log(symbol: str, rec: dict, today: str) -> None:
@@ -5436,10 +5500,14 @@ def _gamma_log(symbol: str, rec: dict, today: str) -> None:
         return
     try:
         with get_db() as conn:
-            conn.execute(_GAMMA_DDL)
-            conn.execute("INSERT INTO gamma_daily VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (date, symbol) DO UPDATE SET "
-                         "buy_last = excluded.buy_last, sell_last = excluded.sell_last",
-                         (today, symbol, rec["dte"], b["score"], s["score"], b["score"], s["score"], now.strftime("%H:%M")))
+            _gamma_schema(conn)
+            gex, flip = rec["chain"].get("gex"), rec["chain"].get("flip")
+            conn.execute("INSERT INTO gamma_daily (date, symbol, dte, buy_first, sell_first, buy_last, sell_last, first_at, "
+                         "gex_first, flip_first, gex_last, flip_last) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                         "ON CONFLICT (date, symbol) DO UPDATE SET buy_last = excluded.buy_last, "
+                         "sell_last = excluded.sell_last, gex_last = excluded.gex_last, flip_last = excluded.flip_last",
+                         (today, symbol, rec["dte"], b["score"], s["score"], b["score"], s["score"], now.strftime("%H:%M"),
+                          gex, flip, gex, flip))
             conn.commit()
     except Exception as e:
         print(f"[gamma] log {symbol}: {type(e).__name__}", flush=True)
@@ -5448,7 +5516,7 @@ def _gamma_log(symbol: str, rec: dict, today: str) -> None:
 def _gamma_day(date_str: str) -> dict:
     try:
         with get_db() as conn:
-            conn.execute(_GAMMA_DDL)
+            _gamma_schema(conn)
             return {r["symbol"]: dict(r) for r in conn.execute("SELECT * FROM gamma_daily WHERE date = ?", (date_str,)).fetchall()}
     except Exception:
         return {}
@@ -5533,6 +5601,10 @@ def _attach_gamma(items: list, token: str) -> None:
                 g = _gamma_for(a["symbol"], a["category"], token, today)
                 if g:
                     a["gamma_all"] = g
+                    ch = (_gamma_cache.get(a["symbol"].strip().upper()) or {}).get("chain") or {}
+                    a["gex"], a["flip"] = ch.get("gex"), ch.get("flip")
+                    a["flip_dist"] = (round(abs(ch["flip"] - ch["spot"]) / ch["spot"] * 100, 2)
+                                      if ch.get("flip") and ch.get("spot") else None)
                     hit = _gamma_cache.get(a["symbol"].strip().upper())
                     shown = _gamma_score(hit.get("chain"), hit["dte"], a["category"]) if g["dte"] <= GAMMA_MAX_DTE else None
                     if shown:
@@ -9039,10 +9111,12 @@ def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: 
             raw = _gamma_score(rec.get("chain"), 0, category) if rec and rec.get("dte") is not None else None
             if raw:                                      # every day, for the Stats page bands
                 with get_db() as conn:
-                    conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
-                                 "dte INTEGER, move30 DOUBLE PRECISION, move60 DOUBLE PRECISION)")
-                    conn.execute("INSERT INTO gamma_study (trade_id, raw, dte) VALUES (?,?,?) "
-                                 "ON CONFLICT (trade_id) DO NOTHING", (trade_id, raw["score"], rec["dte"]))
+                    _gamma_schema(conn)
+                    fl, sp = rec["chain"].get("flip"), rec["chain"].get("spot")
+                    fdist = round(abs(fl - sp) / sp * 100, 2) if fl and sp else None
+                    conn.execute("INSERT INTO gamma_study (trade_id, raw, dte, gex, flip, flip_dist) VALUES (?,?,?,?,?,?) "
+                                 "ON CONFLICT (trade_id) DO NOTHING",
+                                 (trade_id, raw["score"], rec["dte"], rec["chain"].get("gex"), fl, fdist))
                     conn.commit()
             if g:
                 with get_db() as conn:
@@ -9051,6 +9125,11 @@ def _log_entry_volume(trade_id: int, symbol: str, category: str, entry_iso_utc: 
                     conn.commit()
         except Exception as e:
             print(f"[gamma] could not save on trade {trade_id}: {type(e).__name__}", flush=True)
+        try:
+            adx.record(globals(), access_token, trade_id, symbol, category,
+                       datetime.fromisoformat(entry_iso_utc) + IST_OFFSET)
+        except Exception as e:
+            print(f"[adx] could not save on trade {trade_id}: {type(e).__name__}", flush=True)
         entry_ist = datetime.fromisoformat(entry_iso_utc) + IST_OFFSET
         reading = _build_volume_reading((symbol or "").strip().upper(), access_token, as_of_ist=entry_ist)
         if reading.get("status") != "ok":
@@ -16560,14 +16639,18 @@ def api_first_candle_board():
     except Exception:
         sec25 = {}
     gday = _gamma_day(date_str)
+    aday = adx.first_readings(globals(), date_str)
     for r in rows:
         d = decisions.get(r["symbol"])
         r["decision"] = d["decision"] if d else None
         gm = gday.get(r["symbol"])
+        r["adx_first"] = aday.get(r["symbol"])
         side = "buy" if r.get("category") == "Buy" else "sell"
         r["gamma_first"] = gm[side + "_first"] if gm else None
         r["gamma_last"] = gm[side + "_last"] if gm else None
         r["gamma_dte"] = gm["dte"] if gm else None
+        for c in ("gex_first", "flip_first", "gex_last", "flip_last"):
+            r[c] = gm.get(c) if gm else None
         r["decision_reason"] = d["reason"] if d else None
         r["alert_names"] = (st.get("names") or {}).get(r["symbol"], [])
         _p = (st.get("prices") or {}).get(r["symbol"])
@@ -21519,6 +21602,7 @@ threading.Thread(target=_gamma_capture_loop, daemon=True).start()
 
 import gamma_history
 gamma_history.register(app, globals())
+adx.register(app, globals())
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")

@@ -149,8 +149,7 @@ def register(app, g):
 
     def table():
         with g["get_db"]() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS gamma_study (trade_id INTEGER PRIMARY KEY, raw INTEGER, "
-                         "dte INTEGER, move30 DOUBLE PRECISION, move60 DOUBLE PRECISION)")
+            g["_gamma_schema"](conn)
             conn.commit()
 
     def worker():
@@ -212,7 +211,7 @@ def register(app, g):
         table()
         with g["get_db"]() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT t.direction, t.pnl, t.pnl_pct, t.entry_time, s.raw, s.dte, s.move30, s.move60 FROM gamma_study s "
+                "SELECT t.direction, t.pnl, t.pnl_pct, t.entry_time, s.raw, s.dte, s.move30, s.move60, s.gex, s.flip_dist FROM gamma_study s "
                 "JOIN paper_trades t ON t.id = s.trade_id WHERE t.status = 'CLOSED' AND t.pnl IS NOT NULL "
                 "ORDER BY t.entry_time").fetchall()]
         side = request.args.get("side")
@@ -232,16 +231,26 @@ def register(app, g):
                             "avg": avg(rs, "pnl_pct"), "m30": avg(rs, "move30"), "m60": avg(rs, "move60"),
                             "older": avg([r for r in rs if r["entry_time"][:10] < split], "pnl_pct"),
                             "newer": avg([r for r in rs if r["entry_time"][:10] >= split], "pnl_pct")})
-        return jsonify({"job": job, "rows": out, "split": split})
+        gex_rows = []
+        for name, test in (("Negative net GEX", lambda r: r["gex"] is not None and r["gex"] < 0),
+                           ("Positive net GEX", lambda r: r["gex"] is not None and r["gex"] > 0),
+                           ("Within 1% of flip", lambda r: r["flip_dist"] is not None and r["flip_dist"] <= 1),
+                           ("More than 1% from flip", lambda r: r["flip_dist"] is not None and r["flip_dist"] > 1),
+                           ("All trades with a GEX reading", lambda r: r["gex"] is not None)):
+            rs = [r for r in rows if test(r)]
+            gex_rows.append({"name": name, "trades": len(rs),
+                             "win": round(100 * sum(r["pnl"] > 0 for r in rs) / len(rs), 1) if rs else None,
+                             "avg": avg(rs, "pnl_pct"), "m30": avg(rs, "move30"), "m60": avg(rs, "move60")})
+        return jsonify({"job": job, "rows": out, "split": split, "gex_rows": gex_rows})
 
     def csv_file():
         table()
         with g["get_db"]() as conn:
             rows = conn.execute(
-                "SELECT t.id, t.symbol, t.direction, t.entry_time, s.raw AS gamma, s.dte, s.move30, s.move60, "
+                "SELECT t.id, t.symbol, t.direction, t.entry_time, s.raw AS gamma, s.dte, s.move30, s.move60, s.gex, s.flip, "
                 "t.pnl, t.pnl_pct, t.status FROM gamma_study s JOIN paper_trades t ON t.id = s.trade_id "
                 "ORDER BY t.entry_time").fetchall()
-        cols = ["id", "symbol", "direction", "entry_time", "gamma", "dte", "move30", "move60", "pnl", "pnl_pct", "status"]
+        cols = ["id", "symbol", "direction", "entry_time", "gamma", "dte", "move30", "move60", "gex", "flip", "pnl", "pnl_pct", "status"]
         text = ",".join(cols) + "\n" + "".join(
             ",".join("" if r[c] is None else str(r[c]) for c in cols) + "\n" for r in rows)
         return text, 200, {"Content-Type": "text/csv",
