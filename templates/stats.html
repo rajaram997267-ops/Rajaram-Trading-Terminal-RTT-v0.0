@@ -199,9 +199,9 @@
 
   <div class="chart-box">
     <h3>Gamma score bands: all days</h3>
-<p style="font-size:12px;opacity:.75">Closed paper trades. The score here has <b>no</b> days-to-expiry reduction, saved at entry for new trades, or estimated from option candles for this series. "Best move" is the stock's move in the trade's direction after entry. A band is worth trusting only if it does well in both Older and Newer. <span id="gammaSplit"></span></p>
-<button type="button" onclick="gammaRebuild()">Rebuild past &gamma;</button> <a href="/api/gamma-effect/csv">Download CSV</a> <label style="margin:0 8px">Side <select id="gammaSide" onchange="gammaLoad()"><option value="">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select></label> <span id="gammaJob" style="font-size:12px"></span>
-<div style="overflow-x:auto"><table><thead><tr><th>Days</th><th>&gamma; band</th><th>Trades</th><th>Win %</th><th>Avg P&amp;L %</th><th>Best move 30m %</th><th>Best move 60m %</th><th>Older P&amp;L %</th><th>Newer P&amp;L %</th></tr></thead><tbody id="gammaBody"></tbody></table></div>
+<div class="sub">Closed paper trades. The score here has <b>no</b> days-to-expiry reduction, saved at entry for new trades, or estimated from option candles for this series. "Best move" is the stock's move in the trade's direction after entry. A band is worth trusting only if it does well in both Older and Newer. <span id="gammaSplit"></span></div>
+<div style="margin:10px 0; font-size:13px"><button type="button" style="background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; font-family:inherit" onclick="gammaRebuild()">Rebuild past &gamma;</button> <a href="/api/gamma-effect/csv">Download CSV</a> <label style="margin:0 8px">Side <select style="background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; font-family:inherit" id="gammaSide" onchange="gammaLoad()"><option value="">Buy + Sell</option><option value="Buy">Buy only</option><option value="Sell">Sell only</option></select></label> <span id="gammaJob" class="sub"></span></div>
+<div class="table-scroll"><table class="breakdown"><thead><tr><th>Days</th><th>&gamma; band</th><th>Trades</th><th>Win %</th><th>Avg P&amp;L %</th><th>Best move 30m %</th><th>Best move 60m %</th><th>Older P&amp;L %</th><th>Newer P&amp;L %</th></tr></thead><tbody id="gammaBody"></tbody></table></div>
 <script>
 let gammaTimer;
 async function gammaLoad() {
@@ -209,6 +209,7 @@ async function gammaLoad() {
   try {
     const d = await (await fetch("/api/gamma-effect?side=" + document.getElementById("gammaSide").value)).json(), j = d.job, v = x => x === null ? "-" : x;
     document.getElementById("gammaBody").innerHTML = d.rows.map(r => `<tr${r.trades < 30 ? ' style="opacity:.55"' : ""}><td>${r.group}</td><td>${r.band}</td><td>${r.trades}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${v(r.m30)}</td><td>${v(r.m60)}</td><td>${v(r.older)}</td><td>${v(r.newer)}</td></tr>`).join("");
+    document.getElementById("gexBody").innerHTML = d.gex_rows.map(r => `<tr${r.trades < 30 ? ' style="opacity:.55"' : ""}><td>${r.name}</td><td>${r.trades}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${v(r.m30)}</td><td>${v(r.m60)}</td></tr>`).join("");
     document.getElementById("gammaSplit").textContent = d.split ? "Newer = from " + d.split + ". Faded rows have under 30 trades." : "";
     document.getElementById("gammaJob").textContent = j.state === "idle" ? "" : `${j.state}: ${j.checked}/${j.total} checked, ${j.filled} filled, ${j.older} older series skipped, ${j.failed} failed${j.error ? " - " + j.error : ""}`;
     if (j.state === "running") gammaTimer = setTimeout(gammaLoad, 10000);
@@ -218,7 +219,40 @@ async function gammaRebuild() { await fetch("/api/gamma-effect/rebuild", { metho
 gammaLoad();
 </script>
 
-<h3>Shadow test: would exiting when volume turns Weak have helped?</h3>
+</div>
+
+  <div class="chart-box">
+    <h3>Net GEX forward test</h3>
+<div class="sub">Closed paper trades that saved a GEX reading at entry. The Side filter above applies here too. Click "Rebuild past &gamma;" after market hours to fill in the stock moves. Faded rows have under 30 trades.</div>
+<div class="table-scroll"><table class="breakdown"><thead><tr><th>Reading at entry</th><th>Trades</th><th>Win %</th><th>Avg P&amp;L %</th><th>Best move 30m %</th><th>Best move 60m %</th></tr></thead><tbody id="gexBody"></tbody></table></div>
+
+</div>
+
+  <div class="chart-box">
+    <h3>ADX at entry</h3>
+    <div class="sub">Closed paper trades, ADX(14) on 5-minute candles as it stood at entry. The Side filter above applies here too. "Best move" is the stock's move after entry. Faded rows have under 30 trades.</div>
+    <div style="margin:10px 0; font-size:13px"><button type="button" style="background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; font-family:inherit" onclick="adxRebuild()">Backtest past trades</button> <span id="adxJob" class="sub"></span></div>
+    <div class="table-scroll"><table class="breakdown"><thead><tr><th>Reading at entry</th><th>Trades</th><th>Win %</th><th>Avg P&amp;L %</th><th>Best move 30m %</th><th>Best move 60m %</th></tr></thead><tbody id="adxBody"></tbody></table></div>
+    <script>
+    let adxTimer;
+    async function adxLoad() {
+      clearTimeout(adxTimer);
+      try {
+        const side = document.getElementById("gammaSide").value;
+        const d = await (await fetch("/api/adx-effect?side=" + side)).json(), j = d.job, v = x => x === null ? "-" : x;
+        document.getElementById("adxBody").innerHTML = d.rows.map(r => `<tr${r.trades < 30 ? ' style="opacity:.55"' : ""}><td>${r.name}</td><td>${r.trades}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${v(r.m30)}</td><td>${v(r.m60)}</td></tr>`).join("");
+        document.getElementById("adxJob").textContent = j.state === "idle" ? "" : `${j.state}: ${j.checked}/${j.total} checked, ${j.failed} failed${j.error ? " - " + j.error : ""}`;
+        if (j.state === "running") adxTimer = setTimeout(adxLoad, 10000);
+      } catch (e) { document.getElementById("adxJob").textContent = "Could not load."; }
+    }
+    async function adxRebuild() { await fetch("/api/adx-effect/rebuild", { method: "POST" }); adxLoad(); }
+    document.getElementById("gammaSide").addEventListener("change", adxLoad);
+    adxLoad();
+    </script>
+  </div>
+
+  <div class="chart-box">
+    <h3>Shadow test: would exiting when volume turns Weak have helped?</h3>
     <div class="sub">Trades closed by their own exit rule and tracked from entry. Measurement only - nothing is exited by this.</div>
     <div class="table-scroll"><table class="breakdown" id="shadowTable"></table></div>
     <div class="breakdown-note" id="shadowNote"></div>

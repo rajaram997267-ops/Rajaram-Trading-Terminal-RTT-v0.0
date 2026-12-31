@@ -603,6 +603,9 @@
         <option value="ema5">Sort: Daily 5 EMA - with the trend first</option>
         <option value="ema5x">Sort: Daily 5 EMA - against the trend first</option>
         <option value="gamma">Sort: &gamma; score high first</option>
+        <option value="gexneg">Sort: negative GEX first</option>
+        <option value="flipnear">Sort: nearest to GEX flip</option>
+        <option value="adx">Sort: ADX high first</option>
         <option value="brk1">Sort: 1 Week Breakout first</option>
         <option value="brk2">Sort: 1 Month Breakout first</option>
         <option value="brk3">Sort: 52 Week High Breakout first</option>
@@ -930,6 +933,22 @@
       return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">CVD ${sg(c.pct)}%${c.div === "against" ? " &#9888;" : ""}</span>`;
     }
     // Gamma setup (display only): how loaded the nearest expiry looks, shown only within ~2 days of that stock's expiry.
+    function gexSpanHtml(a) {
+      if (!a || a.gex == null) return "";
+      const tipEnd = " Estimate from open interest (calls +, puts -), not tested on NSE stocks. Not a Buy or Sell signal.";
+      const chip = (cls, text, tip) => ` <span class="vol-badge ${cls}" style="font-size:10px;padding:1px 7px" title="${tip}${tipEnd}">${text}</span>`;
+      let out = a.gex < 0 ? chip("strong", `GEX ${a.gex} Cr &middot; may run further`, "Negative net GEX: a breakout or breakdown may run further.")
+              : a.gex > 0 ? chip("weak", `GEX +${a.gex} Cr &middot; may stall`, "Positive net GEX: the move may stall or fall back into range.") : "";
+      if (a.flip_dist != null && a.flip_dist <= 1) out += chip("moderate", `Near flip ${a.flip} (${a.flip_dist}%) &middot; whipsaw risk`, "Price is within 1% of the flip level: behaviour may change, so whipsaws are possible.");
+      return out;
+    }
+    function adxSpanHtml(a) {
+      const x = a && a.adx;
+      if (!x) return "";
+      const cls = x.v > 30 ? "strong" : x.v < 20 ? "weak" : "moderate";
+      const text = `ADX ${x.v} ${x.up ? "&#9650;" : "&#9660;"}` + (x.v > 30 ? " &middot; Strong trend" : x.v < 20 ? " &middot; No trend" : "");
+      return ` <span class="vol-badge ${cls}" style="font-size:10px;padding:1px 7px" title="ADX(14) on completed 5-min candles. It measures trend strength; the arrow shows whether +DI (up) or -DI (down) leads.">${text}</span>`;
+    }
     function gammaSpanHtml(a) {
       const g = a && a.gamma_all;
       if (!g || typeof g.score !== "number") return "";
@@ -939,15 +958,15 @@
         (g.wall_strike != null ? "Biggest " + g.wall_side + " OI wall " + g.wall_strike + " (" + g.wall_dist_pct + "% from price, " + g.wall_share_pct + "% of that side's OI). " : "") +
         (g.pcr != null ? "PCR " + g.pcr + ". " : "") +
         "Not a direction signal: it says how explosive a move could be, not which way. Default weights, untested on NSE stock options.";
-      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">&gamma; ${g.score} &middot; ${g.dte}d${a.gamma ? " (expiry-adjusted " + a.gamma.score + ")" : ""}</span>`;
+      return `<span class="vol-pill ${cls}" title="${escapeHtml(tip)}">&gamma; ${g.score} &middot; ${g.dte}d${a.gamma ? " (expiry-adjusted " + a.gamma.score + ")" : ""}</span>` + gexSpanHtml(a);
     }
     function dayVolLineHtml(a) {
       const d = a && a.day_vol;
-      if (!d) { const gx = gammaSpanHtml(a); return gx ? `<div class="row-vol">${gx}</div>` : ""; }
+      if (!d) { const gx = (gammaSpanHtml(a) + adxSpanHtml(a)); return gx ? `<div class="row-vol">${gx}</div>` : ""; }
       const cls = d.x_daily >= 1 ? "strong" : d.x_daily >= 0.5 ? "moderate" : "weak";
       const tip = "Today's volume so far (" + dvFmt(d.today) + ", through " + d.through + ") vs the average FULL-DAY volume of the last 10 sessions (" + dvFmt(d.avg_daily) + ")." +
         (d.x_same !== null && d.x_same !== undefined ? " Against the same time of day it is " + d.x_same + "x." : "");
-      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${d.cross_at ? `<span title="The 5-minute candle in which today's volume first reached 1x the average full-day volume (candle close time)">1&times; crossed by <b>${escapeHtml(d.cross_at)}</b></span>` : ""}${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}${cvdSpanHtml(a)}${gammaSpanHtml(a)}</div>`;
+      return `<div class="row-vol"><span class="vol-pill ${cls}" title="${escapeHtml(tip)}">Day vol ${d.x_daily}&times; avg day${d.x_daily >= 1 ? " &#9650;" : ""}</span><span>Today <b>${dvFmt(d.today)}</b></span><span>Avg daily <b>${dvFmt(d.avg_daily)}</b></span>${d.cross_at ? `<span title="The 5-minute candle in which today's volume first reached 1x the average full-day volume (candle close time)">1&times; crossed by <b>${escapeHtml(d.cross_at)}</b></span>` : ""}${(d.x_same !== null && d.x_same !== undefined) ? `<span>vs same time ${d.x_same}&times;</span>` : ""}${cvdSpanHtml(a)}${(gammaSpanHtml(a) + adxSpanHtml(a))}</div>`;
     }
     function bsLineHtml(a) {
       const b = a.bs || {};
@@ -998,7 +1017,7 @@
 
     let SORT_MODE = "status", LASTBS = null;
     function sortBsItems(items) {
-      const kf = { ema5: emaKey, ema5x: emaKeyAgainst, stockflow: stockFlowKey, gamma: a => a.gamma_all ? a.gamma_all.score : null, ...BRK_KEYS }[SORT_MODE];
+      const kf = { ema5: emaKey, ema5x: emaKeyAgainst, stockflow: stockFlowKey, adx: a => a.adx ? a.adx.v : null, gexneg: a => a.gex == null ? null : (a.gex < 0 ? 1 : 0), flipnear: a => a.flip_dist == null ? null : -a.flip_dist, gamma: a => a.gamma_all ? a.gamma_all.score : null, ...BRK_KEYS }[SORT_MODE];
       if (!kf) return items;
       return items.map((a, i) => [a, i]).sort((x, y) => { const kx = kf(x[0]), ky = kf(y[0]); return ((ky === null ? -1e12 : ky) - (kx === null ? -1e12 : kx)) || (x[1] - y[1]); }).map(p => p[0]);
     }
