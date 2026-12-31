@@ -21614,6 +21614,10 @@ threading.Thread(target=_gamma_capture_loop, daemon=True).start()
 import gamma_history
 gamma_history.register(app, globals())
 adx.register(app, globals())
+import wide_stops
+wide_stops.register(app, globals())
+import paper_levels
+paper_levels.register(app, globals())
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=os.environ.get("FLASK_DEBUG") == "1")
