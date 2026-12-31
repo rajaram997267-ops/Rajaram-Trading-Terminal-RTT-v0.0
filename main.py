@@ -1733,12 +1733,14 @@ ENTRY_RULE_DEFAULT = {
     "brk2": {"on": False, "min": 2.0},                # priority 2: exactly 1 month
     "brk1": {"on": False, "min": 1.0},                # priority 3: exactly 1 week
     "gamma": {"on": False, "min": 75.0},              # gamma setup score >= x (only when expiry is close enough to reach x)
+    "adx": {"on": False, "min": 35.0},                # ADX(14), completed 5-min candles >= x
     "if_missing": "skip",                             # "skip" or "allow" when a reading is not available yet
 }
 _ENTRY_RULE_LIMITS = {"ratio": (0.0, 100.0), "share": (0.0, 100.0), "pressure": (0.0, 100.0),
                       "sector25": (0.0, 20.0), "oi": (0.0, 20.0), "opt_volume": (0.0, 100000.0), "opt_active": (0.0, 10.0),
                       "dv0930": (0.0, 50.0), "dv1030": (0.0, 50.0), "dvavg": (0.0, 50.0), "brk3": (3.0, 3.0), "brk2": (2.0, 2.0), "brk1": (1.0, 1.0),
-                      "gamma": (0.0, 100.0)}
+                      "gamma": (0.0, 100.0),
+                      "adx": (0.0, 100.0)}
 _entry_rule_log: list = []
 
 
@@ -2000,6 +2002,14 @@ def entry_rule_decision(symbol: str, category: str, alert_name: str, scan_name: 
         else:
             ok = g["score"] >= need
             (passed if ok else failed).append(f"gamma {g['score']} " + ("meets" if ok else "is below") + f" {need:g}")
+    if cfg["adx"]["on"]:
+        need = cfg["adx"]["min"]
+        reading = adx.at_entry(globals(), token, sym) if token else None
+        if not reading:
+            missing.append("ADX not available")
+        else:
+            ok = reading["v"] >= need
+            (passed if ok else failed).append(f"ADX {reading['v']:g} " + ("meets" if ok else "is below") + f" {need:g}")
     liq_pair = None
     if cfg["opt_volume"]["on"] or cfg["opt_active"]["on"]:
         lots, active, _lbl, err = (_entry_option_liquidity(sym, category, price_val, token) if token
@@ -9842,6 +9852,7 @@ def _entry_bar_state() -> dict:
         rec("brk3", "P1: 52W High Breakout", "Priority 1. Alert price is above the previous 52-week high (Sell: below the 52-week low). Several breakout levels can be ticked; an alert needs one of them."),
         rec("brk2", "P2: 1M Breakout", "Priority 2. Strongest level is the 1-month breakout: above the previous 21-session high but not the 52-week high (Sell: breakdown)."),
         rec("brk1", "P3: 1W Breakout", "Priority 3. Strongest level is the 1-week breakout: above the previous 5-session high but not the 1-month high (Sell: breakdown)."),
+        rec("adx", f"ADX \u2265 {cfg['adx']['min']:g}", "Trend strength, ADX(14) on completed 5-minute candles."),
         rec("gamma", f"\u03b3 \u2265 {cfg['gamma']['min']:g} (near expiry)", "Gamma setup score. Applies only when expiry is close enough for a stock to reach this score (75+ = expiry day only)."),
         rec("opt_volume", f"Option \u2265 {cfg['opt_volume']['min']:g} lots", "The option to be bought has traded at least this many lots today."),
         rec("opt_active", f"Option active \u2265 {cfg['opt_active']['min']:g}/10 min", "The option traded in at least this many of the last 10 minutes."),

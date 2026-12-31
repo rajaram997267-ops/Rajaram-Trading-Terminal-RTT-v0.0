@@ -69,6 +69,17 @@ def record(g, token, trade_id, symbol, category, when, pace=0.3):
         conn.commit()
 
 
+def at_entry(g, token, symbol):
+    """ADX from the candles completed by now, or None."""
+    try:
+        now = datetime.utcnow() + g["IST_OFFSET"]
+        rows = day_candles(g, token, symbol, now.strftime("%Y-%m-%d"), pace=0)
+        return adx([c for c in rows if stamp(c) + timedelta(minutes=5) <= now])
+    except Exception as e:
+        print(f"[adx] gate {symbol}: {type(e).__name__} {getattr(e, 'code', '')}", flush=True)
+        return None
+
+
 def first_readings(g, day):
     try:
         with g["get_db"]() as conn:
@@ -137,6 +148,8 @@ def register(app, g):
             rs = [r for r in rows if test(r["adx"])]
             out += [stats(band, rs), stats(band + " - arrow with the trade", [r for r in rs if agrees(r)]),
                     stats(band + " - arrow against", [r for r in rs if not agrees(r)])]
+        for name, test in (("ADX 35 and above (entry gate)", lambda v: v >= 35), ("ADX under 35", lambda v: v < 35)):
+            out.append(stats(name, [r for r in rows if test(r["adx"])]))
         return jsonify({"job": job, "rows": out})
 
     app.add_url_rule("/api/adx-effect", "adx_effect", effect)
