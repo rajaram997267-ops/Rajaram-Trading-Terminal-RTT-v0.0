@@ -8,6 +8,15 @@ import adx
 from gamma_history import bs_price, RATE
 
 
+OWN = {"IB_STOP": 5, "LV_STOP": 15}    # trades with their own stock stop/target; value = stop candle minutes
+
+
+def own_levels(t):
+    if t.get("strategy") in OWN and t.get("lv_stop"):
+        return {"stop": t["lv_stop"], "target": t.get("lv_target"), "tf": OWN[t["strategy"]]}
+    return None
+
+
 def is_paper_only(t):
     return (t.get("live_status") or "NONE") == "NONE" and not t.get("live_entry_order_id")
 
@@ -87,7 +96,8 @@ def register(app, g):
                         "optEntry": t["entry_price"], "optNow": option, "spot": spot, "entrySpot": entry_spot,
                         "entryTime": entry_ist.strftime("%H:%M"), "model": model, "editable": is_paper_only(t),
                         "hardStop": t.get("strategy") == "RSI_MOMENTUM_STOP",
-                        "levels": lv if lv and lv["active"] else None,
+                        "own": own_levels(t),
+                        "levels": own_levels(t) or (lv if lv and lv["active"] else None),
                         "candles": [[c[0][11:16], c[1], c[2], c[3], c[4]] for c in rows]})
 
     def save(trade_id):
@@ -108,6 +118,16 @@ def register(app, g):
         if s * (spot - stop) <= 0 or (not hit and s * (target - spot) <= 0):
             return jsonify({"error": "That would trigger at once: keep the stop and target on opposite sides of the current price."}), 400
         log = json.loads((lv or {}).get("log") or "[]") + [[now_ist().strftime("%Y-%m-%d %H:%M:%S"), stop, target]]
+        if own_levels(t):      # edit the trade's own stop/target: same rule, new prices
+            with g["get_db"]() as conn:
+                conn.execute("UPDATE paper_trades SET lv_stop = ?, lv_target = ? WHERE id = ? AND status = 'OPEN'",
+                             (stop, target, trade_id))
+                conn.execute("INSERT INTO paper_levels (trade_id, stop, target, entry_spot, target_hit, active, log) "
+                             "VALUES (?,?,?,?,0,0,?) ON CONFLICT (trade_id) DO UPDATE SET stop = excluded.stop, "
+                             "target = excluded.target, active = 0, log = excluded.log",
+                             (trade_id, stop, target, entry_spot, json.dumps(log)))
+                conn.commit()
+            return jsonify({"ok": True})
         with g["get_db"]() as conn:
             conn.execute("INSERT INTO paper_levels (trade_id, stop, target, entry_spot, target_hit, active, log) "
                          "VALUES (?,?,?,?,?,1,?) ON CONFLICT (trade_id) DO UPDATE SET stop = excluded.stop, "
@@ -124,10 +144,10 @@ def register(app, g):
             schema(conn)
             rows = [dict(r) for r in conn.execute(
                 "SELECT l.trade_id, l.stop, l.target, l.entry_spot, l.target_hit, t.symbol, t.direction, t.status, "
-                "t.live_status, t.live_entry_order_id FROM paper_levels l JOIN paper_trades t ON t.id = l.trade_id "
+                "t.live_status, t.live_entry_order_id, t.strategy FROM paper_levels l JOIN paper_trades t ON t.id = l.trade_id "
                 "WHERE l.active = 1").fetchall()]
         for r in rows:
-            done = r["status"] != "OPEN" or not is_paper_only(r)
+            done = r["status"] != "OPEN" or not is_paper_only(r) or r["strategy"] in OWN
             what = None
             if not done:
                 spot = price(g["get_instrument_key"](r["symbol"]), g["get_setting"]("upstox_access_token"))
