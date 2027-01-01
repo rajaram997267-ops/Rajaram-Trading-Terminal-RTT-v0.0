@@ -372,7 +372,7 @@
         <td class="{% if t.rr_multiple and t.rr_multiple > 0 %}pnl-pos{% elif t.rr_multiple and t.rr_multiple < 0 %}pnl-neg{% endif %}">{% if t.rr_multiple is not none %}{% if not t.rr_is_true %}≈{% endif %}{{ "%+.2f"|format(t.rr_multiple) }}R{% else %}-{% endif %}</td>
         <td>{{ t.last_checked_ist }}</td>
         <td class="error-note">{{ t.last_error or "" }}</td>
-        <td><button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="manualExit({{ t.id }})">Exit Now</button></td>
+        <td><button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="openLevelChart({{ t.id }})">Chart</button> <button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="manualExit({{ t.id }})">Exit Now</button></td>
       </tr>
       {% endfor %}
     </table>
@@ -526,7 +526,7 @@
           <td class="${rrClass(t)}">${rrText(t)}</td>
           <td>${t.last_checked_ist || ""}</td>
           <td class="error-note">${escapeHtml(t.last_error || "")}</td>
-          <td><button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="manualExit(${t.id})">Exit Now</button></td>
+          <td><button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="openLevelChart(${t.id})">Chart</button> <button class="secondary" style="padding: 5px 10px; font-size: 11px;" onclick="manualExit(${t.id})">Exit Now</button></td>
         </tr>
       `;
       }).join("");
@@ -674,5 +674,6 @@
   </script>
   {% include "_csv_export.html" %}
 {% include "_tabs.html" %}
+{% include "_level_chart.html" %}
 </body>
 </html>

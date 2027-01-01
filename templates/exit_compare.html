@@ -84,6 +84,35 @@
 
   <div id="subTables"></div>
 
+  <h3>Wider stops test</h3>
+  <div class="sub">Replay only, no live exit changes. Entry is the logged alert price; prices are saved 1-minute option prices, so a stop fills at that minute's price. All rows use the same trades. Gross, before costs.</div>
+  <div style="margin:10px 0; font-size:13px">
+    <button type="button"  id="wsRun">Test wider stops</button>
+    <label>Side <select id="wsSide"><option value="">All</option><option value="Buy">Buy</option><option value="Sell">Sell</option></select></label>
+    <label>From <input type="date" id="wsFrom"></label> <label>To <input type="date" id="wsTo"></label>
+    <span id="wsJob" class="sub"></span>
+  </div>
+  <div class="wrap"><table><thead><tr><th>Exit rule</th><th>Trades</th><th>Win %</th><th>Avg %</th><th>Median %</th><th>Worst %</th><th>Total %</th><th>Profit factor</th></tr></thead><tbody id="wsBody"></tbody></table></div>
+  <script>
+  (function () {
+    let timer;
+    const $ = id => document.getElementById(id), v = x => x === null ? "-" : x;
+    async function load() {
+      clearTimeout(timer);
+      try {
+        const q = new URLSearchParams({ side: $("wsSide").value, from: $("wsFrom").value, to: $("wsTo").value });
+        const d = await (await fetch("/api/exit-wide?" + q)).json(), j = d.job;
+        $("wsBody").innerHTML = d.rows.map(r => `<tr><td>${r.name}</td><td>${r.trades}</td><td>${v(r.win)}</td><td>${v(r.avg)}</td><td>${v(r.median)}</td><td>${v(r.worst)}</td><td>${v(r.total)}</td><td>${v(r.pf)}</td></tr>`).join("");
+        $("wsJob").textContent = j.state === "idle" ? "" : `${j.state}: ${j.checked}/${j.total} checked, ${j.done_ok} tested, ${j.skipped} without saved prices or candles${j.note ? " - " + j.note : ""}`;
+        if (j.state === "running") timer = setTimeout(load, 5000);
+      } catch (e) { $("wsJob").textContent = "Could not load."; }
+    }
+    $("wsRun").onclick = async () => { await fetch("/api/exit-wide/run", { method: "POST" }); load(); };
+    ["wsSide", "wsFrom", "wsTo"].forEach(id => $(id).onchange = load);
+    load();
+  })();
+  </script>
+
   <h3>Trade by trade</h3>
   <div class="wrap"><table>
     <thead><tr id="tHead"></tr></thead>

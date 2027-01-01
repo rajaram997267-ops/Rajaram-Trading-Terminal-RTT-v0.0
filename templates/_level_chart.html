@@ -1,0 +1,113 @@
+<div id="lc" style="display:none; position:fixed; inset:0; z-index:9999; background:var(--bg); color:var(--text); padding:10px; overflow:auto;">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px"><strong id="lcTitle"></strong><button type="button" class="secondary" id="lcClose">Close</button></div>
+  <svg id="lcSvg" style="width:100%; height:68vh; touch-action:none; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px"></svg>
+  <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:8px; font-size:13px">
+    <label>Stop <input type="number" step="0.05" id="lcStop" style="width:110px"></label>
+    <label>Target 1 <input type="number" step="0.05" id="lcTarget" style="width:110px"></label>
+    <label id="lcHardWrap"><input type="checkbox" id="lcHard" checked> My stop line replaces the -2% option stop on this trade</label>
+    <button type="button" class="secondary" id="lcSave">Save levels</button>
+  </div>
+  <div id="lcRisk" style="margin-top:8px; font-size:14px"></div>
+  <div id="lcMsg" class="sub" style="margin-top:6px"></div>
+</div>
+<script>
+(function () {
+  const $ = id => document.getElementById(id), svg = $("lcSvg");
+  let id = null, d = null, stop = null, target = null, dirty = false, drag = null, scale = null, timer = null;
+  const N = x => { const t = 1 / (1 + 0.2316419 * Math.abs(x)); const p = 0.3989423 * Math.exp(-x * x / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return x > 0 ? 1 - p : p; };
+  function bs(s) {
+    const m = d.model, sd = m.iv * Math.sqrt(m.t), d1 = (Math.log(s / m.strike) + (m.rate + m.iv * m.iv / 2) * m.t) / sd, d2 = d1 - sd, k = m.strike * Math.exp(-m.rate * m.t);
+    return m.call ? s * N(d1) - k * N(d2) : k * N(-d2) - s * N(-d1);
+  }
+  const est = s => d.model ? Math.max(0.05, d.optNow + bs(s) - bs(d.spot)) : null;
+  function spotFor(opt) {      // stock price at which the option is estimated to be worth `opt`
+    if (!d.model) return null;
+    let lo = d.spot * 0.8, hi = d.spot * 1.2;
+    for (let i = 0; i < 60; i++) { const mid = (lo + hi) / 2; ((est(mid) < opt) === d.model.call) ? lo = mid : hi = mid; }
+    return (lo + hi) / 2;
+  }
+  const tick = x => Math.round(x * 20) / 20;
+  const pct = (a, b) => ((a / b - 1) * 100 >= 0 ? "+" : "") + ((a / b - 1) * 100).toFixed(2) + "%";
+  const rs = x => (x >= 0 ? "+" : "-") + "Rs " + Math.abs(Math.round(x)).toLocaleString("en-IN");
+  function label(name, s) {
+    const o = est(s);
+    return `${name} ${s.toFixed(2)} (${pct(s, d.entrySpot)})` + (o === null ? "" : ` [${o.toFixed(2)}, ${pct(o, d.optEntry)}]`);
+  }
+  function draw() {
+    if (!d) return;
+    const W = svg.clientWidth, H = svg.clientHeight, c = d.candles;
+    if (!drag) {
+      const all = c.flatMap(r => [r[2], r[3]]).concat([d.entrySpot, stop, target, d.spot].filter(x => x));
+      let lo = Math.min(...all), hi = Math.max(...all); const pad = (hi - lo) * 0.08 || 1; scale = [lo - pad, hi + pad];
+    }
+    const Y = p => H - (p - scale[0]) / (scale[1] - scale[0]) * H, step = (W - 10) / Math.max(c.length, 60), bw = Math.max(1, step * 0.65);
+    let h = "";
+    c.forEach((r, i) => {
+      const x = 5 + i * step + step / 2, col = r[4] >= r[1] ? "#22c55e" : "#ef4444";
+      h += `<line x1="${x}" x2="${x}" y1="${Y(r[2])}" y2="${Y(r[3])}" stroke="${col}"/><rect x="${x - bw / 2}" y="${Y(Math.max(r[1], r[4]))}" width="${bw}" height="${Math.max(1, Math.abs(Y(r[1]) - Y(r[4])))}" fill="${col}"/>`;
+      if (r[0] === d.entryTime) h += `<line x1="${x}" x2="${x}" y1="0" y2="${H}" stroke="#888" stroke-dasharray="2 4"/>`;
+    });
+    const line = (key, price, col, text) => {
+      if (price === null) return "";
+      const y = Y(price);
+      return `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="2"/><text x="6" y="${y - 5}" fill="${col}" font-size="12" font-weight="600" style="paint-order:stroke; stroke:var(--panel); stroke-width:3px">${text}</text>` +
+        (key && d.editable ? `<line data-k="${key}" x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="transparent" stroke-width="26" style="cursor:ns-resize"/>` : "");
+    };
+    h += line(null, d.entrySpot, "#9ca3af", `Entry ${d.entrySpot.toFixed(2)} (0%) [${d.optEntry.toFixed(2)}, 0%]`);
+    h += line(null, d.spot, "#60a5fa", label("Now", d.spot));
+    if (stop !== null) h += line("stop", stop, "#ef4444", label("Stop", stop));
+    if (target !== null) h += line("target", target, "#22c55e", label("Target 1", target));
+    svg.innerHTML = h;
+    const os = stop === null ? null : est(stop), ot = target === null ? null : est(target);
+    if (os !== null && ot !== null) {
+      const ls = (os - d.optEntry) * d.qty, pt = (ot - d.optEntry) * d.qty;
+      $("lcRisk").innerHTML = `Qty ${d.qty}: <b style="color:#ef4444">at stop ${rs(ls)}</b> &nbsp; <b style="color:#22c55e">at target ${rs(pt)}</b> &nbsp; Risk : reward ${ls < 0 && pt > 0 ? "1 : " + (pt / -ls).toFixed(2) : "no risk left at the stop"} <span class="sub">(estimate, before costs)</span>`;
+    } else $("lcRisk").textContent = "Option estimate not available for this trade: stock levels only.";
+    if (drag !== "stop" && document.activeElement !== $("lcStop")) $("lcStop").value = stop === null ? "" : stop.toFixed(2);
+    if (drag !== "target" && document.activeElement !== $("lcTarget")) $("lcTarget").value = target === null ? "" : target.toFixed(2);
+  }
+  async function load() {
+    clearTimeout(timer);
+    const mine = id;
+    try {
+      const res = await fetch("/api/paper-levels/" + mine), j = await res.json();
+      if (mine !== id) return;
+      if (!res.ok) { $("lcMsg").textContent = j.error; if (j.closed) return; }
+      else if (!drag) {
+        d = j;
+        $("lcTitle").textContent = `${d.symbol} ${d.direction} | ${d.label}`;
+        $("lcHardWrap").style.display = d.hardStop ? "" : "none";
+        $("lcSave").disabled = !d.editable;
+        if (!dirty) {
+          if (d.levels) { stop = d.levels.stop; target = d.levels.target; }
+          else { const s = spotFor(d.optEntry * 0.98), t = spotFor(d.optEntry * 1.02); stop = s === null ? null : tick(s); target = t === null ? null : tick(t); }
+          $("lcMsg").textContent = !d.editable ? "This trade has a live order: view only." : d.levels ? (d.levels.target_hit ? "Saved and active. Target 1 was hit: the stop moved to entry." : "Saved and active.") : "Not saved yet: these lines do nothing until you press Save levels.";
+        }
+        draw();
+      }
+    } catch (e) { $("lcMsg").textContent = "Could not load prices."; }
+    if (mine === id) timer = setTimeout(load, 5000);
+  }
+  function changed() { dirty = true; $("lcMsg").textContent = "Changed, not saved yet. The last saved levels stay active."; draw(); }
+  svg.addEventListener("pointerdown", e => { const k = e.target.getAttribute("data-k"); if (k) { drag = k; svg.setPointerCapture(e.pointerId); } });
+  svg.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const r = svg.getBoundingClientRect(), p = tick(scale[0] + (r.bottom - e.clientY) / r.height * (scale[1] - scale[0]));
+    if (drag === "stop") stop = p; else target = p;
+    changed();
+  });
+  ["pointerup", "pointercancel"].forEach(n => svg.addEventListener(n, () => { drag = null; draw(); }));
+  $("lcStop").onchange = e => { if (+e.target.value > 0) { stop = +e.target.value; changed(); } };
+  $("lcTarget").onchange = e => { if (+e.target.value > 0) { target = +e.target.value; changed(); } };
+  $("lcSave").onclick = async () => {
+    const res = await fetch("/api/paper-levels/" + id, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stop, target, entrySpot: d.entrySpot, spot: d.spot, replaceHardStop: $("lcHard").checked }) });
+    const j = await res.json().catch(() => ({ error: "Save failed." }));
+    if (!res.ok) { $("lcMsg").textContent = j.error; return; }
+    dirty = false; load();
+  };
+  $("lcClose").onclick = () => { id = null; clearTimeout(timer); $("lc").style.display = "none"; };
+  window.openLevelChart = tradeId => { id = tradeId; d = null; dirty = false; svg.innerHTML = ""; $("lcRisk").textContent = ""; $("lcMsg").textContent = "Loading..."; $("lc").style.display = "block"; load(); };
+  window.addEventListener("resize", draw);
+})();
+</script>
