@@ -1,5 +1,6 @@
 <div id="lc" style="display:none; position:fixed; inset:0; z-index:9999; background:var(--bg); color:var(--text); padding:10px; overflow:auto;">
-  <div style="display:flex; align-items:center; gap:12px"><button type="button" class="secondary" id="lcClose">&larr; Back</button><strong id="lcTitle"></strong></div>
+  <div style="display:flex; align-items:center; gap:12px"><button type="button" class="secondary" id="lcClose">&larr; Back</button><strong id="lcTitle"></strong>
+    <label style="font-size:13px">Candles <select id="lcTf"><option value="1">1 min</option><option value="3">3 min</option><option value="5" selected>5 min</option><option value="15">15 min</option><option value="D">1 day</option></select></label></div>
   <div id="lcRisk" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px"></div>
   <svg id="lcSvg" style="width:100%; height:56vh; min-height:300px; touch-action:none; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px"></svg>
   <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:8px; font-size:13px">
@@ -9,7 +10,7 @@
     <button type="button" class="secondary" id="lcSave">Save levels</button>
     <button type="button" class="secondary" id="lcOut">Zoom &minus;</button><button type="button" class="secondary" id="lcIn">Zoom +</button>
   </div>
-  <div class="sub" style="margin-top:4px">Drag the red STOP or green TARGET line up or down, then press Save levels. Candles are 1-minute.</div>
+  <div class="sub" style="margin-top:4px">Drag the red STOP or green TARGET line up or down, then press Save levels. Dates show where a new day starts.</div>
   <div id="lcMsg" class="sub" style="margin-top:6px"></div>
 </div>
 <script>
@@ -42,10 +43,13 @@
   function draw() {
     if (!d) return;
     const W = svg.clientWidth, H = svg.clientHeight, plot = W - AXIS, base = H - PAD_B;
-    const count = W < 600 ? 40 : 75, c = d.candles.slice(-count);
+    const count = W < 600 ? 40 : 75, daily = d.tf === "D", c = d.candles.slice(-count);
     if (!drag) {
       const p = [d.entrySpot, d.spot, stop, target].filter(x => x !== null).concat(c.flatMap(r => [r[2], r[3]]));
-      const lo = Math.min(...p), hi = Math.max(...p), mid = (lo + hi) / 2, half = ((hi - lo) / 2 || 1) * 1.15 * zoom;
+      const lo = Math.min(...p), hi = Math.max(...p), mid = (lo + hi) / 2;
+      const lv = [d.entrySpot, d.spot, stop, target].filter(x => x !== null);      // zooming never hides a level
+      const need = Math.max(...lv.map(x => Math.abs(x - mid))) * 1.08;
+      const half = Math.max(((hi - lo) / 2 || 1) * 1.15 * zoom, need);
       scale = [mid - half, mid + half];
     }
     const Y = p => base - (p - scale[0]) / (scale[1] - scale[0]) * base, step = (plot - 8) / count, bw = Math.max(1, step * 0.65);
@@ -53,11 +57,12 @@
     const raw = (scale[1] - scale[0]) / 9, mag = Math.pow(10, Math.floor(Math.log10(raw))), unit = [1, 2, 2.5, 5, 10].map(m => m * mag).find(u => u >= raw);
     for (let p = Math.ceil(scale[0] / unit) * unit; p < scale[1]; p += unit)
       h += `<line x1="0" x2="${plot}" y1="${Y(p)}" y2="${Y(p)}" stroke="#888" opacity=".15"/><text x="${plot + 8}" y="${Y(p) + 4}" font-size="11" fill="#9ca3af">${p.toFixed(2)}</text>`;
-    const every = Math.max(1, Math.round(70 / step));
+    const every = Math.max(1, Math.round(70 / step)), dm = x => x.slice(8, 10) + "/" + x.slice(5, 7);
+    const timeText = (r, i) => daily || (i >= every && r[0].slice(0, 10) !== c[i - every][0].slice(0, 10)) ? dm(r[0]) : r[0].slice(11);
     c.forEach((r, i) => {
       const x = 4 + i * step + step / 2, col = r[4] >= r[1] ? "#22c55e" : "#ef4444";
       h += `<line x1="${x}" x2="${x}" y1="${Y(r[2])}" y2="${Y(r[3])}" stroke="${col}"/><rect x="${x - bw / 2}" y="${Y(Math.max(r[1], r[4]))}" width="${bw}" height="${Math.max(1, Math.abs(Y(r[1]) - Y(r[4])))}" fill="${col}"/>`;
-      if (i % every === 0 && x < plot - 18) h += `<line x1="${x}" x2="${x}" y1="${base}" y2="${base + 4}" stroke="#9ca3af"/><text x="${x}" y="${H - 6}" font-size="11" text-anchor="middle" fill="#9ca3af">${r[0]}</text>`;
+      if (i % every === 0 && x < plot - 18) h += `<line x1="${x}" x2="${x}" y1="${base}" y2="${base + 4}" stroke="#9ca3af"/><text x="${x}" y="${H - 6}" font-size="11" text-anchor="middle" fill="#9ca3af">${timeText(r, i)}</text>`;
     });
     h += `<line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="#888" opacity=".4"/><line x1="${plot}" x2="${plot}" y1="0" y2="${base}" stroke="#888" opacity=".4"/>`;
     const info = (name, price, opt) => `${name} ${pct(price, d.entrySpot)}` + (opt === null ? "" : ` · option ${opt.toFixed(2)} (${pct(opt, d.optEntry)})`);
@@ -93,10 +98,10 @@
   }
   async function load() {
     clearTimeout(timer);
-    const mine = id;
+    const mine = id, tf = $("lcTf").value;
     try {
-      const res = await fetch("/api/paper-levels/" + mine), j = await res.json();
-      if (mine !== id) return;
+      const res = await fetch("/api/paper-levels/" + mine + "?tf=" + tf), j = await res.json();
+      if (mine !== id || tf !== $("lcTf").value) return;
       if (!res.ok) { $("lcMsg").textContent = j.error; if (j.closed) return; }
       else if (!drag) {
         d = j;
@@ -111,7 +116,7 @@
         draw();
       }
     } catch (e) { $("lcMsg").textContent = "Could not load prices."; }
-    if (mine === id) timer = setTimeout(load, 5000);
+    if (mine === id && tf === $("lcTf").value) timer = setTimeout(load, 5000);
   }
   function changed() { dirty = true; $("lcMsg").textContent = "Changed, not saved yet. The trade keeps its previous levels until you press Save."; draw(); }
   svg.addEventListener("pointerdown", e => { const k = e.target.getAttribute("data-k"); if (k) { drag = k; svg.setPointerCapture(e.pointerId); } });
@@ -126,6 +131,8 @@
   $("lcTarget").onchange = e => { if (+e.target.value > 0) { target = clampLevel("target", +e.target.value); changed(); } };
   $("lcIn").onclick = () => { zoom = Math.max(0.3, zoom / 1.4); draw(); };
   $("lcOut").onclick = () => { zoom = Math.min(5, zoom * 1.4); draw(); };
+  try { $("lcTf").value = localStorage.getItem("rtt_chart_tf") || "5"; } catch (e) {}
+  $("lcTf").onchange = () => { try { localStorage.setItem("rtt_chart_tf", $("lcTf").value); } catch (e) {} zoom = 1; if (id !== null) load(); };
   $("lcSave").onclick = async () => {
     const res = await fetch("/api/paper-levels/" + id, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stop, target, entrySpot: d.entrySpot, spot: d.spot, replaceHardStop: $("lcHard").checked }) });
