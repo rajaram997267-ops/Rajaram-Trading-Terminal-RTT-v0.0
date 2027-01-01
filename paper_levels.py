@@ -60,6 +60,27 @@ def register(app, g):
         p = g["get_ws_price"](key)
         return p if p is not None else g["get_ltp"](key, token)
 
+    past: dict = {}      # older candles per (stock, timeframe, day): fetched once, not every refresh
+
+    def chart_candles(token, key, tf, minute_rows):
+        """[[date time, o, h, l, c]] for the chosen timeframe: earlier days plus today's forming candle."""
+        u, today = urllib.parse.quote(key, safe=""), now_ist().strftime("%Y-%m-%d")
+        unit, back = ("days/1", 120) if tf == "D" else (f"minutes/{tf}", {"1": 1, "3": 4, "5": 6, "15": 15}[tf])
+        if (key, tf, today) not in past:
+            day = now_ist()
+            past[(key, tf, today)] = adx.fetch(g, token, f"/v3/historical-candle/{u}/{unit}/"
+                                               f"{day - timedelta(days=1):%Y-%m-%d}/{day - timedelta(days=back):%Y-%m-%d}", pace=0)
+        if tf == "D":
+            live = [[minute_rows[0][0], minute_rows[0][1], max(c[2] for c in minute_rows),
+                     min(c[3] for c in minute_rows), minute_rows[-1][4]]]
+        elif tf == "1":
+            live = minute_rows
+        else:
+            live = adx.fetch(g, token, f"/v3/historical-candle/intraday/{u}/{unit}", pace=0)
+        seen = {c[0][:10] for c in live}
+        rows = sorted([c for c in past[(key, tf, today)] if c[0][:10] not in seen] + live, key=lambda c: c[0])
+        return [[f"{c[0][:10]} {c[0][11:16]}", c[1], c[2], c[3], c[4]] for c in rows[-160:]]
+
     def data(trade_id):
         t, lv = load(trade_id)
         if not t or t["status"] != "OPEN":
@@ -77,6 +98,8 @@ def register(app, g):
                 have = rows if day == now_ist().strftime("%Y-%m-%d") else adx.day_candles(g, token, t["symbol"], day, pace=0)
                 before = [c for c in have if adx.stamp(c) <= entry_ist]
                 entry_spot = before[-1][4] if before else None
+            tf = request.args.get("tf") if request.args.get("tf") in ("1", "3", "5", "15", "D") else "5"
+            shown = chart_candles(token, key, tf, rows) if rows else []
             opt_key = t.get("paper_instrument_key")
             option = (price(opt_key, token) if opt_key else None) or t.get("last_checked_price")
         except Exception as e:
@@ -98,7 +121,7 @@ def register(app, g):
                         "hardStop": t.get("strategy") == "RSI_MOMENTUM_STOP",
                         "own": own_levels(t),
                         "levels": own_levels(t) or (lv if lv and lv["active"] else None),
-                        "candles": [[c[0][11:16], c[1], c[2], c[3], c[4]] for c in rows]})
+                        "tf": tf, "candles": shown})
 
     def save(trade_id):
         t, lv = load(trade_id)
