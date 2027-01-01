@@ -1,13 +1,14 @@
 <div id="lc" style="display:none; position:fixed; inset:0; z-index:9999; background:var(--bg); color:var(--text); padding:10px; overflow:auto;">
-  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px"><strong id="lcTitle"></strong><button type="button" class="secondary" id="lcClose">Close</button></div>
-  <svg id="lcSvg" style="width:100%; height:68vh; touch-action:none; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px"></svg>
+  <div style="display:flex; align-items:center; gap:12px"><button type="button" class="secondary" id="lcClose">&larr; Back</button><strong id="lcTitle"></strong></div>
+  <div id="lcRisk" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px"></div>
+  <svg id="lcSvg" style="width:100%; height:56vh; min-height:300px; touch-action:none; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-top:8px"></svg>
   <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:8px; font-size:13px">
     <label>Stop <input type="number" step="0.05" id="lcStop" style="width:110px"></label>
     <label>Target 1 <input type="number" step="0.05" id="lcTarget" style="width:110px"></label>
     <label id="lcHardWrap"><input type="checkbox" id="lcHard" checked> My stop line replaces the -2% option stop on this trade</label>
     <button type="button" class="secondary" id="lcSave">Save levels</button>
   </div>
-  <div id="lcRisk" style="margin-top:8px; font-size:14px"></div>
+  <div class="sub" style="margin-top:4px">Drag the red STOP or green TARGET box up or down, then press Save levels. Candles are 1-minute.</div>
   <div id="lcMsg" class="sub" style="margin-top:6px"></div>
 </div>
 <script>
@@ -29,39 +30,49 @@
   const tick = x => Math.round(x * 20) / 20;
   const pct = (a, b) => ((a / b - 1) * 100 >= 0 ? "+" : "") + ((a / b - 1) * 100).toFixed(2) + "%";
   const rs = x => (x >= 0 ? "+" : "-") + "Rs " + Math.abs(Math.round(x)).toLocaleString("en-IN");
-  function label(name, s) {
-    const o = est(s);
-    return `${name} ${s.toFixed(2)} (${pct(s, d.entrySpot)})` + (o === null ? "" : ` [${o.toFixed(2)}, ${pct(o, d.optEntry)}]`);
-  }
   function draw() {
     if (!d) return;
-    const W = svg.clientWidth, H = svg.clientHeight, c = d.candles;
-    if (!drag) {
-      const all = c.flatMap(r => [r[2], r[3]]).concat([d.entrySpot, stop, target, d.spot].filter(x => x));
-      let lo = Math.min(...all), hi = Math.max(...all); const pad = (hi - lo) * 0.08 || 1; scale = [lo - pad, hi + pad];
+    const W = svg.clientWidth, H = svg.clientHeight, gut = Math.min(230, Math.round(W * 0.42)), plot = W - gut, c = d.candles.slice(-40);
+    if (!drag) {      // zoom on the levels, not on the day's biggest candle
+      const p = [d.entrySpot, d.spot, stop, target].filter(x => x !== null);
+      const lo = Math.min(...p), hi = Math.max(...p), pad = Math.max((hi - lo) * 0.6, d.spot * 0.0012);
+      scale = [lo - pad, hi + pad];
     }
-    const Y = p => H - (p - scale[0]) / (scale[1] - scale[0]) * H, step = (W - 10) / Math.max(c.length, 60), bw = Math.max(1, step * 0.65);
+    const Y = p => H - (p - scale[0]) / (scale[1] - scale[0]) * H, step = (plot - 10) / 40, bw = Math.max(1, step * 0.6);
     let h = "";
+    const zone = (a, b, col) => a === null || b === null ? "" : `<rect x="0" width="${plot}" y="${Math.min(Y(a), Y(b))}" height="${Math.abs(Y(a) - Y(b))}" fill="${col}" opacity=".13"/>`;
+    h += zone(d.entrySpot, stop, "#ef4444") + zone(d.entrySpot, target, "#22c55e");
     c.forEach((r, i) => {
       const x = 5 + i * step + step / 2, col = r[4] >= r[1] ? "#22c55e" : "#ef4444";
-      h += `<line x1="${x}" x2="${x}" y1="${Y(r[2])}" y2="${Y(r[3])}" stroke="${col}"/><rect x="${x - bw / 2}" y="${Y(Math.max(r[1], r[4]))}" width="${bw}" height="${Math.max(1, Math.abs(Y(r[1]) - Y(r[4])))}" fill="${col}"/>`;
-      if (r[0] === d.entryTime) h += `<line x1="${x}" x2="${x}" y1="0" y2="${H}" stroke="#888" stroke-dasharray="2 4"/>`;
+      h += `<g opacity=".55"><line x1="${x}" x2="${x}" y1="${Y(r[2])}" y2="${Y(r[3])}" stroke="${col}"/><rect x="${x - bw / 2}" y="${Y(Math.max(r[1], r[4]))}" width="${bw}" height="${Math.max(1, Math.abs(Y(r[1]) - Y(r[4])))}" fill="${col}"/></g>`;
     });
-    const line = (key, price, col, text) => {
-      if (price === null) return "";
-      const y = Y(price);
-      return `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="2"/><text x="6" y="${y - 5}" fill="${col}" font-size="12" font-weight="600" style="paint-order:stroke; stroke:var(--panel); stroke-width:3px">${text}</text>` +
-        (key && d.editable ? `<line data-k="${key}" x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="transparent" stroke-width="26" style="cursor:ns-resize"/>` : "");
-    };
-    h += line(null, d.entrySpot, "#9ca3af", `Entry ${d.entrySpot.toFixed(2)} (0%) [${d.optEntry.toFixed(2)}, 0%]`);
-    h += line(null, d.spot, "#60a5fa", label("Now", d.spot));
-    if (stop !== null) h += line("stop", stop, "#ef4444", label("Stop", stop));
-    if (target !== null) h += line("target", target, "#22c55e", label("Target 1", target));
+    const optText = (o) => o === null ? "" : `option ${o.toFixed(2)} (${pct(o, d.optEntry)})`;
+    const tags = [
+      { name: "ENTRY", price: d.entrySpot, col: "#6b7280", opt: d.optEntry },
+      { name: "NOW", price: d.spot, col: "#3b82f6", opt: d.optNow },
+      stop === null ? null : { key: "stop", name: "STOP", price: stop, col: "#dc2626", opt: est(stop) },
+      target === null ? null : { key: "target", name: "TARGET", price: target, col: "#16a34a", opt: est(target) }
+    ].filter(x => x).sort((a, b) => b.price - a.price);
+    const BH = 40;      // keep the label boxes from covering each other
+    tags.forEach((t, i) => t.y = Math.max(Y(t.price) - BH / 2, i ? tags[i - 1].y + BH + 4 : 2));
+    for (let i = tags.length - 1, max = H - BH - 2; i >= 0; i--) { tags[i].y = Math.min(tags[i].y, max); max = tags[i].y - BH - 4; }
+    tags.forEach(t => {
+      const y = Y(t.price), can = t.key && d.editable, k = can ? `data-k="${t.key}" style="cursor:ns-resize"` : 'style="pointer-events:none"';
+      h += `<line x1="0" x2="${plot}" y1="${y}" y2="${y}" stroke="${t.col}" stroke-width="${t.key ? 3 : 1.5}" ${t.key ? "" : 'stroke-dasharray="6 4"'}/>` +
+        `<line x1="${plot}" x2="${plot + 10}" y1="${y}" y2="${t.y + BH / 2}" stroke="${t.col}"/>` +
+        (can ? `<line ${k} x1="0" x2="${plot}" y1="${y}" y2="${y}" stroke="transparent" stroke-width="18"/>` : "") +
+        `<rect ${k} x="${plot + 10}" y="${t.y}" width="${gut - 14}" height="${BH}" rx="6" fill="${t.col}"/>` +
+        `<g fill="#fff" style="pointer-events:none"><text x="${plot + 18}" y="${t.y + 17}" font-size="13" font-weight="700">${can ? "&#8597; " : ""}${t.name} ${t.price.toFixed(2)} (${pct(t.price, d.entrySpot)})</text><text x="${plot + 18}" y="${t.y + 32}" font-size="11">${optText(t.opt)}</text></g>`;
+    });
     svg.innerHTML = h;
-    const os = stop === null ? null : est(stop), ot = target === null ? null : est(target);
+    const card = (col, title, money, text) => `<div style="flex:1; min-width:150px; border:2px solid ${col}; border-radius:8px; padding:6px 10px"><div class="sub">${title}</div><div style="font-size:20px; font-weight:700; color:${col}">${money}</div><div class="sub">${text}</div></div>`;
+    const os = stop === null ? null : est(stop), ot = target === null ? null : est(target), up = p => p > d.spot ? "rises" : "falls";
     if (os !== null && ot !== null) {
-      const ls = (os - d.optEntry) * d.qty, pt = (ot - d.optEntry) * d.qty;
-      $("lcRisk").innerHTML = `Qty ${d.qty}: <b style="color:#ef4444">at stop ${rs(ls)}</b> &nbsp; <b style="color:#22c55e">at target ${rs(pt)}</b> &nbsp; Risk : reward ${ls < 0 && pt > 0 ? "1 : " + (pt / -ls).toFixed(2) : "no risk left at the stop"} <span class="sub">(estimate, before costs)</span>`;
+      const ls = (os - d.optEntry) * d.qty, pt = (ot - d.optEntry) * d.qty, now = ((d.optNow ?? d.optEntry) - d.optEntry) * d.qty;
+      $("lcRisk").innerHTML = card("#dc2626", "If STOP is hit", rs(ls), `when the stock ${up(stop)} to ${stop.toFixed(2)}`) +
+        card("#3b82f6", "Right now", rs(now), `stock at ${d.spot.toFixed(2)}`) +
+        card("#16a34a", "If TARGET is hit", rs(pt), `when the stock ${up(target)} to ${target.toFixed(2)}`) +
+        `<div class="sub" style="width:100%">${ls < 0 && pt > 0 ? `You risk Rs 1 to make Rs ${(pt / -ls).toFixed(2)}.` : "No money is at risk at this stop."} Estimates, before costs.</div>`;
     } else $("lcRisk").textContent = "Option estimate not available for this trade: stock levels only.";
     if (drag !== "stop" && document.activeElement !== $("lcStop")) $("lcStop").value = stop === null ? "" : stop.toFixed(2);
     if (drag !== "target" && document.activeElement !== $("lcTarget")) $("lcTarget").value = target === null ? "" : target.toFixed(2);
