@@ -11,6 +11,27 @@ from gamma_history import bs_price, RATE
 OWN = {"IB_STOP": 5, "LV_STOP": 15}    # trades with their own stock stop/target; value = stop candle minutes
 
 
+def stop_since(log, stop):
+    """IST time from which `stop` has been the stop, from the chart's change log; None if the chart never set it."""
+    since = None
+    for when, value, _target in reversed(log):
+        if abs(value - stop) > 1e-6:
+            break
+        since = datetime.strptime(when, "%Y-%m-%d %H:%M:%S")
+    return since
+
+
+def judge_from(get_db, trade_id, entry_ist, stop):
+    """A stop moved on the chart only judges candles that close AFTER the move, never older ones."""
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT log FROM paper_levels WHERE trade_id = ?", (trade_id,)).fetchone()
+        since = stop_since(json.loads(row["log"] or "[]"), stop) if row else None
+    except Exception:
+        since = None
+    return max(entry_ist, since) if since else entry_ist
+
+
 def own_levels(t):
     if t.get("strategy") in OWN and t.get("lv_stop"):
         return {"stop": t["lv_stop"], "target": t.get("lv_target"), "tf": OWN[t["strategy"]]}
@@ -180,7 +201,9 @@ def register(app, g):
                     g["paper_trading_manual_exit"](r["trade_id"])
                 with g["get_db"]() as conn:
                     conn.execute("UPDATE paper_trades SET exit_reason = ? WHERE id = ? AND status = 'CLOSED'",
-                                 (f"Chart stop: stock {spot:g} reached {r['stop']:g}", r["trade_id"]))
+                                 (f"Chart stop: stock {spot:g} reached {r['stop']:g} " +
+                                  ("(moved to entry after Target 1)" if r["target_hit"] else "(your saved line)"),
+                                  r["trade_id"]))
                     conn.commit()
                 continue                      # stays active until the trade shows as closed
             if done or what == "target":

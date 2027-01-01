@@ -15,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import time
 import adx
+import paper_levels
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11408,7 +11409,8 @@ def _run_paper_trade_check_impl() -> dict:
                     _ib_trade = strategy == "IB_STOP"
                     lv_stop_reason = _lv_stop_hit_reason(symbol, trade["direction"], float(trade["lv_stop"]),
                                                          trade["lv_candle_time"], access_token,
-                                                         datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET,
+                                                         paper_levels.judge_from(get_db, trade["id"], datetime.fromisoformat(trade["entry_time"]) + IST_OFFSET,
+                                                                                 float(trade["lv_stop"])),
                                                          what="inside-bar candle" if _ib_trade else "low-volume candle",
                                                          tag="Inside-bar stop" if _ib_trade else "Low Volume stop",
                                                      tf=15 if trade["scan_name"] == "Low Volume Scanner" else 5)   # 15-min: Low Volume page only
@@ -21616,7 +21618,6 @@ gamma_history.register(app, globals())
 adx.register(app, globals())
 import wide_stops
 wide_stops.register(app, globals())
-import paper_levels
 paper_levels.register(app, globals())
 
 if __name__ == "__main__":
