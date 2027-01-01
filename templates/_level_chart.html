@@ -134,6 +134,10 @@
   try { $("lcTf").value = localStorage.getItem("rtt_chart_tf") || "5"; } catch (e) {}
   $("lcTf").onchange = () => { try { localStorage.setItem("rtt_chart_tf", $("lcTf").value); } catch (e) {} zoom = 1; if (id !== null) load(); };
   $("lcSave").onclick = async () => {
+    const dir = d.direction === "Buy" ? "below" : "above";
+    const rule = d.own ? `STOP ${stop.toFixed(2)}: exits when a ${d.own.tf}-min candle that closes from now on is ${dir} it.\nTARGET ${target.toFixed(2)}: exits the full quantity on touch.`
+      : `STOP ${stop.toFixed(2)}: exits as soon as the stock TOUCHES it (no candle close).\nTARGET ${target.toFixed(2)}: when touched, the stop moves to your entry ${d.entrySpot.toFixed(2)}.`;
+    if (!confirm(rule + "\n\nSave these levels?")) return;
     const res = await fetch("/api/paper-levels/" + id, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stop, target, entrySpot: d.entrySpot, spot: d.spot, replaceHardStop: $("lcHard").checked }) });
     const j = await res.json().catch(() => ({ error: "Save failed." }));
